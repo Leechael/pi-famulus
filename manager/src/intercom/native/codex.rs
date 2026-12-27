@@ -20,7 +20,9 @@ const RECEIPT_TTL: u64 = 600_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 /// Pagination is observation-only but must terminate: a host returning
 /// endless unique cursors would otherwise stall sends indefinitely. Exhausted
-/// budgets fail as ownership/observation errors before any mutation.
+/// budgets fail as ownership/observation errors before any mutation, except
+/// the byte budget on the thread catalog (not on `loaded`): a large catalog is
+/// ordinary, so it stops paging and keeps the rows read, newest first.
 const LIST_PAGE_LIMIT: usize = 64;
 const LIST_BYTES_LIMIT: usize = 512 << 10;
 const LIST_BUDGET: Duration = Duration::from_secs(30);
@@ -970,7 +972,7 @@ impl Connection {
                 return Err("thread/list page limit reached".into());
             }
             if bytes > LIST_BYTES_LIMIT {
-                return Err("thread/list byte limit reached".into());
+                break;
             }
             if started.elapsed() > LIST_BUDGET {
                 return Err("thread/list budget exhausted".into());
@@ -1627,19 +1629,21 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pagination_byte_cap_stops_oversized_hosts() {
+    async fn a_thread_list_past_the_byte_budget_is_a_completed_partial_refresh() {
+        // Every page passes the budget's two fifths and offers another.
         let fixture = fixture(|req| {
             let result = match str_field(req, "method") {
-                "thread/list" => json!({"data":[{"id":"t","status":"idle"}],"nextCursor":format!("cursor-{}", req["id"]),"pad":"x".repeat(2 << 20)}),
-                "thread/loaded/list" => json!({"data":["t"]}),
+                "thread/list" => json!({"data":[{"id":format!("t{}", req["id"]),"status":"idle"}],"nextCursor":format!("cursor-{}", req["id"]),"pad":"x".repeat(LIST_BYTES_LIMIT * 2 / 5)}),
+                "thread/loaded/list" => json!({"data":[]}),
                 method => panic!("unexpected method {method}"),
             };
             vec![json!({"id":req["id"],"result":result})]
         })
         .await;
-        let connection = fixture.client.ensure(false).await.unwrap().unwrap();
-        let error = connection.threads(true).await.unwrap_err();
-        assert!(error.contains("byte limit"), "{error}");
+        fixture.client.refresh().await.unwrap();
+        let cache = fixture.client.inner.data.cache.lock().unwrap();
+        assert_eq!(cache.rows.len(), 3, "{:?}", cache.rows);
+        assert!(cache.full_at.is_some());
     }
 
     #[cfg(unix)]
