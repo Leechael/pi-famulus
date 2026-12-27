@@ -1186,7 +1186,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         if notice_role == ConnRole::Parent {
             if let Some(file) = notice_file.as_deref() {
                 st.hosted
-                    .claim_owner(notice_session.as_deref().unwrap_or(""), Some(file));
+                    .claim_owner(conn_id, notice_session.as_deref().unwrap_or(""), Some(file));
             }
         }
         (st.started_at_ms, notice)
@@ -1977,8 +1977,10 @@ async fn run_agent_gc(
     finished_agent_retention_ms: u64,
     subagent_session_retention_ms: u64,
 ) {
-    let (home, evicted, ids_at, keep_ids, warm_ids, referenced_files) = {
+    let (home, evicted, ids_at, keep_ids, warm_ids, referenced_files, claimed) = {
         let st = state.lock().unwrap();
+        // First, so eviction knows whether claims are safe without records.
+        let claimed = st.hosted.claimed_files();
         let evicted = st.hosted.evict_parked_for_gc(
             parked_retention_ms,
             crate::gc::MAX_PARKED_AGENTS,
@@ -1997,6 +1999,7 @@ async fn run_agent_gc(
             keep_ids,
             warm_ids,
             referenced_files,
+            claimed,
         )
     };
     let home_sweep = home.clone();
@@ -2010,6 +2013,7 @@ async fn run_agent_gc(
                 crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
                 crate::gc::MAX_PARKED_AGENTS,
                 ids_at,
+                claimed.is_ok(),
             );
             ids.extend(disk_removed);
             ids.sort();
@@ -2019,11 +2023,24 @@ async fn run_agent_gc(
                 &warm_ids,
                 finished_agent_retention_ms,
             );
-            let cold_sessions = crate::gc::sweep_subagent_sessions(
-                &home_sweep,
-                &referenced_files,
-                subagent_session_retention_ms,
-            );
+            let cold_sessions = match claimed {
+                Ok(claimed) => {
+                    let mut keep = referenced_files;
+                    keep.extend(claimed.iter().map(|f| f.to_string_lossy().into_owned()));
+                    crate::gc::sweep_subagent_sessions(
+                        &home_sweep,
+                        &keep,
+                        subagent_session_retention_ms,
+                    )
+                }
+                Err(e) => {
+                    lifecycle::log_line(
+                        &home_sweep,
+                        &format!("gc: session archives kept: claimed sessions: {e}"),
+                    );
+                    0
+                }
+            };
             (ids, session_agents, cold_sessions)
         })
         .await
@@ -6771,6 +6788,165 @@ mod tests {
             .map(|i| format!("ch_{i:04}"))
             .collect();
         assert_eq!(ids_after_a_tick("cap-mixed", &records).await, kept);
+    }
+
+    /// Legacy child sessions of parked records idle for 25 hours, in pi's
+    /// default per-cwd directory, as an upgraded daemon finds them.
+    struct LegacyHome {
+        home: PathBuf,
+    }
+
+    impl LegacyHome {
+        fn new(tag: &str) -> LegacyHome {
+            let home = gc_home(tag);
+            std::fs::create_dir_all(home.join("pi/sessions/--w-a--")).unwrap();
+            std::fs::create_dir_all(home.join("agents")).unwrap();
+            LegacyHome { home }
+        }
+
+        fn child(&self, id: &str, claimed: bool, file_age_days: u64) -> PathBuf {
+            let file = self
+                .home
+                .join(format!("pi/sessions/--w-a--/2026-01-01_{id}.jsonl"));
+            std::fs::write(&file, format!("conversation of {id}")).unwrap();
+            set_age(&file, file_age_days * 86_400_000);
+            parked_record(&self.home, id, "s1", now_ms() - 25 * 3_600_000);
+            let record = self.home.join(format!("agents/{id}.json"));
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            v["session_file"] = serde_json::json!(file);
+            v["claimed"] = serde_json::json!(claimed);
+            std::fs::write(&record, v.to_string()).unwrap();
+            set_age(&record, 60_000);
+            file
+        }
+
+        fn archived(&self, file: &std::path::Path) -> PathBuf {
+            self.home
+                .join("agents/sessions")
+                .join(file.file_name().unwrap())
+        }
+
+        fn assert_kept(&self, file: &std::path::Path, id: &str) {
+            assert_eq!(
+                std::fs::read_to_string(file).ok(),
+                Some(format!("conversation of {id}")),
+                "{id}"
+            );
+            assert!(!self.archived(file).exists(), "{id}");
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.home.join("manager.log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for LegacyHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    type Migrating = Option<crate::hosted::session_migration::Migration>;
+
+    /// A daemon start, in the order `spawn_session_gc` takes: find the legacy
+    /// directories, then agent GC.
+    async fn start_legacy(home: &std::path::Path) -> (Shared, Migrating) {
+        let state = daemon_over(home);
+        let migration = Some(crate::hosted::session_migration::Migration::discover(home));
+        agent_gc(&state, 60 * 86_400_000).await;
+        (state, migration)
+    }
+
+    async fn agent_gc(state: &Shared, archive_retention_ms: u64) {
+        let day = 86_400_000;
+        run_agent_gc(state, day, day, archive_retention_ms).await;
+    }
+
+    #[tokio::test]
+    async fn a_claimed_session_file_survives_eviction_migration_and_the_archive_sweep() {
+        let legacy = LegacyHome::new("claimed");
+        let recent = legacy.child("ch_0000000a", true, 2);
+        let old = legacy.child("ch_0000000b", true, 61);
+        let sibling = legacy.child("ch_0000000c", false, 2);
+
+        let (state, mut migration) = start_legacy(&legacy.home).await;
+        assert!(record_ids(&legacy.home).is_empty(), "all three evicted");
+        run_session_migration(&state, &mut migration).await;
+        assert!(!sibling.exists() && legacy.archived(&sibling).exists());
+        agent_gc(&state, 0).await;
+
+        legacy.assert_kept(&recent, "ch_0000000a");
+        legacy.assert_kept(&old, "ch_0000000b");
+        assert!(!legacy.archived(&sibling).exists(), "expired archive stays");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_claimed_set_stops_migration_and_archive_deletion() {
+        let legacy = LegacyHome::new("corrupt");
+        let claimed = legacy.child("ch_0000000a", true, 2);
+        let unclaimed = legacy.child("ch_0000000c", false, 2);
+        let orphan = legacy.home.join("agents/sessions/2026_ch_0000000d.jsonl");
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::write(&orphan, "orphan").unwrap();
+        set_age(&orphan, 61 * 86_400_000);
+        std::fs::write(legacy.home.join("claimed-sessions.json"), "[\"trunc").unwrap();
+
+        let (state, mut migration) = start_legacy(&legacy.home).await;
+        run_session_migration(&state, &mut migration).await;
+        agent_gc(&state, 0).await;
+
+        legacy.assert_kept(&claimed, "ch_0000000a");
+        legacy.assert_kept(&unclaimed, "ch_0000000c");
+        assert!(orphan.exists(), "an archive was deleted blind");
+        assert_eq!(
+            record_ids(&legacy.home),
+            ["ch_0000000a"],
+            "the record is the only copy of the claim"
+        );
+        let log = legacy.log();
+        assert!(log.contains("session migration skipped"), "{log}");
+        assert!(log.contains("session archives kept"), "{log}");
+
+        // Repaired: the same daemon carries on.
+        std::fs::remove_file(legacy.home.join("claimed-sessions.json")).unwrap();
+        run_session_migration(&state, &mut migration).await;
+        agent_gc(&state, 60 * 86_400_000).await;
+        assert!(legacy.archived(&unclaimed).exists());
+        assert!(!orphan.exists());
+        legacy.assert_kept(&claimed, "ch_0000000a");
+    }
+
+    #[tokio::test]
+    async fn a_claim_made_at_runtime_outlives_its_record_across_restarts() {
+        let legacy = LegacyHome::new("runtime-claim");
+        let claimed = legacy.child("ch_0000000a", false, 2);
+        let sibling = legacy.child("ch_0000000c", false, 2);
+        // Fresh enough to be loaded, and claimable.
+        for id in ["ch_0000000a", "ch_0000000c"] {
+            let record = legacy.home.join(format!("agents/{id}.json"));
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            v["idle_since"] = serde_json::json!(now_ms());
+            std::fs::write(&record, v.to_string()).unwrap();
+            set_age(&record, 60_000);
+        }
+        let (state, _) = start_legacy(&legacy.home).await;
+        {
+            let st = state.lock().unwrap();
+            let file = claimed.to_str().unwrap();
+            assert!(st.hosted.claim_owner(7, "owner", Some(file)).is_some());
+            st.hosted.drop_conn(7);
+            let evicted = st.hosted.evict_parked_for_gc(0, 0, 0, now_ms());
+            assert_eq!(evicted, ["ch_0000000a", "ch_0000000c"]);
+        }
+        drop(state);
+
+        let (state, mut migration) = start_legacy(&legacy.home).await;
+        run_session_migration(&state, &mut migration).await;
+
+        legacy.assert_kept(&claimed, "ch_0000000a");
+        assert!(legacy.archived(&sibling).exists());
     }
 
     /// Past the cap, memory drops the disconnected sessions longest unseen.

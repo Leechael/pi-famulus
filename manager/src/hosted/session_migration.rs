@@ -206,6 +206,13 @@ impl Migration {
     /// Move up to `limit` files. One candidate per child: the file its agent
     /// names, else the newest.
     pub fn pass(&mut self, hosted: &Hosted, now: u64, limit: usize) -> Pass {
+        if let Err(e) = hosted.claimed_files() {
+            crate::lifecycle::log_line(
+                &self.home,
+                &format!("session migration skipped: claimed sessions: {e}"),
+            );
+            return Pass::default();
+        }
         let archive = archive_dir(&self.home);
         let mut scanned = self.scan();
         scanned.sort_by_key(|p| std::cmp::Reverse(modified_ms(p)));
@@ -314,7 +321,7 @@ impl Hosted {
         if open {
             return Outcome::Skipped { retry: true };
         }
-        if g.agents.values().any(|a| owns(a) && a.claimed) {
+        if g.claims.holds(file) || g.agents.values().any(|a| owns(a) && a.claimed) {
             return Outcome::Skipped { retry: false };
         }
         // The agent has moved on to another file: this one is not current.
@@ -499,7 +506,7 @@ mod tests {
             .unwrap()
             .residency = "warm".into();
         let claimed_file = claimed.to_string_lossy().into_owned();
-        hosted.claim_owner("owner", Some(&claimed_file)).unwrap();
+        hosted.claim_owner(1, "owner", Some(&claimed_file)).unwrap();
         let mut migration = Migration::discover(&legacy.home);
 
         let first = pass(&mut migration, &hosted);
@@ -528,7 +535,7 @@ mod tests {
         let file = legacy.child("ch_0000000c");
         let claimed_file = file.to_string_lossy().into_owned();
         let owner = legacy.load();
-        owner.claim_owner("owner", Some(&claimed_file)).unwrap();
+        owner.claim_owner(1, "owner", Some(&claimed_file)).unwrap();
         drop(owner);
         for _ in 0..2 {
             let hosted = legacy.load();

@@ -356,13 +356,18 @@ pub fn over_parked_caps(
 struct RecordStamp {
     idle_since: Option<u64>,
     parent_session: Option<String>,
+    #[serde(default)]
+    claimed: bool,
+    driver: Option<String>,
 }
 
 /// Sweep `<home>/agents/*.json` files: those not in `keep_ids` older than
 /// `retention_ms`, then whatever [`over_parked_caps`] selects among all records
 /// on disk, loaded or not. A record's age is its persisted `idle_since`, else
 /// its mtime. Records in `keep_ids` stay. `now` is when `keep_ids` was taken:
-/// neither rule removes a record written since. Returns the removed child IDs.
+/// neither rule removes a record written since. Without `claims_saved` a
+/// record carrying a user's claim is the only copy of it, and stays. Returns
+/// the removed child IDs.
 pub fn sweep_agents_disk_at(
     home: &Path,
     keep_ids: &HashSet<String>,
@@ -370,6 +375,7 @@ pub fn sweep_agents_disk_at(
     max_per_parent: usize,
     max_parked: usize,
     now: u64,
+    claims_saved: bool,
 ) -> Vec<String> {
     let mut removed = Vec::new();
     let Ok(rd) = fs::read_dir(home.join("agents")) else {
@@ -402,7 +408,10 @@ pub fn sweep_agents_disk_at(
         let idle_since = stamp.idle_since.unwrap_or(mtime);
         // Before retention: a child spawned during this sweep is not in
         // `keep_ids` yet, and its record is as old as its `idle_since` says.
-        let held = keep_ids.contains(stem) || mtime.saturating_add(MTIME_SLACK_MS) > now;
+        let claim = stamp.claimed || stamp.driver.as_deref() == Some("external");
+        let held = keep_ids.contains(stem)
+            || mtime.saturating_add(MTIME_SLACK_MS) > now
+            || (claim && !claims_saved);
         if !held && idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms {
             if fs::remove_file(&path).is_ok() {
                 removed.push(stem.to_string());
@@ -601,8 +610,10 @@ pub fn sweep_subagent_sessions_at(
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             return;
         }
-        let path_str = path.to_string_lossy();
-        if keep_files.contains(path_str.as_ref()) {
+        let real = crate::hosted::canonical(path);
+        if keep_files.contains(path.to_string_lossy().as_ref())
+            || keep_files.contains(real.to_string_lossy().as_ref())
+        {
             return;
         }
         let mtime = fs::metadata(path)
@@ -785,11 +796,11 @@ mod tests {
         let now = now_ms();
         // Cap=1 evicts 2 of the 3 non-kept agent files while preserving ch_keep.
         // The kept record counts against the cap; the others are past the slack.
-        let removed_cap = sweep_agents_disk_at(&h, &keep, 86_400_000, 10, 2, now + 5_000);
+        let removed_cap = sweep_agents_disk_at(&h, &keep, 86_400_000, 10, 2, now + 5_000, true);
         assert_eq!(removed_cap.len(), 2, "{removed_cap:?}");
         assert!(dir.join("ch_keep.json").exists());
         // Past retention, the last non-kept agent file is swept too.
-        let removed_ttl = sweep_agents_disk_at(&h, &keep, 60_000, 10, 10, now + 120_000);
+        let removed_ttl = sweep_agents_disk_at(&h, &keep, 60_000, 10, 10, now + 120_000, true);
         assert_eq!(removed_ttl.len(), 1, "{removed_ttl:?}");
         assert!(dir.join("ch_keep.json").exists());
         fs::remove_dir_all(&h).ok();
@@ -812,7 +823,7 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(60))
             .unwrap();
-        let removed = sweep_agents_disk_at(&h, &HashSet::new(), 0, 10, 10, now);
+        let removed = sweep_agents_disk_at(&h, &HashSet::new(), 0, 10, 10, now, true);
         assert_eq!(removed, ["ch_old"]);
         assert!(h.join("agents/ch_new.json").exists());
         assert!(prompts.join("ch_new.md").exists());
@@ -827,9 +838,9 @@ mod tests {
         // The prompt is written before `agent_spawn` persists the record.
         fs::write(prompts.join("ch_spawning.md"), "sys").unwrap();
         let none = HashSet::new();
-        sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms());
+        sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms(), true);
         assert!(prompts.join("ch_spawning.md").exists());
-        sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms() + 3_600_000);
+        sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms() + 3_600_000, true);
         assert!(!prompts.join("ch_spawning.md").exists());
         fs::remove_dir_all(&h).ok();
     }
@@ -847,7 +858,7 @@ mod tests {
         fs::write(prompts.join("ch_keep.md"), "sys").unwrap();
         let keep: HashSet<String> = ["ch_keep".to_string()].into();
         let later = now_ms() + ORPHAN_PROMPT_GRACE_MS + 1_000;
-        let removed = sweep_agents_disk_at(&h, &keep, 0, 10, 10, later);
+        let removed = sweep_agents_disk_at(&h, &keep, 0, 10, 10, later, true);
         assert_eq!(removed, ["ch_old"]);
         assert!(!prompts.join("ch_old.md").exists());
         assert!(!prompts.join("ch_orphan.md").exists());

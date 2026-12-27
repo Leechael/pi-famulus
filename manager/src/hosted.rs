@@ -19,7 +19,9 @@ use tokio::sync::{mpsc, oneshot};
 
 const USER_DRIVER_MS: u64 = 10 * 60 * 1000;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+mod claims;
 pub mod session_migration;
+pub(crate) use claims::canonical;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -44,6 +46,7 @@ struct Inner {
     open_files: HashMap<u64, PathBuf>,
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
+    claims: claims::Claims,
 }
 
 struct Agent {
@@ -67,8 +70,11 @@ struct Agent {
     pi_version: Option<String>,
     idle_since: Option<u64>,
     /// An interactive pi has opened this session file. Outlives `driver`,
-    /// which a restart resets; session migration leaves such files in place.
+    /// which a restart resets; see [`claims`].
     claimed: bool,
+    /// The connections of the interactive pis that hold it now. `driver` is
+    /// `external` while there is one.
+    claimers: HashSet<u64>,
     last_user_ms: Option<u64>,
     user_spoke: bool,
     last_text: String,
@@ -125,8 +131,10 @@ struct DiskAgent {
 
 impl Hosted {
     pub fn new(home: PathBuf, notices: mpsc::UnboundedSender<Notice>) -> Self {
+        let claims = claims::Claims::new(&home);
         let hosted = Hosted {
             inner: Arc::new(Mutex::new(Inner {
+                claims,
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
@@ -216,7 +224,7 @@ impl Hosted {
             .agents
             .values()
             .filter(|a| {
-                !a.protected_from_gc()
+                evictable(a, g.claims.durable)
                     && now.saturating_sub(a.idle_since.unwrap_or(now)) >= retention_ms
             })
             .map(|a| a.child_id.clone())
@@ -397,7 +405,12 @@ impl Hosted {
     }
 
     /// Interactive pi opened a parked session file: the daemon will not respawn it.
-    pub fn claim_owner(&self, session_id: &str, session_file: Option<&str>) -> Option<String> {
+    pub fn claim_owner(
+        &self,
+        conn_id: u64,
+        session_id: &str,
+        session_file: Option<&str>,
+    ) -> Option<String> {
         let mut g = self.inner.lock().unwrap();
         let id = session_file
             .and_then(|f| g.by_file.get(f).cloned())
@@ -407,10 +420,23 @@ impl Hosted {
             agent.parent_session = session_id.to_string();
             agent.driver = "external".into();
             agent.claimed = true;
+            agent.claimers.insert(conn_id);
             agent.persist(&home);
+            if let Some(file) = session_file {
+                g.claims.add(Path::new(file));
+            }
+            if let Err(e) = g.claims.sync() {
+                crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
+            }
             return Some(id);
         }
         None
+    }
+
+    /// The claimed session files, merged with the set on disk and saved.
+    /// `Err`: no session file may be moved or deleted.
+    pub fn claimed_files(&self) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+        self.inner.lock().unwrap().claims.sync()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -703,13 +729,30 @@ impl Hosted {
     }
 
     pub fn drop_conn(&self, conn_id: u64) {
-        let mut g = self.inner.lock().unwrap();
-        g.open_files.remove(&conn_id);
-        for agent in g.agents.values_mut() {
-            agent.watchers.remove(&conn_id);
-            if agent.child_conn == Some(conn_id) {
-                agent.child_conn = None;
+        let mut released = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.open_files.remove(&conn_id);
+            let home = g.home.clone();
+            for agent in g.agents.values_mut() {
+                agent.watchers.remove(&conn_id);
+                if agent.child_conn == Some(conn_id) {
+                    agent.child_conn = None;
+                }
+                // The claim on the file stays; the hold on the child ends.
+                if agent.claimers.remove(&conn_id)
+                    && agent.claimers.is_empty()
+                    && agent.driver == "external"
+                {
+                    agent.driver = "parent".into();
+                    agent.idle_since = Some(now_ms());
+                    agent.persist(&home);
+                    released.push(agent.child_id.clone());
+                }
             }
+        }
+        for id in released {
+            self.emit_state(&id);
         }
     }
 
@@ -1108,6 +1151,7 @@ impl Hosted {
             agent.last_settle = Some("failed".into());
             agent.stderr = error.to_string();
             agent.stdin.take();
+            agent.release_dead_driver();
             // Retention counts from the failure (`spawn` cleared the stamp).
             agent.idle_since = Some(now_ms());
         }
@@ -1363,6 +1407,7 @@ impl Hosted {
                 };
                 failed = true;
             }
+            agent.release_dead_driver();
             agent.idle_since = Some(now_ms());
             for (_, tx) in agent.pending.drain() {
                 let _ = tx.send(json!({"success": false, "error": "process exited"}));
@@ -1407,7 +1452,7 @@ impl Hosted {
         // Only what the parked caps keep is loaded, judged over every record
         // at once; agent GC deletes the rest, and the expired, with the same
         // selection (`run_agent_gc`).
-        let mut records: Vec<(u64, bool, DiskAgent)> = rd
+        let parsed: Vec<(u64, DiskAgent)> = rd
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
@@ -1422,7 +1467,29 @@ impl Hosted {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                let idle_since = disk.idle_since.unwrap_or(mtime);
+                Some((disk.idle_since.unwrap_or(mtime), disk))
+            })
+            .collect();
+        // Before anything can evict or move: a claim outlives its record.
+        {
+            let archive = session_migration::archive_dir(&home);
+            let mut g = self.inner.lock().unwrap();
+            for (_, disk) in &parsed {
+                // Records claimed by an earlier daemon carry only the driver.
+                if disk.claimed || disk.driver == "external" {
+                    if let Some(file) = disk.session_file.as_deref() {
+                        let moved = session_migration::repointed(&archive, file);
+                        g.claims.add(Path::new(moved.as_deref().unwrap_or(file)));
+                    }
+                }
+            }
+            if let Err(e) = g.claims.sync() {
+                crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
+            }
+        }
+        let mut records: Vec<(u64, bool, DiskAgent)> = parsed
+            .into_iter()
+            .filter_map(|(idle_since, disk)| {
                 let dirty = disk.residency != "parked"
                     || disk.activity != "idle"
                     || disk.driver != "parent";
@@ -1523,7 +1590,7 @@ fn trim_parked(
     let parked = g
         .agents
         .values()
-        .filter(|a| !a.protected_from_gc())
+        .filter(|a| evictable(a, g.claims.durable))
         .map(|a| crate::gc::ParkedStamp {
             idle_since: a.idle_since.unwrap_or(now),
             child_id: a.child_id.clone(),
@@ -1534,6 +1601,12 @@ fn trim_parked(
     let evicted = crate::gc::over_parked_caps(parked, max_per_session, max_parked);
     remove_agents(g, &evicted);
     evicted
+}
+
+/// GC may drop this agent and its record. One whose claim is not yet in the
+/// claimed set is the only copy of it.
+fn evictable(a: &Agent, claims_durable: bool) -> bool {
+    !a.protected_from_gc() && (claims_durable || !a.claimed)
 }
 
 fn over_cap_ids(g: &Inner) -> Vec<String> {
@@ -1617,6 +1690,7 @@ impl Agent {
             pi_version: None,
             idle_since: None,
             claimed: false,
+            claimers: HashSet::new(),
             last_user_ms: None,
             user_spoke: false,
             last_text: String::new(),
@@ -1638,6 +1712,15 @@ impl Agent {
         self.residency == "warm"
             || matches!(self.activity.as_str(), "running" | "starting")
             || matches!(self.driver.as_str(), "user" | "external")
+    }
+
+    /// Its process is gone, and with it whoever was typing into it. A live
+    /// claim is on the file, not the process, and stays.
+    fn release_dead_driver(&mut self) {
+        if self.claimers.is_empty() {
+            self.driver = "parent".into();
+            self.user_spoke = false;
+        }
     }
 
     fn parent_session_claimed_externally(&self) -> bool {
@@ -2139,7 +2222,9 @@ mod tests {
         park("ch_claimed", "parent", 100, Some(claimed_file));
         // An interactive pi opens the parked child's session file.
         assert_eq!(
-            hosted.claim_owner("owner", Some(claimed_file)).as_deref(),
+            hosted
+                .claim_owner(1, "owner", Some(claimed_file))
+                .as_deref(),
             Some("ch_claimed")
         );
 
@@ -2167,6 +2252,58 @@ mod tests {
         let remaining = hosted.all_ids();
         assert!(!remaining.contains("ch_fill0"));
         assert!(remaining.contains("ch_claimed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claim_drives_the_child_only_while_its_pi_is_connected() {
+        let (dir, hosted) = trim_home("claim-conn");
+        park_at(&hosted, "ch_a", "parent", 100);
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            g.agents.get_mut("ch_a").unwrap().session_file = Some("/s/a.jsonl".into());
+            g.by_file.insert("/s/a.jsonl".into(), "ch_a".into());
+        }
+        hosted.claim_owner(7, "owner", Some("/s/a.jsonl")).unwrap();
+        hosted.claim_owner(8, "owner", Some("/s/a.jsonl")).unwrap();
+        let day = 86_400_000;
+        let later = now_ms() + 2 * day;
+        hosted.drop_conn(7);
+        assert!(hosted.evict_parked_for_gc(day, 10, 10, later).is_empty());
+        let driver = |hosted: &Hosted| hosted.inner.lock().unwrap().agents["ch_a"].driver.clone();
+        assert_eq!(driver(&hosted), "external", "one claimer is still there");
+
+        let before = now_ms();
+        hosted.drop_conn(8);
+        assert_eq!(driver(&hosted), "parent");
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("agents/ch_a.json")).unwrap()).unwrap();
+        assert_eq!(record["driver"], "parent");
+        assert!(record["idle_since"].as_u64().unwrap() >= before);
+        assert!(hosted.evict_parked_for_gc(day, 10, 10, before).is_empty());
+        assert_eq!(hosted.evict_parked_for_gc(day, 10, 10, later), ["ch_a"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_user_driven_child_that_exits_or_fails_is_the_parents_again() {
+        let (dir, hosted) = trim_home("driver-exit");
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            for id in ["ch_exit", "ch_fail"] {
+                let mut a = Agent::new(id, "parent", "r1", id, "t", vec![], "/tmp".into());
+                a.residency = "warm".into();
+                a.activity = "idle".into();
+                a.driver = "user".into();
+                a.generation = 1;
+                g.agents.insert(id.into(), a);
+            }
+        }
+        hosted.on_exit("ch_exit", 1, Some(0));
+        hosted.mark_failed("ch_fail", "boom");
+        let day = 86_400_000;
+        let evicted = hosted.evict_parked_for_gc(day, 10, 10, now_ms() + 2 * day);
+        assert_eq!(evicted, ["ch_exit", "ch_fail"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2354,6 +2491,7 @@ mod tests {
             crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
             crate::gc::MAX_PARKED_AGENTS,
             now_ms(),
+            true,
         );
         let mut left: Vec<String> = std::fs::read_dir(dir.join("agents"))
             .unwrap()

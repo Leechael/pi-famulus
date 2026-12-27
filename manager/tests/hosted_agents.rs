@@ -103,7 +103,11 @@ fn a_warm_agent_keeps_the_daemon_alive_after_its_parent_disconnects() {
     home.settle();
     let mut again = home.connect();
     let hello = again.hello_cli();
-    assert_eq!(hello["ok"], json!(true), "daemon exited while a subagent was warm: {hello}");
+    assert_eq!(
+        hello["ok"],
+        json!(true),
+        "daemon exited while a subagent was warm: {hello}"
+    );
     drop(again);
     drop(daemon);
 }
@@ -124,27 +128,49 @@ fn warm_child_visibility_tracks_daemon_death_and_restart() {
     }).to_string()).unwrap();
     drop(conn);
     let shown = || {
-        let out = home.cli(&["show", "ch_visibility", "--json"], Duration::from_secs(10));
+        let out = home.cli(
+            &["show", "ch_visibility", "--json"],
+            Duration::from_secs(10),
+        );
         assert!(out.status.success(), "{}", out.stderr);
         serde_json::from_str::<Value>(&out.stdout).unwrap()
     };
-    assert_eq!(shown()["agent"]["status"], "running", "warm child outlives parent");
+    assert_eq!(
+        shown()["agent"]["status"],
+        "running",
+        "warm child outlives parent"
+    );
     daemon.kill().unwrap();
     daemon.wait().unwrap();
-    assert_eq!(shown()["agent"]["status"], "interrupted", "dead daemon cannot own warm children");
+    assert_eq!(
+        shown()["agent"]["status"],
+        "interrupted",
+        "dead daemon cannot own warm children"
+    );
     let _restarted = home.start_daemon();
     let mut cli = home.connect();
     cli.hello_cli();
     let lookup = cli.request_ok(json!({"type":"hosted_lookup","session_id":"ch_visibility"}));
     assert_eq!(lookup["hosted"]["residency"], "parked");
-    let disk: Value = serde_json::from_slice(&fs::read(home.path.join("agents/ch_visibility.json")).unwrap()).unwrap();
-    assert_eq!(disk["residency"], "parked", "persist the restart reset for offline readers");
+    let disk: Value =
+        serde_json::from_slice(&fs::read(home.path.join("agents/ch_visibility.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        disk["residency"], "parked",
+        "persist the restart reset for offline readers"
+    );
     assert_eq!(disk["activity"], "idle");
-    assert_eq!(shown()["agent"]["status"], "interrupted", "restart must not resurrect the old process");
+    assert_eq!(
+        shown()["agent"]["status"],
+        "interrupted",
+        "restart must not resurrect the old process"
+    );
     let listed = home.cli(&["ls", "--all", "--json"], Duration::from_secs(10));
     assert!(listed.status.success(), "{}", listed.stderr);
     let rows: Vec<Value> = serde_json::from_str(&listed.stdout).unwrap();
-    assert!(!rows.iter().any(|row| row["id"] == "ch_visibility" && row["running"] == true));
+    assert!(!rows
+        .iter()
+        .any(|row| row["id"] == "ch_visibility" && row["running"] == true));
 }
 
 /// A hosted child's foreground shell must not keep running after the
@@ -219,7 +245,11 @@ for raw in sys.stdin:
         reply({})
 "#;
 
-fn spawn_busy(home: &Home, conn: &mut Conn, child_id: &str) -> (Value, std::path::PathBuf, std::path::PathBuf) {
+fn spawn_busy(
+    home: &Home,
+    conn: &mut Conn,
+    child_id: &str,
+) -> (Value, std::path::PathBuf, std::path::PathBuf) {
     let script = home.path.join("busy-pi.py");
     if !script.exists() {
         fs::write(&script, BUSY_PI).unwrap();
@@ -258,7 +288,11 @@ fn spawn_busy(home: &Home, conn: &mut Conn, child_id: &str) -> (Value, std::path
 #[test]
 fn a_parent_reconnect_within_grace_does_not_abort_a_running_child() {
     let home = Home::new("hosted-grace-rebind");
-    fs::write(home.path.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
+    fs::write(
+        home.path.join("config.json"),
+        r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#,
+    )
+    .unwrap();
     let _daemon = home.start_daemon();
     let mut conn = home.connect();
     conn.hello_ext("sess-grace");
@@ -268,13 +302,19 @@ fn a_parent_reconnect_within_grace_does_not_abort_a_running_child() {
         let text = fs::read_to_string(home.path.join("sessions/sess-grace/events.jsonl")).ok()?;
         text.contains("session.disconnect").then_some(())
     });
-    assert!(disconnected.is_some(), "parent disconnect was never recorded");
+    assert!(
+        disconnected.is_some(),
+        "parent disconnect was never recorded"
+    );
     let mut again = home.connect();
     again.hello_ext("sess-grace");
     home.wait_timer("agent-retention", 250);
     home.advance_now(20_000);
     home.settle();
-    assert!(!abort_file.exists(), "running child was aborted after a same-session reconnect");
+    assert!(
+        !abort_file.exists(),
+        "running child was aborted after a same-session reconnect"
+    );
     let found = again.request_ok(json!({"type": "hosted_lookup", "session_id": "ch_grace01"}));
     assert_eq!(found["hosted"]["activity"], "running", "{found}");
 }
@@ -282,7 +322,11 @@ fn a_parent_reconnect_within_grace_does_not_abort_a_running_child() {
 #[test]
 fn a_parent_that_does_not_reconnect_aborts_after_grace() {
     let home = Home::new("hosted-grace-expire");
-    fs::write(home.path.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
+    fs::write(
+        home.path.join("config.json"),
+        r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#,
+    )
+    .unwrap();
     let _daemon = home.start_daemon();
     let mut supervisor = home.connect();
     supervisor.hello_cli();
@@ -295,11 +339,59 @@ fn a_parent_that_does_not_reconnect_aborts_after_grace() {
         let text = fs::read_to_string(home.path.join("sessions/sess-expire/events.jsonl")).ok()?;
         text.contains("session.disconnect").then_some(())
     });
-    assert!(disconnected.is_some(), "parent disconnect was never recorded");
+    assert!(
+        disconnected.is_some(),
+        "parent disconnect was never recorded"
+    );
     home.wait_timer("agent-retention", 250);
     home.advance_now(15_000);
     home.settle();
     let aborted = poll_until(Duration::from_secs(5), || abort_file.exists().then_some(()));
-    assert!(aborted.is_some(), "running child was not aborted after the disconnect grace elapsed");
+    assert!(
+        aborted.is_some(),
+        "running child was not aborted after the disconnect grace elapsed"
+    );
     drop(supervisor);
+}
+
+/// An interactive pi that opens a parked child's session holds it only while
+/// it is connected.
+#[test]
+fn a_claimed_child_is_spawnable_again_once_the_claimer_is_gone() {
+    let home = Home::new("hosted-claim");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-parent");
+    let spawned = spawn_fake(&home, &mut parent, "ch_c1a1ed00");
+    let session = spawned["session_file"].as_str().unwrap().to_string();
+    fs::write(&session, "{}\n").unwrap();
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_c1a1ed00"}));
+
+    let mut claimer = home.connect();
+    claimer.request_ok(json!({
+        "type": "hello", "client_kind": "extension", "session_id": "sess-claimer",
+        "pi_pid": std::process::id(), "session_file": session,
+        "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+    }));
+    let respawn = |conn: &mut Conn| {
+        let script = home.path.join("fake-pi.py");
+        let mut env = task_env();
+        env["FAKE_SESSION_FILE"] = json!(session);
+        conn.request(json!({
+            "type": "agent_spawn", "child_id": "ch_c1a1ed00", "run_id": "run_hosted",
+            "name": "worker", "argv": ["python3", script], "cwd": "/tmp", "env": env,
+        }))
+    };
+    let refused = respawn(&mut parent);
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+
+    drop(claimer);
+    let again = poll_until(Duration::from_secs(5), || {
+        let reply = respawn(&mut parent);
+        (reply["ok"] == json!(true)).then_some(reply)
+    });
+    assert!(
+        again.is_some(),
+        "still refused after the claimer disconnected"
+    );
 }
