@@ -2674,6 +2674,32 @@ fn g15b_finished_task_survives_a_failed_delete_for_retry() {
 }
 
 #[test]
+fn g2c_doctor_describes_events_rotation_in_the_size_warning() {
+    let home = Home::new("g2c");
+    let dir = home.path.join("sessions/sess-big");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Sparse: only the reported length matters.
+    std::fs::File::create(dir.join("big.output"))
+        .unwrap()
+        .set_len(101 << 20)
+        .unwrap();
+    let warning = |config: &str| {
+        std::fs::write(home.path.join("config.json"), config).unwrap();
+        home.cli(&["doctor"], S(10)).stdout
+    };
+    let on = warning("{}");
+    assert!(
+        on.contains("events.jsonl rotates at logMaxBytes, keeping one old file"),
+        "{on}"
+    );
+    let off = warning(r#"{"logMaxBytes":0}"#);
+    assert!(
+        off.contains("events.jsonl rotation is off (logMaxBytes is 0)"),
+        "{off}"
+    );
+}
+
+#[test]
 fn g2b_doctor_validates_every_retention_key() {
     let home = Home::new("g2b");
     let doctor = |config: &str| {

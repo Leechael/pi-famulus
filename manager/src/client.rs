@@ -1132,7 +1132,8 @@ impl Report {
 /// Longest unix socket path the platform accepts (sun_path minus NUL).
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
-/// Sessions dir size that deserves a warning (events.jsonl has no rotation).
+/// Sessions dir size that deserves a warning (task output and agent records
+/// are bounded by age and count, not by size).
 const SESSIONS_WARN_BYTES: u64 = 100 * 1024 * 1024;
 
 fn dir_size(p: &Path) -> u64 {
@@ -1515,10 +1516,15 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
 
     let size = dir_size(&home.join("sessions"));
     if size > SESSIONS_WARN_BYTES {
+        // The daemon rotates a session's events.jsonl as it writes to it.
+        let rotation = match lifecycle::log_limits(home).0 {
+            0 => "events.jsonl rotation is off (logMaxBytes is 0)",
+            _ => "events.jsonl rotates at logMaxBytes, keeping one old file",
+        };
         r.warn(
             "sessions dir",
             format!(
-                "{} MiB (no rotation yet; consider pruning old sessions)",
+                "{} MiB ({rotation}; consider pruning old sessions)",
                 size >> 20
             ),
         );
