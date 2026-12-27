@@ -154,10 +154,6 @@ pub struct DaemonState {
     /// Active (hello-completed) connections; the §3.2 idle rule counts these.
     pub conns: HashMap<u64, ConnHandle>,
     pub sessions: HashMap<String, SessionEntry>,
-    /// O(1) FIFO order for disconnected sessions (oldest at front).
-    pub disconnected_sessions_fifo: std::collections::VecDeque<String>,
-    /// O(1) FIFO order for recently disconnected empty sessions on disk.
-    pub empty_sessions_fifo: std::collections::VecDeque<String>,
     pub next_conn_id: u64,
     pub idle_timer: Option<tokio::task::JoinHandle<()>>,
     pub shutdown: bool,
@@ -263,8 +259,6 @@ impl DaemonState {
             registry,
             conns: HashMap::new(),
             sessions: HashMap::new(),
-            disconnected_sessions_fifo: std::collections::VecDeque::new(),
-            empty_sessions_fifo: std::collections::VecDeque::new(),
             next_conn_id: 1,
             idle_timer: None,
             shutdown: false,
@@ -481,8 +475,6 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
                 ended_clean: false,
             },
         );
-        st.disconnected_sessions_fifo
-            .push_back(s.session_id.clone());
     }
     // Immediately shed excess disconnected sessions carried from an older
     // daemon image so `status` and memory recover on handover without restart.
@@ -1304,9 +1296,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
     // ---- disconnect (§3.2: socket close marks the session disconnected) ----
     {
         let mut st = state.lock().unwrap();
-        if let Some(evicted) = remove_conn(&mut st, conn_id, "closed") {
-            spawn_empty_session_removal(&state, evicted);
-        }
+        remove_conn(&mut st, conn_id, "closed");
     }
     close_intercom_port(&state, conn_id).await;
     maybe_arm_idle_timer(&state);
@@ -1358,9 +1348,7 @@ fn register_conn(
                     .try_send(encode_event(&EventKind::SessionRebound {}));
                 old_h.die.notify_one();
             }
-            if let Some(evicted) = remove_conn(&mut st, old_id, "rebound") {
-                spawn_empty_session_removal(state, evicted);
-            }
+            remove_conn(&mut st, old_id, "rebound");
         }
         let now = now_ms();
         // `connected_at` is the first hello this manager saw for the session;
@@ -1418,10 +1406,7 @@ fn register_conn(
     Ok(conn_id)
 }
 
-/// Returns an evicted empty session whose directory the caller hands to
-/// [`spawn_empty_session_removal`].
-#[must_use]
-fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) -> Option<crate::gc::Candidate> {
+fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
     if let Some(h) = st.conns.remove(&conn_id) {
         if h.supervisor {
             let _ = st.supervision.send(SupervisionRequest {
@@ -1446,7 +1431,6 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) -> Option<crate::g
                 }
             }
         }
-        let mut evicted_empty_dir: Option<crate::gc::Candidate> = None;
         if let Some(sid) = &h.session_id {
             let home = st.home.clone();
             let owns = st
@@ -1469,28 +1453,6 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) -> Option<crate::g
                         None,
                         serde_json::json!({ "reason": reason }),
                     );
-                    st.disconnected_sessions_fifo.push_back(sid.clone());
-                    let has_tasks = st
-                        .registry
-                        .tasks
-                        .values()
-                        .any(|e| e.record.session_id == *sid);
-                    if !has_tasks {
-                        st.empty_sessions_fifo.push_back(sid.clone());
-                        while st.empty_sessions_fifo.len() > crate::gc::MAX_EMPTY_SESSIONS {
-                            let Some(oldest) = st.empty_sessions_fifo.pop_front() else {
-                                break;
-                            };
-                            if oldest != *sid
-                                && st.sessions.get(&oldest).is_none_or(|e| e.conn_id.is_none())
-                            {
-                                let path = home.join("sessions").join(&oldest);
-                                evicted_empty_dir =
-                                    Some(crate::gc::Candidate { sid: oldest, path });
-                                break;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1499,9 +1461,7 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) -> Option<crate::g
         }
         prune_disconnected_sessions_locked(st);
         st.load_notify.notify_one();
-        return evicted_empty_dir;
     }
-    None
 }
 
 /// A session's subscription to carry over an upgrade, and how far its
@@ -1545,9 +1505,7 @@ pub fn close_all_connections(
         if let Some(h) = st.conns.get(&id) {
             h.die.notify_one();
         }
-        if let Some(evicted) = remove_conn(&mut st, id, why) {
-            spawn_empty_session_removal(state, evicted);
-        }
+        remove_conn(&mut st, id, why);
     }
     (carried, writers)
 }
@@ -1640,40 +1598,25 @@ pub(crate) fn active_session_ids_locked(st: &DaemonState) -> HashSet<String> {
 }
 
 /// Cap disconnected, workless sessions in `st.sessions` to
-/// [`DISCONNECTED_SESSIONS_MEM_MAX`] in O(1) amortized time using
-/// `disconnected_sessions_fifo` (falling back to a sort only if the FIFO
-/// somehow runs dry). Decouples daemon RAM and `StatusOk` from disk retention.
+/// [`DISCONNECTED_SESSIONS_MEM_MAX`], dropping the longest unseen first.
+/// Decouples daemon RAM and `StatusOk` from disk retention.
 pub(crate) fn prune_disconnected_sessions_locked(st: &mut DaemonState) {
     if st.sessions.len() <= DISCONNECTED_SESSIONS_MEM_MAX {
         return;
     }
     let keep = active_session_ids_locked(st);
-    let mut disconnected = st.sessions.len().saturating_sub(keep.len());
-    while disconnected > DISCONNECTED_SESSIONS_MEM_MAX {
-        let Some(sid) = st.disconnected_sessions_fifo.pop_front() else {
-            break;
-        };
-        if keep.contains(&sid) {
-            continue;
-        }
-        if st.sessions.remove(&sid).is_some() {
-            disconnected = disconnected.saturating_sub(1);
-        }
-    }
-    if disconnected > DISCONNECTED_SESSIONS_MEM_MAX {
-        let mut evictable: Vec<(u64, String)> = st
-            .sessions
-            .iter()
-            .filter(|(sid, _)| !keep.contains(*sid))
-            .map(|(sid, s)| (s.last_seen, sid.clone()))
-            .collect();
-        evictable.sort_by_key(|(ts, _)| *ts);
-        let excess = evictable
-            .len()
-            .saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
-        for (_, sid) in evictable.into_iter().take(excess) {
-            st.sessions.remove(&sid);
-        }
+    let mut evictable: Vec<(u64, String)> = st
+        .sessions
+        .iter()
+        .filter(|(sid, _)| !keep.contains(*sid))
+        .map(|(sid, s)| (s.last_seen, sid.clone()))
+        .collect();
+    evictable.sort_unstable();
+    let excess = evictable
+        .len()
+        .saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
+    for (_, sid) in evictable.into_iter().take(excess) {
+        st.sessions.remove(&sid);
     }
 }
 
@@ -1859,8 +1802,8 @@ const SESSION_GC_COMMIT_BATCH: usize = 256;
 /// The point where a session removal becomes real. Under the state lock, so a
 /// Hello lands wholly before or after it: each candidate chosen at `chosen_at`
 /// has its directory renamed into the trash for the caller to delete off-lock
-/// ([`crate::gc::empty_trash`]). `forget` also drops the session and its tasks
-/// from memory. Returns the ids removed.
+/// ([`crate::gc::empty_trash`]), and the session and its tasks leave memory.
+/// Returns the ids removed.
 ///
 /// Spared: sessions active now, sessions seen since `chosen_at`, and all of
 /// them during the post-upgrade grace (`hold_idle`), when restored sessions
@@ -1869,7 +1812,6 @@ fn commit_session_removals(
     st: &mut DaemonState,
     batch: &[crate::gc::Candidate],
     chosen_at: u64,
-    forget: bool,
 ) -> Vec<String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if st.hold_idle {
@@ -1894,7 +1836,7 @@ fn commit_session_removals(
             removed.push(c.sid.clone());
         }
     }
-    if forget && !removed.is_empty() {
+    if !removed.is_empty() {
         let gone: HashSet<&String> = removed.iter().collect();
         st.registry
             .tasks
@@ -1902,26 +1844,6 @@ fn commit_session_removals(
         st.sessions.retain(|sid, _| !gone.contains(sid));
     }
     removed
-}
-
-/// Delete an artifact-less session directory the disconnect path evicted.
-fn spawn_empty_session_removal(state: &Shared, candidate: crate::gc::Candidate) {
-    let Ok(rt) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let state = state.clone();
-    let chosen_at = now_ms();
-    rt.spawn_blocking(move || {
-        if !candidate.path.is_dir() || crate::gc::session_dir_has_artifacts(&candidate.path) {
-            return;
-        }
-        let home = {
-            let mut st = state.lock().unwrap();
-            commit_session_removals(&mut st, &[candidate], chosen_at, false);
-            st.home.clone()
-        };
-        crate::gc::empty_trash(&home);
-    });
 }
 
 async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u64) {
@@ -1940,7 +1862,7 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
         let mut removed = Vec::new();
         for batch in found.chunks(SESSION_GC_COMMIT_BATCH) {
             let mut st = state_sweep.lock().unwrap();
-            removed.extend(commit_session_removals(&mut st, batch, chosen_at, true));
+            removed.extend(commit_session_removals(&mut st, batch, chosen_at));
         }
         crate::gc::empty_trash(&home_sweep);
         removed
@@ -6593,7 +6515,7 @@ mod tests {
         gc_task(&mut st, "back", "sh_back", TaskStatus::Completed);
         gc_task(&mut st, "gone", "sh_gone", TaskStatus::Completed);
 
-        let removed = commit_session_removals(&mut st, &found, chosen_at, true);
+        let removed = commit_session_removals(&mut st, &found, chosen_at);
 
         assert_eq!(removed, ["gone"]);
         let sessions = st.home.join("sessions");
@@ -6623,13 +6545,13 @@ mod tests {
         let (state, found, chosen_at) = gc_fixture("hold", &["restored"]);
         let mut st = state.lock().unwrap();
         st.hold_idle = true;
-        assert!(commit_session_removals(&mut st, &found, chosen_at, true).is_empty());
+        assert!(commit_session_removals(&mut st, &found, chosen_at).is_empty());
         assert!(st.sessions.contains_key("restored"));
         assert!(st.home.join("sessions/restored").is_dir());
 
         st.hold_idle = false;
         assert_eq!(
-            commit_session_removals(&mut st, &found, chosen_at, true),
+            commit_session_removals(&mut st, &found, chosen_at),
             ["restored"]
         );
         assert!(!st.sessions.contains_key("restored"));
@@ -6673,6 +6595,63 @@ mod tests {
         run_agent_gc(&state, day, day, 0).await;
         assert!(parked.exists(), "resumable child lost its session");
         assert!(!orphan.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Past the cap, memory drops the disconnected sessions longest unseen.
+    #[tokio::test]
+    async fn pruning_evicts_the_inactive_sessions_longest_unseen() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-prune-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, _rx) = mpsc::channel(8);
+        // A Hello and a disconnect, then `last_seen` as given.
+        let visit = |sid: &str, last_seen: u64| {
+            install_test_session(&state, tx.clone(), writer.clone());
+            let mut st = state.lock().unwrap();
+            st.conns.get_mut(&1).unwrap().session_id = Some(sid.into());
+            st.sessions.remove("sess");
+            st.sessions.insert(sid.into(), gc_session(Some(1), 0));
+            remove_conn(&mut st, 1, "closed");
+            if let Some(s) = st.sessions.get_mut(sid) {
+                s.last_seen = last_seen;
+            }
+        };
+        let cap = DISCONNECTED_SESSIONS_MEM_MAX;
+        for i in 0..cap {
+            visit(&format!("s{i:04}"), 10 + i as u64);
+        }
+        // Reconnected and gone again: now the most recently seen of them.
+        visit("s0000", 10_000);
+        {
+            let mut st = state.lock().unwrap();
+            st.sessions.insert("live".into(), gc_session(Some(7), 1));
+            st.sessions.insert("busy".into(), gc_session(None, 1));
+            st.sessions.insert("parent".into(), gc_session(None, 1));
+            gc_task(&mut st, "busy", "sh_busy", TaskStatus::Running);
+            st.hosted.insert_warm_for_test("ch_warm", "parent");
+        }
+        for i in 0..3 {
+            visit(&format!("new{i}"), 20_000 + i);
+        }
+        let mut st = state.lock().unwrap();
+        prune_disconnected_sessions_locked(&mut st);
+        let mut expected: Vec<String> = (4..cap).map(|i| format!("s{i:04}")).collect();
+        expected
+            .extend(["s0000", "live", "busy", "parent", "new0", "new1", "new2"].map(String::from));
+        expected.sort();
+        let mut left: Vec<String> = st.sessions.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left.len(), expected.len());
+        assert_eq!(left, expected);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -6958,7 +6937,7 @@ mod tests {
         // `conn_id` must fail closed instead of degrading to `Access::Cli`.
         {
             let mut st = state.lock().unwrap();
-            assert!(remove_conn(&mut st, 1, "rebound").is_none());
+            remove_conn(&mut st, 1, "rebound");
         }
         let err = handle_list(&state, 1, default_filter()).unwrap_err();
         assert_eq!(err.code, E_INTERNAL);

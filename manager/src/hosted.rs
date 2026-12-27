@@ -128,6 +128,14 @@ impl Hosted {
         hosted
     }
 
+    /// A warm child of `parent` with no process, for daemon tests.
+    #[cfg(test)]
+    pub(crate) fn insert_warm_for_test(&self, child_id: &str, parent: &str) {
+        let mut a = Agent::new(child_id, parent, "r", child_id, "t", vec![], "/tmp".into());
+        a.residency = "warm".into();
+        self.inner.lock().unwrap().agents.insert(child_id.into(), a);
+    }
+
     pub fn watcher_ids(&self, child_id: &str) -> Vec<u64> {
         self.inner
             .lock()
