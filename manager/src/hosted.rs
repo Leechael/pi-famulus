@@ -53,6 +53,8 @@ struct Inner {
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
     claims: claims::Claims,
+    /// Found while loading the records, until the daemon takes it.
+    migration: Option<session_migration::Migration>,
 }
 
 struct Agent {
@@ -151,6 +153,7 @@ impl Hosted {
         let hosted = Hosted {
             inner: Arc::new(Mutex::new(Inner {
                 claims,
+                migration: None,
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
@@ -162,6 +165,11 @@ impl Hosted {
         };
         hosted.load();
         hosted
+    }
+
+    /// The session migration as discovered by the load, once.
+    pub fn take_migration(&self) -> Option<session_migration::Migration> {
+        self.inner.lock().unwrap().migration.take()
     }
 
     /// A warm child of `parent` with no process, for daemon tests.
@@ -466,15 +474,24 @@ impl Hosted {
         )
     }
 
-    /// A Hello's session file: registered as open and, for `claimant` (a
-    /// user's pi), claimed in one hold of the lock, so no sweep or migration
-    /// sees the one without the other.
-    pub fn open_session(&self, conn_id: u64, session_file: &str, claimant: Option<&str>) {
+    /// A Hello's session file: registered as open and, unless the hosted child
+    /// itself says so, claimed if it is a child's file. `claimant` (a user's
+    /// pi) also takes the parked child. One hold of the lock, so no sweep or
+    /// migration sees the one without the other.
+    pub fn open_session(
+        &self,
+        conn_id: u64,
+        session_file: &str,
+        by_child: bool,
+        claimant: Option<&str>,
+    ) {
         let mut g = self.inner.lock().unwrap();
         g.open_files
             .insert(conn_id, canonical(Path::new(session_file)));
         if let Some(session_id) = claimant {
             claim_locked(&mut g, conn_id, session_id, session_file);
+        }
+        if !by_child {
             claim_child_file(&mut g, Path::new(session_file));
         }
     }
@@ -791,9 +808,9 @@ impl Hosted {
         g.connected.insert(conn_id, session_id.to_string());
     }
 
-    /// A connected pi session has `session_file` open.
+    /// `session_file` is open on `conn_id`, claiming nothing.
     pub fn session_opened(&self, conn_id: u64, session_file: &str) {
-        self.open_session(conn_id, session_file, None);
+        self.open_session(conn_id, session_file, true, None);
     }
 
     pub fn drop_conn(&self, conn_id: u64) {
@@ -1522,23 +1539,27 @@ impl Hosted {
     fn load(&self) {
         let home = self.inner.lock().unwrap().home.clone();
         let dir = home.join("agents");
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return;
-        };
+        let entries = std::fs::read_dir(&dir).into_iter().flatten();
+        let mut named: Vec<PathBuf> = Vec::new();
         let retention_ms = crate::gc::parked_agent_retention_ms(&home)
             .unwrap_or(crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS);
         let now = now_ms();
         // Only what the parked caps keep is loaded, judged over every record
         // at once; agent GC deletes the rest, and the expired, with the same
         // selection (`run_agent_gc`).
-        let parsed: Vec<(u64, DiskAgent)> = rd
+        let parsed: Vec<(u64, DiskAgent)> = entries
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     return None;
                 }
-                let disk: DiskAgent = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                let bytes = std::fs::read(&path).ok()?;
+                let Ok(disk) = serde_json::from_slice::<DiskAgent>(&bytes) else {
+                    named.extend(session_migration::recorded_file(&bytes));
+                    return None;
+                };
+                named.extend(disk.session_file.as_deref().map(PathBuf::from));
                 let mtime = entry
                     .metadata()
                     .ok()
@@ -1549,7 +1570,12 @@ impl Hosted {
                 Some((disk.idle_since.unwrap_or(mtime), disk))
             })
             .collect();
-        // Before anything can evict or move: a claim outlives its record.
+        // Before anything can evict or move, and before the daemon accepts: a
+        // claim outlives its record, and the records name the directories.
+        {
+            let found = session_migration::Migration::from_session_files(&home, named.into_iter());
+            self.inner.lock().unwrap().migration = Some(found);
+        }
         {
             let archive = session_migration::archive_dir(&home);
             let mut g = self.inner.lock().unwrap();
@@ -1740,16 +1766,10 @@ fn child_by_file(g: &Inner, file: &str) -> Option<String> {
         .map(|(_, id)| id.clone())
 }
 
-/// A user's pi opened a child's session file, record or no record: the file
-/// is theirs from now on.
+/// Someone other than the child opened a child's session file, record or no
+/// record: the file is theirs from now on.
 fn claim_child_file(g: &mut Inner, file: &Path) {
-    let recorded: Vec<PathBuf> = g
-        .agents
-        .values()
-        .filter_map(|a| Path::new(a.session_file.as_deref()?).parent())
-        .map(Path::to_path_buf)
-        .collect();
-    if !session_migration::is_child_session(&g.home, &recorded, file) {
+    if !session_migration::is_child_session(&g.home, file) {
         return;
     }
     g.claims.add(file);

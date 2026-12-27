@@ -76,27 +76,22 @@ fn is_per_cwd(dir: &Path) -> bool {
 }
 
 /// Whether `file` is a hosted child's session file: anything in the archive,
-/// or a child's file where the migration looks or a record points.
-pub(super) fn is_child_session(home: &Path, recorded: &[PathBuf], file: &Path) -> bool {
-    let Some(dir) = file.parent() else {
-        return false;
-    };
-    if same_dir(dir, &archive_dir(home)) {
-        return true;
+/// or a file with a child's name wherever it is. No record or known directory
+/// is needed: a pi may open it before the daemon has heard of either.
+pub(super) fn is_child_session(home: &Path, file: &Path) -> bool {
+    child_id_of(file).is_some()
+        || file
+            .parent()
+            .is_some_and(|dir| same_dir(dir, &archive_dir(home)))
+}
+
+/// The session file a control record names, however little else of it parses.
+pub(super) fn recorded_file(record: &[u8]) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        session_file: Option<PathBuf>,
     }
-    if child_id_of(file).is_none() {
-        return false;
-    }
-    let saved: Vec<PathBuf> = fs::read(state_path(home))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    saved.iter().chain(recorded).any(|known| {
-        same_dir(known, dir)
-            || (is_per_cwd(known)
-                && is_per_cwd(dir)
-                && matches!((known.parent(), dir.parent()), (Some(a), Some(b)) if same_dir(a, b)))
-    })
+    serde_json::from_slice::<Record>(record).ok()?.session_file
 }
 
 /// One of pi's session flags in argv: where it sits and what it names.
@@ -236,25 +231,27 @@ impl Migration {
     /// Call before GC evicts records: their `session_file`s are how the
     /// directories are found.
     pub fn discover(home: &Path) -> Migration {
-        #[derive(serde::Deserialize)]
-        struct Record {
-            session_file: Option<PathBuf>,
-        }
+        let records = fs::read_dir(home.join("agents")).into_iter().flatten();
+        let named = records
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .filter_map(|p| recorded_file(&fs::read(p).ok()?));
+        Migration::from_session_files(home, named)
+    }
+
+    /// [`Migration::discover`] for a caller that has read the records already:
+    /// `named` are their session files.
+    pub(super) fn from_session_files(
+        home: &Path,
+        named: impl Iterator<Item = PathBuf>,
+    ) -> Migration {
         let mut dirs: Vec<PathBuf> = fs::read(state_path(home))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let records = fs::read_dir(home.join("agents")).into_iter().flatten();
-        for path in records.flatten().map(|e| e.path()) {
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let file = fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
-                .and_then(|r| r.session_file);
-            let parent = file.as_deref().filter(|f| child_id_of(f).is_some());
-            if let Some(parent) = parent.and_then(Path::parent) {
+        for file in named.filter(|f| child_id_of(f).is_some()) {
+            if let Some(parent) = file.parent() {
                 dirs.push(parent.to_path_buf());
             }
         }
@@ -1058,7 +1055,7 @@ mod tests {
         fs::remove_file(legacy.home.join("agents/ch_0000000a.json")).unwrap();
         let hosted = legacy.load();
 
-        hosted.open_session(7, &mine.to_string_lossy(), Some("user"));
+        hosted.open_session(7, &mine.to_string_lossy(), false, Some("user"));
         hosted.drop_conn(7);
         let mut migration = Migration::discover(&legacy.home);
         pass(&mut migration, &hosted);

@@ -1353,7 +1353,8 @@ fn register_conn(
     }
     if let Some(file) = info.session_file.as_deref() {
         let claimant = (info.role == ConnRole::Parent).then(|| session_id.as_deref().unwrap_or(""));
-        st.hosted.open_session(conn_id, file, claimant);
+        let by_child = info.role == ConnRole::Child;
+        st.hosted.open_session(conn_id, file, by_child, claimant);
     }
     if kind == ClientKind::Extension && info.role != ConnRole::Child {
         let sid = session_id.clone().unwrap_or_default();
@@ -1705,9 +1706,10 @@ fn spawn_session_gc(state: &Shared) {
         swept: Default::default(),
     });
     state.lock().unwrap().sweeper = Some(sweeper.clone());
-    // Taken before the task runs: whoever wants the migration waits for its
-    // discovery.
-    let discovering = sweeper.migration.clone().try_lock_owned().ok();
+    // Discovered by the load, before this daemon accepted anyone.
+    if let Ok(mut migration) = sweeper.migration.try_lock() {
+        *migration = state.lock().unwrap().hosted.take_migration();
+    }
     let state2 = state.clone();
     tokio::spawn(async move {
         // Startup sweeps run asynchronously so startup/handover accepts connections
@@ -1716,16 +1718,6 @@ fn spawn_session_gc(state: &Shared) {
         // `FIRST_SWEEP_MAX`.
         let trash_home = home.clone();
         let _ = tokio::task::spawn_blocking(move || crate::gc::empty_trash(&trash_home)).await;
-        // Before agent GC below evicts the records that name the directories.
-        let migration_home = home.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            crate::hosted::session_migration::Migration::discover(&migration_home)
-        })
-        .await
-        .ok();
-        if let Some(mut migration) = discovering {
-            *migration = found;
-        }
         run_task_gc(&state2, task_retention).await;
         // No archive sweep yet: a live pi may not have said what it has open.
         run_agent_gc(&state2, agent_retention, None).await;
@@ -7097,6 +7089,99 @@ mod tests {
         assert!(legacy.archived(&sibling).exists());
     }
 
+    /// What a user's pi says first, through the real registration, and the
+    /// connection closed again.
+    fn pi_opens_and_leaves(state: &Shared, session: &str, file: &std::path::Path) {
+        let (tx, _rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (conn_id, _) = register_conn(
+            state,
+            &tx,
+            &Arc::new(Notify::new()),
+            &Written::default(),
+            &writer,
+            ClientKind::Extension,
+            Some(session.into()),
+            Some(std::process::id()),
+            HelloInfo {
+                cwd: None,
+                extension_version: None,
+                protocol: Some(PROTOCOL),
+                role: ConnRole::Parent,
+                child_id: None,
+                token: None,
+                session_file: Some(file.to_string_lossy().into_owned()),
+                pi_version: None,
+            },
+        )
+        .unwrap();
+        remove_conn(&mut state.lock().unwrap(), conn_id, "closed");
+    }
+
+    fn in_claimed_set(home: &std::path::Path, file: &std::path::Path) -> bool {
+        let set: Vec<PathBuf> = std::fs::read(home.join("claimed-sessions.json"))
+            .ok()
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap_or_default();
+        set.contains(&file.canonicalize().unwrap())
+    }
+
+    /// The daemon accepts as soon as it is built, before any sweep or
+    /// migration pass, and by then it no longer loads an expired record.
+    #[tokio::test]
+    async fn a_hello_before_the_first_sweep_claims_a_legacy_child_file() {
+        let legacy = LegacyHome::new("early-hello");
+        let mine = legacy.child("ch_0000000a", false, 61);
+        let sibling = legacy.child("ch_0000000c", false, 2);
+        let state = daemon_over(&legacy.home);
+
+        pi_opens_and_leaves(&state, "ch_0000000a", &mine);
+
+        assert!(in_claimed_set(&legacy.home, &mine), "{}", legacy.log());
+        let mut migration = Some(crate::hosted::session_migration::Migration::discover(
+            &legacy.home,
+        ));
+        agent_gc(&state, 60 * 86_400_000).await;
+        run_session_migration(&state, &mut migration, usize::MAX).await;
+        agent_gc(&state, 0).await;
+        legacy.assert_kept(&mine, "ch_0000000a");
+        assert!(!sibling.exists(), "the unclaimed sibling was not migrated");
+        assert!(!legacy.archived(&sibling).exists(), "expired archive stays");
+    }
+
+    /// Recognised by its name alone: nothing knows this directory yet.
+    #[tokio::test]
+    async fn a_hello_claims_a_child_file_in_a_directory_nothing_knows() {
+        let legacy = LegacyHome::new("unknown-dir");
+        let dir = legacy.home.join("elsewhere");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = dir.join("2026-01-01_ch_0000000a.jsonl");
+        let plain = dir.join("2026-01-01_0199aaaa.jsonl");
+        std::fs::write(&mine, "conversation").unwrap();
+        std::fs::write(&plain, "conversation").unwrap();
+        let state = daemon_over(&legacy.home);
+
+        pi_opens_and_leaves(&state, "ch_0000000a", &mine);
+        pi_opens_and_leaves(&state, "s-plain", &plain);
+
+        assert!(in_claimed_set(&legacy.home, &mine));
+        assert!(!in_claimed_set(&legacy.home, &plain));
+    }
+
+    /// The directories are known before the first connection is accepted.
+    #[tokio::test]
+    async fn legacy_directories_are_found_while_the_records_load() {
+        let legacy = LegacyHome::new("discover-at-load");
+        let file = legacy.child("ch_0000000a", false, 61);
+        let _state = daemon_over(&legacy.home);
+
+        let found: Vec<PathBuf> = std::fs::read(legacy.home.join("session-migration.json"))
+            .ok()
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap_or_default();
+        assert_eq!(found, [file.parent().unwrap().to_path_buf()]);
+    }
+
     /// An archived session file last written an hour ago.
     fn archived_session(home: &std::path::Path, name: &str) -> PathBuf {
         let path = home.join("agents/sessions").join(name);
@@ -7179,7 +7264,7 @@ mod tests {
         assert_eq!(found.len(), 4, "{found:?}");
 
         let hosted = state.lock().unwrap().hosted.clone();
-        hosted.open_session(7, opened.to_str().unwrap(), None);
+        hosted.open_session(7, opened.to_str().unwrap(), true, None);
         hosted.insert_warm_for_test("ch_0000000a", "s1");
         set_age(&written, 0);
 
