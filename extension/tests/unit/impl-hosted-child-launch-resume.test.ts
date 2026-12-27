@@ -454,3 +454,84 @@ describe("a turn the daemon saw while the parent was away", () => {
     }
   });
 });
+
+/** The daemon does not know the child until something spawns it again. */
+function evictUntilSpawned(ext: Extension): void {
+  const send = ext.manager.agentInput.bind(ext.manager);
+  vi.spyOn(ext.manager, "agentInput").mockImplementation(async (...args) => {
+    if (ext.manager.spawns.length === 0) throw new ManagerError("E_NOT_FOUND", "unknown child");
+    return send(...args);
+  });
+}
+
+describe("re-creating a running child the daemon dropped, for a message alone", () => {
+  const SENDS = [
+    ["steer", async (ext: Extension, childId: string) => {
+      await ext.run({ action: "steer", child_id: childId, message: "nudge" });
+    }],
+    ["follow-up", async (ext: Extension, childId: string) => {
+      const reply = textOf(await ext.pi.tool("agent_message").execute(
+        "call", { action: "send", to: childId, message: "nudge", delivery: "queue" }, undefined, undefined, ext.ctx,
+      ));
+      if (!reply.includes("delivered") && !reply.includes("queued")) throw new Error(reply);
+    }],
+  ] as const;
+
+  it.each(SENDS)("does not start a blank child for a %s, and leaves it resumable", async (kind, send) => {
+    const sid = `sess-blank-${kind}`;
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      dropSessionFiles(childId);
+      ext.manager.spawns.length = 0;
+      ext.manager.inputs.length = 0;
+      evictUntilSpawned(ext);
+      await expect(send(ext, childId)).rejects.toThrow(/no longer running and has no conversation.*resume/);
+      expect(ext.manager.spawns).toEqual([]);
+      expect(ext.manager.inputs).toEqual([]);
+      // The turn is over, so the resume the error asks for is accepted.
+      await until(() => recordOf(sid, childId).status === "failed", "the dead turn");
+      expect(textOf(await ext.run({ action: "status", child_id: childId }))).not.toContain("not resumable");
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await expectRelaunch(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it.each(SENDS)("re-creates the child on its session file for a %s", async (kind, send) => {
+    const sid = `sess-kept-${kind}`;
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      ext.manager.spawns.length = 0;
+      ext.manager.inputs.length = 0;
+      evictOnce(ext);
+      await send(ext, childId);
+      expect(ext.manager.spawns).toHaveLength(1);
+      expect(ext.manager.spawns[0]!.argv).toContain("--session");
+      expect(ext.manager.spawns[0]!.argv).not.toContain("--session-id");
+      expect(ext.manager.inputs.map((input) => input.text)).toEqual(["nudge"]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it.each(SENDS)("reports the conversation as gone for a %s to a child that had a turn", async (kind, send) => {
+    const sid = `sess-lost-${kind}`;
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      await callTool(ext, childId);
+      dropSessionFiles(childId);
+      ext.manager.spawns.length = 0;
+      ext.manager.inputs.length = 0;
+      evictOnce(ext);
+      await expect(send(ext, childId)).rejects.toThrow(/conversation is gone/);
+      expect(ext.manager.spawns).toEqual([]);
+      expect(ext.manager.inputs).toEqual([]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});

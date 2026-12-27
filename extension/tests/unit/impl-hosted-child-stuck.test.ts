@@ -13,10 +13,11 @@
  * arrive as the `tool_execution_start` / `_end` records pi emits in RPC mode,
  * which carry `toolName` and `args`.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { ManagerError } from "../../src/manager-client";
 import { stallRetryPrompt } from "../../src/subagent/runner";
 import { resetHostedFakes, settleAsync, startHostedExtension, until, wakeDetails } from "./hosted-fakes";
 // Load the extension at collection time, outside the first test's timeout (see startHostedExtension).
@@ -55,6 +56,26 @@ describe("a stuck or looping child is reported early", () => {
       expect({
         noticeBeforeDone: beforeDone.some((text) => text.includes(childId) && /stall/i.test(text)),
       }).toEqual({ noticeBeforeDone: true });
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("does not start a blank child, or retry again, when the stalled one is gone", async () => {
+    const ext = await startHostedExtension({ sessionId: "sess-stall-gone", cwd: home });
+    try {
+      const childId = await ext.spawnChild();
+      ext.manager.rpc(childId, { type: "agent_start" });
+      const dir = join(home, "agents", "sessions");
+      for (const name of readdirSync(dir).filter((file) => file.endsWith(`_${childId}.jsonl`))) rmSync(join(dir, name));
+      ext.manager.spawns.length = 0;
+      const input = vi.spyOn(ext.manager, "agentInput").mockRejectedValue(new ManagerError("E_NOT_FOUND", "unknown child"));
+      await until(() => wakeDetails(ext.pi.sent, "subagent-done").length > 0, "the failure wake", 5_000);
+      expect(JSON.stringify(wakeDetails(ext.pi.sent, "subagent-done"))).toContain("no longer running and has no conversation");
+      // Past another stall period: nothing further is tried.
+      await new Promise((resolve) => setTimeout(resolve, STALL_MS * 3));
+      expect(input.mock.calls.filter((call) => call[1] === "prompt")).toHaveLength(1);
+      expect(ext.manager.spawns).toEqual([]);
     } finally {
       await ext.shutdown();
     }

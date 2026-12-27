@@ -105,6 +105,20 @@ export interface RevivalPlan {
   task?: string;
 }
 
+/**
+ * A child that never answered has no process to take a message and nothing on
+ * disk to reopen; only a resume, which hands it its task again, may start it.
+ */
+export class NoConversationError extends Error {
+  constructor(childId: string) {
+    super(
+      `subagent ${childId} is no longer running and has no conversation; ` +
+        "start it again with resume, which gives it its task",
+    );
+    this.name = "NoConversationError";
+  }
+}
+
 /** A resume found no session file: starting one would lose the child's memory unnoticed. */
 export class ConversationGoneError extends Error {
   constructor(childId: string) {

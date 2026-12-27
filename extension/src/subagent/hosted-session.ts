@@ -17,6 +17,7 @@ import {
   ChildSessionEvent,
   ChildTokenUsage,
   CreateSessionFn,
+  NoConversationError,
   RevivalPlan,
 } from "./types";
 
@@ -46,6 +47,16 @@ interface HostingView {
 }
 
 type InputOp = "prompt" | "prompt_steer" | "prompt_follow";
+
+/** A child the daemon no longer knows, being created again. */
+interface Recreation {
+  lastFile?: string;
+  plan?: RevivalPlan;
+  /** The text to deliver includes the child's task, so a blank child may take it. */
+  carriesTask: boolean;
+  /** Set when the child was launched anew. */
+  fresh?: boolean;
+}
 
 /**
  * One prompt whose turn the parent supervises.
@@ -278,7 +289,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     // Also re-creates a child whose record the daemon evicted, which deletes
     // its prompt file along with it.
     // `again` is set when the daemon no longer knows a child of this session.
-    const spawn = async (again?: { lastFile?: string; plan?: RevivalPlan }): Promise<Record<string, unknown>> => {
+    const spawn = async (again?: Recreation): Promise<Record<string, unknown>> => {
       let session = ["--session-dir", sessionDir, "--session-id", req.childId];
       let sessionFile: string | undefined;
       if (exists) {
@@ -300,6 +311,10 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
           // pi creates the file only once a conversation starts, so a child
           // that never answered keeps the launch arguments.
           throw new ConversationGoneError(req.childId);
+        } else if (!(again ? again.carriesTask : carried)) {
+          throw new NoConversationError(req.childId);
+        } else if (again) {
+          again.fresh = true;
         }
       }
       mkdirSync(promptPath, { recursive: true });
@@ -330,6 +345,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : undefined,
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
+      launch: req.resume === undefined,
       onConversation: () => deps.noteConversation?.(req.childId),
     });
     if (req.resume?.plan) session.carryRevival(req.resume.plan);
@@ -365,16 +381,19 @@ class HostedRpcSession implements ChildSessionAdapter {
   private readonly onConversation: () => void;
   /** Counts hosting reports, so a slow reply cannot overwrite a newer one. */
   private stateReports = 0;
-  private recreating: Promise<void> | null = null;
+  private recreating: Promise<boolean> | null = null;
+  /** The next prompt is a launch or a revival, composed to suit a blank child. */
+  private unsentTask: boolean;
   private revival: RevivalPlan | undefined;
 
   constructor(
     private readonly client: ManagerClient,
     private readonly childId: string,
-    private readonly spawn: (again: { lastFile?: string; plan?: RevivalPlan }) => Promise<Record<string, unknown>>,
-    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; onConversation: () => void },
+    private readonly spawn: (again: Recreation) => Promise<Record<string, unknown>>,
+    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; launch: boolean; onConversation: () => void },
   ) {
     this.onConversation = init.onConversation;
+    this.unsentTask = init.launch;
     this.warning = init.warning;
     this.resolvedModel = init.resolvedModel;
     this.effectiveThinkingLevel = init.effectiveThinkingLevel;
@@ -392,6 +411,7 @@ class HostedRpcSession implements ChildSessionAdapter {
 
   carryRevival(plan: RevivalPlan): void {
     this.revival = plan;
+    this.unsentTask = true;
   }
 
   hosting(): HostingView {
@@ -408,9 +428,11 @@ class HostedRpcSession implements ChildSessionAdapter {
     // serializes generations, so this should not happen).
     if (this.activeTurn) this.finishTurn(this.activeTurn);
     const turn = this.beginTurn(joinedRun);
+    const carriesTask = this.unsentTask;
+    this.unsentTask = false;
     try {
       // Re-read on a retry: a re-created child has no run to join.
-      const response = await this.input(() => (turn.joinedRun ? "prompt_steer" : "prompt"), text, () => this.activeTurn === turn);
+      const response = await this.input(() => (turn.joinedRun ? "prompt_steer" : "prompt"), text, carriesTask, () => this.activeTurn === turn);
       this.acceptPrompt(turn, response);
     } catch (err) {
       this.finishTurn(turn);
@@ -441,22 +463,29 @@ class HostedRpcSession implements ChildSessionAdapter {
    * Send input, re-creating a child the daemon no longer knows (it drops old
    * parked records without a notice). One re-creation and one retry.
    */
-  private async input(op: InputOp | (() => InputOp), text: string, stillWanted = () => true): Promise<Record<string, unknown>> {
+  private async input(
+    op: InputOp | (() => InputOp),
+    text: string,
+    carriesTask = false,
+    stillWanted = () => true,
+  ): Promise<Record<string, unknown>> {
     const send = () => this.client.agentInput(this.childId, typeof op === "function" ? op() : op, text, "parent");
     try {
       return await send();
     } catch (err) {
       if (!isUnknownChild(err)) throw err;
     }
-    await this.recreate();
+    // A message alone is not for a child another caller's text just launched.
+    if ((await this.recreate(carriesTask)) && !carriesTask) throw new NoConversationError(this.childId);
     if (this.disposed || !stillWanted()) throw new Error(`subagent ${this.childId} turn ended while it was being re-created`);
     return await send();
   }
 
-  private recreate(): Promise<void> {
+  private recreate(carriesTask: boolean): Promise<boolean> {
     this.recreating ??= (async () => {
       try {
-        const spawned = await this.spawn({ lastFile: this.hostingView.sessionFile, plan: this.revival });
+        const again: Recreation = { lastFile: this.hostingView.sessionFile, plan: this.revival, carriesTask };
+        const spawned = await this.spawn(again);
         this.stateReports++;
         this.lost = false;
         this.gone = false;
@@ -469,7 +498,17 @@ class HostedRpcSession implements ChildSessionAdapter {
           activity: typeof spawned.activity === "string" ? spawned.activity : "starting",
           ...(typeof spawned.session_file === "string" ? { sessionFile: spawned.session_file } : {}),
         };
+        return again.fresh === true;
       } catch (err) {
+        if (err instanceof NoConversationError) {
+          // The run died with its process. The session stays resumable.
+          this.hostingView.residency = "none";
+          if (this.activeTurn) {
+            this.lastFailure = { stopReason: "error", errorMessage: err.message };
+            this.finishTurn(this.activeTurn);
+          }
+          throw err;
+        }
         this.lost = true;
         this.gone = err instanceof ConversationGoneError;
         this.hostingView.residency = "none";
