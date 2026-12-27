@@ -1217,6 +1217,43 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
             format!("{e}; the daemon uses the default 24h"),
         ),
     }
+    let gone = crate::gc::retention_ms(home).unwrap_or(crate::gc::DEFAULT_RETENTION_MS);
+    match crate::gc::empty_retention_ms(home, gone) {
+        Ok(ms) => r.ok(
+            "empty session retention",
+            format!(
+                "gone sessions without files kept {}",
+                crate::fmt::human_duration(ms)
+            ),
+        ),
+        Err(e) => r.fail(
+            "empty session retention",
+            format!("{e}; the daemon uses the default 5m"),
+        ),
+    }
+    match crate::gc::parked_agent_retention_ms(home) {
+        Ok(ms) => r.ok(
+            "parked agent retention",
+            format!("parked agents kept {}", crate::fmt::human_duration(ms)),
+        ),
+        Err(e) => r.fail(
+            "parked agent retention",
+            format!("{e}; the daemon uses the default 24h"),
+        ),
+    }
+    match crate::gc::finished_agent_retention_ms(home) {
+        Ok(ms) => r.ok(
+            "finished agent retention",
+            format!(
+                "finished agent records kept {}",
+                crate::fmt::human_duration(ms)
+            ),
+        ),
+        Err(e) => r.fail(
+            "finished agent retention",
+            format!("{e}; the daemon uses the default 24h"),
+        ),
+    }
     match crate::gc::subagent_session_retention_ms(home) {
         Ok(ms) => r.ok(
             "subagent session retention",

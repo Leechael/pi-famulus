@@ -2674,6 +2674,38 @@ fn g15b_finished_task_survives_a_failed_delete_for_retry() {
 }
 
 #[test]
+fn g2b_doctor_validates_every_retention_key() {
+    let home = Home::new("g2b");
+    let doctor = |config: &str| {
+        std::fs::write(home.path.join("config.json"), config).unwrap();
+        home.cli(&["doctor"], S(10))
+    };
+    let keys = [
+        "emptySessionRetention",
+        "parkedAgentRetention",
+        "finishedAgentRetention",
+    ];
+    for key in keys {
+        let out = doctor(&format!(r#"{{"{key}":"soon"}}"#));
+        assert_eq!(out.status.code(), Some(1), "{key}: {}", out.stdout);
+        assert!(out.stdout.contains(&format!("{key}: ")), "{}", out.stdout);
+    }
+    for config in [
+        "{}",
+        r#"{"emptySessionRetention":"2m","parkedAgentRetention":"3h","finishedAgentRetention":"4h"}"#,
+    ] {
+        let out = doctor(config);
+        assert!(out.status.success(), "{config}: {}", out.stdout);
+    }
+    let out = doctor(r#"{"parkedAgentRetention":"3h"}"#);
+    assert!(
+        out.stdout.contains("parked agents kept 3h"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
 fn g2_doctor_flags_a_bad_retention() {
     let home = Home::new("g2");
     std::fs::create_dir_all(&home.path).unwrap();
