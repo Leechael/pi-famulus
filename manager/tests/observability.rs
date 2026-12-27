@@ -2493,9 +2493,9 @@ fn g1e_a_session_file_named_in_hello_is_not_migrated() {
     }));
 
     home.advance("gc", 10_000);
-    // The other file moving shows the pass ran.
-    assert!(poll_true(S(10), || !files[1].exists()), "no pass ran");
-    home.settle();
+    // The next tick is armed only after this one, migration included.
+    home.wait_timer("gc", 60_000);
+    assert!(!files[1].exists(), "no pass ran");
     assert!(files[0].exists(), "moved while a session had it open");
 }
 
