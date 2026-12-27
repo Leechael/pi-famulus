@@ -137,6 +137,8 @@ export interface SubagentToolDeps {
   registerResumeWatch?: (watch: (childId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
+  /** The disk record's view of a child this session no longer holds; no side effects. */
+  readChildRecord?: (childId: string) => RunRecord | undefined;
   /** Persist that a subagent-done wake still needs to reach the session file. */
   onTerminalWake?: (run: RunRecord) => void;
   /** Operator path when in-process inject retries are exhausted. */
@@ -614,11 +616,14 @@ export function createSubagentTool(
       : params.child_id
         ? resolveRunByChild(registry, params.child_id)
         : undefined;
-    if (params.child_id && !params.run_id && deps.recoverChild &&
-      (action === "resume" || action === "steer" || action === "status" || action === "get") &&
-      (!record || !registry.findChild(record.runId, params.child_id))) {
-      record =
-        await deps.recoverChild(params.child_id);
+    if (params.child_id && !params.run_id) {
+      // Only an action that needs a live child may start one.
+      if (deps.recoverChild && (action === "resume" || action === "steer") &&
+        (!record || !registry.findChild(record.runId, params.child_id))) {
+        record = await deps.recoverChild(params.child_id);
+      } else if (!record && (action === "status" || action === "get")) {
+        record = deps.readChildRecord?.(params.child_id);
+      }
     }
     if (!record) {
       if (params.child_id && !params.run_id) {

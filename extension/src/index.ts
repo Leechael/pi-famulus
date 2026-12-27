@@ -65,6 +65,7 @@ import { fileURLToPath } from "node:url";
 import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { createHostedSessionFn } from "./subagent/hosted-session";
+import { priorStateOf, runRecordOf } from "./subagent/stored-run";
 import { HerdrStatusReporter } from "./herdr-status";
 import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
@@ -979,6 +980,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         if (!loader) return resolveAgentDef([], name); // builtins-only fallback
         return resolveAgentDef(loader.reload().definitions, name);
       },
+      readChildRecord: (childId) => {
+        const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
+        if (!rec) return undefined;
+        const run = loadAgentChildRecords(home, { sessionId: rec.session_id, includeTerminal: true });
+        return runRecordOf(rec.run_id, run.filter((other) => other.run_id === rec.run_id));
+      },
       recoverChild: async (childId) => {
         const registry = subagentRegistry;
         if (!registry) return undefined;
@@ -1000,6 +1007,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           workKind,
           startedAt: rec.started_at,
           prompt: rec.prompt_head,
+          prior: priorStateOf(rec),
         });
         await registry.attachChild({
           childId: rec.child_id,
@@ -1732,15 +1740,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             : {}),
           ...(c.result?.stalls ? { stalls: c.result.stalls } : {}),
           ...(c.prompt !== undefined ? { prompt_head: headOf(c.prompt) } : {}),
-          ...(c.result?.text ? { result_tail: tailOf(c.result.text) } : {}),
         };
+        const resultText = c.result?.text ?? c.restored?.resultText;
+        if (resultText) rec.result_tail = tailOf(resultText);
         const endReason = agentEndReason(c.status, c.result);
         if (endReason) rec.end_reason = endReason;
         if (c.result?.retryAfter !== undefined) rec.retry_after = c.result.retryAfter;
         const transcript = syncTranscript(c.childId);
         if (transcript) {
           rec.transcript = transcript;
-          rec.tool_calls = transcripts.toolCallCount(c.childId);
+          rec.tool_calls = (c.restored?.toolCalls ?? 0) + transcripts.toolCallCount(c.childId);
+        } else if (c.restored?.transcript) {
+          rec.transcript = c.restored.transcript;
+          rec.tool_calls = c.restored.toolCalls;
         }
         writeAgentChildRecord(home, rec);
         workIndex.upsert({

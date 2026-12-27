@@ -30,6 +30,7 @@ import type {
   ChildWallUsage,
   DisposableChildHandle,
 } from "./types";
+import type { PriorChildState } from "./stored-run";
 
 async function awaitDisposals(disposals: Array<void | Promise<void>>): Promise<void> {
   const results = await Promise.allSettled(disposals);
@@ -63,6 +64,8 @@ export interface RunRecord {
     endedAt?: number;
     /** User turns so far: 1 for the launch, +1 per accepted resume. */
     turn?: number;
+    /** Carried over from the disk record of an adopted child. */
+    restored?: { resultText?: string; toolCalls?: number; transcript?: string };
     tokenUsage?: ChildTokenUsage;
     wallUsage?: ChildWallUsage;
   }[];
@@ -137,6 +140,8 @@ interface InternalChild {
   /** Initial admission wait while runner.start() has not returned its handle. */
   queueStartedAt?: number;
   queueMs: number;
+  /** An adopted child's earlier usage, and its result until a new turn settles. */
+  prior?: PriorChildState;
 }
 
 interface InternalRun {
@@ -357,6 +362,7 @@ export class SubagentRegistry implements RunRegistry {
     startedAt?: number;
     prompt?: string;
     live?: boolean;
+    prior?: PriorChildState;
   }): void {
     if (this.children.has(info.childId)) return;
     let run = this.runs.get(info.runId);
@@ -376,15 +382,18 @@ export class SubagentRegistry implements RunRegistry {
       name: info.name,
       agent: info.agent,
       workKind: info.workKind ?? "other",
-      status: info.live ? "running" : "interrupted",
+      status: info.live ? "running" : info.prior?.status ?? "interrupted",
       startedAt: info.startedAt ?? this.now(),
-      endedAt: info.live ? undefined : this.now(),
-      turn: 1,
+      endedAt: info.live ? undefined : info.prior?.endedAt ?? this.now(),
+      turn: info.prior?.turn ?? 1,
       queueMs: 0,
       prompt: info.prompt,
+      ...(info.prior ? { prior: { ...info.prior } } : {}),
+      ...(!info.live && info.prior?.result ? { result: info.prior.result } : {}),
     };
     run.children.push(child);
     this.children.set(child.childId, child);
+    if (!info.live) this.recomputeRunStatus(run);
     this.emit(run);
   }
 
@@ -754,6 +763,8 @@ export class SubagentRegistry implements RunRegistry {
     if (child.queueMs === undefined && result.queueMs !== undefined) child.queueMs = result.queueMs;
     child.status = result.status;
     child.result = result;
+    // The new turn has produced its own result.
+    if (child.prior) child.prior.resultText = undefined;
     child.endedAt = settledAt;
     child.shouldStart = undefined;
     const run = this.runs.get(child.runId);
@@ -896,14 +907,38 @@ function snapshot(run: InternalRun, now: number): RunRecord {
       startedAt: c.startedAt,
       endedAt: c.endedAt,
       turn: c.turn,
-      tokenUsage: c.handle?.tokenUsage() ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      wallUsage: c.handle?.wallUsage() ?? {
+      ...(c.prior
+        ? { restored: { resultText: c.prior.resultText, toolCalls: c.prior.toolCalls, transcript: c.prior.transcript } }
+        : {}),
+      tokenUsage: addTokens(c.prior?.tokenUsage, c.handle?.tokenUsage() ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+      wallUsage: addWall(c.prior?.wallUsage, c.handle?.wallUsage() ?? {
         llmMs: 0,
         toolMs: 0,
         queueMs: c.queueMs + (c.queueStartedAt === undefined ? 0 : Math.max(0, now - c.queueStartedAt)),
         otherMs: c.status === "running" ? Math.max(0, now - c.startedAt) : 0,
         approximate: c.status === "running",
-      },
+      }),
     })),
+  };
+}
+
+function addTokens(prior: ChildTokenUsage | undefined, now: ChildTokenUsage): ChildTokenUsage {
+  if (!prior) return now;
+  return {
+    input: prior.input + now.input,
+    output: prior.output + now.output,
+    cacheRead: prior.cacheRead + now.cacheRead,
+    cacheWrite: prior.cacheWrite + now.cacheWrite,
+  };
+}
+
+function addWall(prior: ChildWallUsage | undefined, now: ChildWallUsage): ChildWallUsage {
+  if (!prior) return now;
+  return {
+    llmMs: prior.llmMs + now.llmMs,
+    toolMs: prior.toolMs + now.toolMs,
+    queueMs: prior.queueMs + now.queueMs,
+    otherMs: prior.otherMs + now.otherMs,
+    approximate: prior.approximate || now.approximate,
   };
 }
