@@ -1304,7 +1304,9 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
     // ---- disconnect (§3.2: socket close marks the session disconnected) ----
     {
         let mut st = state.lock().unwrap();
-        remove_conn(&mut st, conn_id, "closed");
+        if let Some(evicted) = remove_conn(&mut st, conn_id, "closed") {
+            spawn_empty_session_removal(&state, evicted);
+        }
     }
     close_intercom_port(&state, conn_id).await;
     maybe_arm_idle_timer(&state);
@@ -1356,7 +1358,9 @@ fn register_conn(
                     .try_send(encode_event(&EventKind::SessionRebound {}));
                 old_h.die.notify_one();
             }
-            remove_conn(&mut st, old_id, "rebound");
+            if let Some(evicted) = remove_conn(&mut st, old_id, "rebound") {
+                spawn_empty_session_removal(state, evicted);
+            }
         }
         let now = now_ms();
         // `connected_at` is the first hello this manager saw for the session;
@@ -1414,7 +1418,10 @@ fn register_conn(
     Ok(conn_id)
 }
 
-fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
+/// Returns an evicted empty session whose directory the caller hands to
+/// [`spawn_empty_session_removal`].
+#[must_use]
+fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) -> Option<crate::gc::Candidate> {
     if let Some(h) = st.conns.remove(&conn_id) {
         if h.supervisor {
             let _ = st.supervision.send(SupervisionRequest {
@@ -1439,7 +1446,7 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                 }
             }
         }
-        let mut evicted_empty_dir: Option<(PathBuf, String)> = None;
+        let mut evicted_empty_dir: Option<crate::gc::Candidate> = None;
         if let Some(sid) = &h.session_id {
             let home = st.home.clone();
             let owns = st
@@ -1477,7 +1484,9 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                             if oldest != *sid
                                 && st.sessions.get(&oldest).is_none_or(|e| e.conn_id.is_none())
                             {
-                                evicted_empty_dir = Some((home.clone(), oldest));
+                                let path = home.join("sessions").join(&oldest);
+                                evicted_empty_dir =
+                                    Some(crate::gc::Candidate { sid: oldest, path });
                                 break;
                             }
                         }
@@ -1490,17 +1499,9 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         }
         prune_disconnected_sessions_locked(st);
         st.load_notify.notify_one();
-        if let Some((home, oldest_sid)) = evicted_empty_dir {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn_blocking(move || {
-                    let dir = home.join("sessions").join(&oldest_sid);
-                    if dir.is_dir() && !crate::gc::session_dir_has_artifacts(&dir) {
-                        let _ = std::fs::remove_dir_all(&dir);
-                    }
-                });
-            }
-        }
+        return evicted_empty_dir;
     }
+    None
 }
 
 /// A session's subscription to carry over an upgrade, and how far its
@@ -1544,7 +1545,9 @@ pub fn close_all_connections(
         if let Some(h) = st.conns.get(&id) {
             h.die.notify_one();
         }
-        remove_conn(&mut st, id, why);
+        if let Some(evicted) = remove_conn(&mut st, id, why) {
+            spawn_empty_session_removal(state, evicted);
+        }
     }
     (carried, writers)
 }
@@ -1715,6 +1718,8 @@ fn spawn_session_gc(state: &Shared) {
     tokio::spawn(async move {
         // Initial sweep runs asynchronously so startup/handover accepts connections
         // immediately even if tens of thousands of stale session dirs sit on disk.
+        let trash_home = home.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::gc::empty_trash(&trash_home)).await;
         run_session_gc(&state2, retention, empty_retention).await;
         run_task_gc(&state2, task_retention).await;
         run_agent_gc(
@@ -1848,32 +1853,104 @@ fn remove_file_if_present(path: &std::path::Path) -> bool {
     }
 }
 
+/// Most session removals committed per hold of the state lock.
+const SESSION_GC_COMMIT_BATCH: usize = 256;
+
+/// The point where a session removal becomes real. Under the state lock, so a
+/// Hello lands wholly before or after it: each candidate chosen at `chosen_at`
+/// has its directory renamed into the trash for the caller to delete off-lock
+/// ([`crate::gc::empty_trash`]). `forget` also drops the session and its tasks
+/// from memory. Returns the ids removed.
+///
+/// Spared: sessions active now, sessions seen since `chosen_at`, and all of
+/// them during the post-upgrade grace (`hold_idle`), when restored sessions
+/// have not reconnected yet.
+fn commit_session_removals(
+    st: &mut DaemonState,
+    batch: &[crate::gc::Candidate],
+    chosen_at: u64,
+    forget: bool,
+) -> Vec<String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if st.hold_idle {
+        return Vec::new();
+    }
+    let active = active_session_ids_locked(st);
+    let trash = crate::gc::trash_dir(&st.home);
+    if std::fs::create_dir_all(&trash).is_err() {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    for c in batch {
+        let seen_since = st
+            .sessions
+            .get(&c.sid)
+            .is_some_and(|s| s.last_seen > chosen_at);
+        if seen_since || active.contains(&c.sid) {
+            continue;
+        }
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::fs::rename(&c.path, trash.join(format!("{}-{seq}", now_ms()))).is_ok() {
+            removed.push(c.sid.clone());
+        }
+    }
+    if forget && !removed.is_empty() {
+        let gone: HashSet<&String> = removed.iter().collect();
+        st.registry
+            .tasks
+            .retain(|_, e| !gone.contains(&e.record.session_id));
+        st.sessions.retain(|sid, _| !gone.contains(sid));
+    }
+    removed
+}
+
+/// Delete an artifact-less session directory the disconnect path evicted.
+fn spawn_empty_session_removal(state: &Shared, candidate: crate::gc::Candidate) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let state = state.clone();
+    let chosen_at = now_ms();
+    rt.spawn_blocking(move || {
+        if !candidate.path.is_dir() || crate::gc::session_dir_has_artifacts(&candidate.path) {
+            return;
+        }
+        let home = {
+            let mut st = state.lock().unwrap();
+            commit_session_removals(&mut st, &[candidate], chosen_at, false);
+            st.home.clone()
+        };
+        crate::gc::empty_trash(&home);
+    });
+}
+
 async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u64) {
-    // Snapshot active sessions and release `state.lock()` BEFORE scanning/deleting
-    // on disk so a large `sessions/` directory never blocks RPCs or heartbeats.
+    // Snapshot active sessions and release `state.lock()` BEFORE scanning on
+    // disk so a large `sessions/` directory never blocks RPCs or heartbeats.
     let (home, keep) = {
         let mut st = state.lock().unwrap();
         prune_disconnected_sessions_locked(&mut st);
         (st.home.clone(), active_session_ids_locked(&st))
     };
     let home_sweep = home.clone();
+    let state_sweep = state.clone();
     let removed = tokio::task::spawn_blocking(move || {
-        crate::gc::sweep_tiered(&home_sweep, &keep, retention_ms, empty_retention_ms)
+        let chosen_at = now_ms();
+        let found = crate::gc::scan_tiered(&home_sweep, &keep, retention_ms, empty_retention_ms);
+        let mut removed = Vec::new();
+        for batch in found.chunks(SESSION_GC_COMMIT_BATCH) {
+            let mut st = state_sweep.lock().unwrap();
+            removed.extend(commit_session_removals(&mut st, batch, chosen_at, true));
+        }
+        crate::gc::empty_trash(&home_sweep);
+        removed
     })
     .await
     .unwrap_or_default();
     if removed.is_empty() {
         return;
     }
-    {
-        let mut st = state.lock().unwrap();
-        let gone: HashSet<&String> = removed.iter().collect();
-        st.registry
-            .tasks
-            .retain(|_, e| !gone.contains(&e.record.session_id));
-        st.sessions.retain(|sid, _| !gone.contains(sid));
-        prune_disconnected_sessions_locked(&mut st);
-    }
+    prune_disconnected_sessions_locked(&mut state.lock().unwrap());
     lifecycle::log_line(
         &home,
         &format!(
@@ -6461,6 +6538,106 @@ mod tests {
         assert_eq!(stored, format!("{kept}…"));
     }
 
+    /// A daemon with sessions on disk and in memory, all disconnected, and
+    /// the candidates a scan finds for them.
+    fn gc_fixture(tag: &str, sids: &[&str]) -> (Shared, Vec<crate::gc::Candidate>, u64) {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-commit-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut st = DaemonState::new(home.clone(), Registry::new(home.clone()), false);
+        for sid in sids {
+            std::fs::create_dir_all(home.join("sessions").join(sid).join("tasks")).unwrap();
+            st.sessions.insert((*sid).into(), gc_session(None, 1));
+        }
+        let chosen_at = now_ms();
+        let found = crate::gc::scan_tiered(&home, &HashSet::new(), 0, 0);
+        assert_eq!(found.len(), sids.len());
+        (Arc::new(Mutex::new(st)), found, chosen_at)
+    }
+
+    fn gc_session(conn_id: Option<u64>, last_seen: u64) -> SessionEntry {
+        SessionEntry {
+            pi_pid: 1,
+            conn_id,
+            cwd: None,
+            extension_version: None,
+            protocol: Some(7),
+            connected_at: 1,
+            last_seen,
+            ended_clean: false,
+        }
+    }
+
+    fn gc_task(st: &mut DaemonState, sid: &str, task_id: &str, status: TaskStatus) {
+        let mut rec = sample_shell(&st.home, task_id, 0, false);
+        rec.session_id = sid.into();
+        rec.status = status;
+        let output = Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+        st.registry
+            .tasks
+            .insert(task_id.into(), TaskEntry::bare(rec, output));
+    }
+
+    #[test]
+    fn session_removal_spares_sessions_active_again_since_the_scan() {
+        let (state, found, chosen_at) = gc_fixture("active", &["back", "bounced", "busy", "gone"]);
+        let mut st = state.lock().unwrap();
+        // Between scan and commit: a Hello, a Hello followed by a disconnect,
+        // and a task still running.
+        st.sessions
+            .insert("back".into(), gc_session(Some(9), chosen_at));
+        st.sessions
+            .insert("bounced".into(), gc_session(None, chosen_at + 1));
+        gc_task(&mut st, "busy", "sh_busy", TaskStatus::Running);
+        gc_task(&mut st, "back", "sh_back", TaskStatus::Completed);
+        gc_task(&mut st, "gone", "sh_gone", TaskStatus::Completed);
+
+        let removed = commit_session_removals(&mut st, &found, chosen_at, true);
+
+        assert_eq!(removed, ["gone"]);
+        let sessions = st.home.join("sessions");
+        for sid in ["back", "bounced", "busy"] {
+            assert!(st.sessions.contains_key(sid), "{sid}");
+            assert!(sessions.join(sid).is_dir(), "{sid}");
+        }
+        assert!(st.registry.tasks.contains_key("sh_busy"));
+        assert!(st.registry.tasks.contains_key("sh_back"));
+        assert!(!st.sessions.contains_key("gone"));
+        assert!(!st.registry.tasks.contains_key("sh_gone"));
+        assert!(!sessions.join("gone").exists());
+        crate::gc::empty_trash(&st.home);
+        assert_eq!(
+            std::fs::read_dir(crate::gc::trash_dir(&st.home))
+                .unwrap()
+                .count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&st.home);
+    }
+
+    /// After an upgrade, restored sessions are disconnected until their
+    /// clients reconnect.
+    #[test]
+    fn session_removal_waits_for_the_handover_grace() {
+        let (state, found, chosen_at) = gc_fixture("hold", &["restored"]);
+        let mut st = state.lock().unwrap();
+        st.hold_idle = true;
+        assert!(commit_session_removals(&mut st, &found, chosen_at, true).is_empty());
+        assert!(st.sessions.contains_key("restored"));
+        assert!(st.home.join("sessions/restored").is_dir());
+
+        st.hold_idle = false;
+        assert_eq!(
+            commit_session_removals(&mut st, &found, chosen_at, true),
+            ["restored"]
+        );
+        assert!(!st.sessions.contains_key("restored"));
+        assert!(!st.home.join("sessions/restored").exists());
+        let _ = std::fs::remove_dir_all(&st.home);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn queued_shell_wait_keeps_its_budget_if_the_channel_closes() {
         let home = std::env::temp_dir();
@@ -6743,7 +6920,7 @@ mod tests {
         // `conn_id` must fail closed instead of degrading to `Access::Cli`.
         {
             let mut st = state.lock().unwrap();
-            remove_conn(&mut st, 1, "rebound");
+            assert!(remove_conn(&mut st, 1, "rebound").is_none());
         }
         let err = handle_list(&state, 1, default_filter()).unwrap_err();
         assert_eq!(err.code, E_INTERNAL);

@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default retention for a gone session's files (sessions with tasks/agents).
@@ -183,38 +183,44 @@ pub fn session_dir_has_artifacts(dir: &Path) -> bool {
     false
 }
 
-/// Delete `sessions/<sid>/` for every session not in `keep` whose newest file
-/// is older than `retention_ms`. Returns the removed session ids.
-pub fn sweep(home: &Path, keep: &HashSet<String>, retention_ms: u64) -> Vec<String> {
-    sweep_at(home, keep, retention_ms, now_ms())
+/// A gone session directory the scan found removable. Nothing is deleted
+/// until the daemon commits it under its state lock (see [`empty_trash`]).
+pub struct Candidate {
+    pub sid: String,
+    pub path: PathBuf,
 }
 
-pub fn sweep_at(home: &Path, keep: &HashSet<String>, retention_ms: u64, now: u64) -> Vec<String> {
-    sweep_tiered_at(
-        home,
-        keep,
-        retention_ms,
-        retention_ms,
-        MAX_RETAINED_SESSIONS,
-        MAX_RETAINED_SESSIONS,
-        now,
-    )
+/// Where committed session directories are renamed to. Deliberately outside
+/// `sessions/`, which `inspect`, `top` and the GC walk.
+pub fn trash_dir(home: &Path) -> PathBuf {
+    home.join("trash")
 }
 
-/// Tiered session GC:
+/// Delete everything in the trash, including what an earlier daemon left.
+pub fn empty_trash(home: &Path) {
+    let Ok(entries) = fs::read_dir(trash_dir(home)) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let _ = fs::remove_dir_all(e.path());
+    }
+}
+
+/// Tiered session GC, scan only:
 /// - Empty gone sessions (no `tasks/` or `agents/` files) expire after
 ///   `empty_retention_ms` AND are capped at `max_empty` (oldest-first).
 /// - Artifact-bearing gone sessions expire after `retention_ms` AND are capped
 ///   at `max_retained` (oldest-first).
 ///
-/// Sessions in `keep` (connected, or owning running/lingering work) are never touched.
-pub fn sweep_tiered(
+/// Sessions in `keep` (connected, or owning running/lingering work) are never
+/// candidates.
+pub fn scan_tiered(
     home: &Path,
     keep: &HashSet<String>,
     retention_ms: u64,
     empty_retention_ms: u64,
-) -> Vec<String> {
-    sweep_tiered_at(
+) -> Vec<Candidate> {
+    scan_tiered_at(
         home,
         keep,
         retention_ms,
@@ -225,7 +231,7 @@ pub fn sweep_tiered(
     )
 }
 
-pub fn sweep_tiered_at(
+pub fn scan_tiered_at(
     home: &Path,
     keep: &HashSet<String>,
     retention_ms: u64,
@@ -233,10 +239,10 @@ pub fn sweep_tiered_at(
     max_retained: usize,
     max_empty: usize,
     now: u64,
-) -> Vec<String> {
-    let mut removed = Vec::new();
+) -> Vec<Candidate> {
+    let mut found = Vec::new();
     let Ok(dirs) = fs::read_dir(home.join("sessions")) else {
-        return removed;
+        return found;
     };
     let mut kept_empty: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
     let mut kept_artifacts: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
@@ -257,9 +263,7 @@ pub fn sweep_tiered_at(
         };
         let last = last_activity_ms(&path);
         if now.saturating_sub(last) >= ttl {
-            if fs::remove_dir_all(&path).is_ok() {
-                removed.push(sid);
-            }
+            found.push(Candidate { sid, path });
             continue;
         }
         if has_artifacts {
@@ -273,22 +277,18 @@ pub fn sweep_tiered_at(
         kept_empty.sort_by_key(|(ts, _, _)| *ts);
         let excess = kept_empty.len() - max_empty;
         for (_, sid, path) in kept_empty.into_iter().take(excess) {
-            if fs::remove_dir_all(&path).is_ok() {
-                removed.push(sid);
-            }
+            found.push(Candidate { sid, path });
         }
     }
     if kept_artifacts.len() > max_retained {
         kept_artifacts.sort_by_key(|(ts, _, _)| *ts);
         let excess = kept_artifacts.len() - max_retained;
         for (_, sid, path) in kept_artifacts.into_iter().take(excess) {
-            if fs::remove_dir_all(&path).is_ok() {
-                removed.push(sid);
-            }
+            found.push(Candidate { sid, path });
         }
     }
-    removed.sort();
-    removed
+    found.sort_by(|a, b| a.sid.cmp(&b.sid));
+    found
 }
 
 /// Sweep `<home>/agents/*.json` files not in `keep_ids` whose mtime is older
@@ -576,6 +576,39 @@ mod tests {
         fs::create_dir_all(d.join("tasks")).unwrap();
         fs::write(d.join("tasks").join("sh_1.json"), "{}").unwrap();
         fs::write(d.join("events.jsonl"), "").unwrap();
+    }
+
+    fn remove(found: Vec<Candidate>) -> Vec<String> {
+        found
+            .into_iter()
+            .filter(|c| fs::remove_dir_all(&c.path).is_ok())
+            .map(|c| c.sid)
+            .collect()
+    }
+
+    fn sweep_tiered_at(
+        h: &Path,
+        keep: &HashSet<String>,
+        retention_ms: u64,
+        empty_retention_ms: u64,
+        max_retained: usize,
+        max_empty: usize,
+        now: u64,
+    ) -> Vec<String> {
+        remove(scan_tiered_at(
+            h,
+            keep,
+            retention_ms,
+            empty_retention_ms,
+            max_retained,
+            max_empty,
+            now,
+        ))
+    }
+
+    fn sweep_at(h: &Path, keep: &HashSet<String>, retention_ms: u64, now: u64) -> Vec<String> {
+        let cap = MAX_RETAINED_SESSIONS;
+        sweep_tiered_at(h, keep, retention_ms, retention_ms, cap, cap, now)
     }
 
     #[test]
