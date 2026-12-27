@@ -59,6 +59,7 @@ import {
 import { TranscriptWriter } from "./subagent/transcript";
 import { FleetWidget } from "./subagent/fleet-widget";
 import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operator-warn";
+import { pruneTaskMeta } from "./task-meta";
 import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "./work-index";
 import { fileURLToPath } from "node:url";
 import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
@@ -250,7 +251,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let osc7501: Osc7501StatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
   /** task_id -> metadata, for notifications and the original manager task start time. */
-  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number }>();
+  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number; ended?: boolean }>();
   /**
    * task_ids whose task_exited should wake the parent via <pi-famulus-wake kind="task">.
    * Parent bash only adds ids when it actually backgrounded the command.
@@ -268,6 +269,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   const exitGate = new ExitNotifyGate<ManagerEvent>({ clock });
   const workIndex = new WorkIndex({ clock });
   const patchExited = (taskId: string, event: ManagerEvent): void => {
+    const meta = taskMeta.get(taskId);
+    if (meta) meta.ended = true;
     workIndex.patch(taskId, {
       status: toExitStatus(event),
       queued: false,
@@ -1500,12 +1503,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         // Exit may share a socket read with wait done:false, before bash marks
         // the id. Stash and fire on the late mark. Sync waits never mark.
         if (exitGate.onExit(event.task_id, event, false) !== "notify") {
-          // Prune bounded taskMeta for non-backgrounded tasks once size grows
-          // (keeps recent entries briefly in case of a late markNotifyOnExit).
-          if (taskMeta.size > 512) {
-            const oldest = taskMeta.keys().next().value;
-            if (oldest !== undefined && !notifyOnExit.has(oldest)) taskMeta.delete(oldest);
-          }
+          // Finished entries stay up to the cap for a late markNotifyOnExit.
+          pruneTaskMeta(taskMeta, notifyOnExit);
           return;
         }
         deliverExit(event.task_id, event);
