@@ -561,8 +561,19 @@ impl RecordRemoval {
     }
 }
 
-/// Move a chosen record and its prompt into the trash, for [`empty_trash`],
-/// unless either changed since the scan.
+/// Whether the prompt at `path` is past `ORPHAN_PROMPT_GRACE_MS`. A younger
+/// one may be what a spawn under way is about to read, so nothing removes it,
+/// with its record or without.
+pub(crate) fn prompt_is_old(path: &Path, now: u64) -> bool {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|d| now.saturating_sub(d.as_millis() as u64) >= ORPHAN_PROMPT_GRACE_MS)
+}
+
+/// Move a chosen record and its old prompt into the trash, for
+/// [`empty_trash`], unless either changed since the scan.
 pub(crate) fn trash_record(home: &Path, chosen: &RecordRemoval) -> bool {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let trash = trash_dir(home);
@@ -578,7 +589,9 @@ pub(crate) fn trash_record(home: &Path, chosen: &RecordRemoval) -> bool {
     if fs::rename(record, target("json")).is_err() {
         return false;
     }
-    let _ = fs::rename(prompt, target("md"));
+    if prompt_is_old(&prompt, now_ms()) {
+        let _ = fs::rename(prompt, target("md"));
+    }
     true
 }
 
@@ -604,15 +617,9 @@ pub fn sweep_orphan_prompts(home: &Path, keep_ids: &HashSet<String>, now: u64) {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let old = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .is_some_and(|d| {
-                    now.saturating_sub(d.as_millis() as u64) >= ORPHAN_PROMPT_GRACE_MS
-                });
-            if old && !keep_ids.contains(stem) && !agents_dir.join(format!("{stem}.json")).exists()
+            if prompt_is_old(&path, now)
+                && !keep_ids.contains(stem)
+                && !agents_dir.join(format!("{stem}.json")).exists()
             {
                 let _ = fs::remove_file(&path);
             }
@@ -901,6 +908,40 @@ mod tests {
         assert!(prompts.join("ch_spawning.md").exists());
         sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms() + 3_600_000, true);
         assert!(!prompts.join("ch_spawning.md").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    /// The extension rewrites a child's prompt just before respawning it, and
+    /// the sweep may already have chosen that child's expired record.
+    #[test]
+    fn a_fresh_prompt_outlives_its_expired_record() {
+        let h = home("agents-record-fresh-prompt");
+        let prompts = h.join("agents").join("prompts");
+        fs::create_dir_all(&prompts).unwrap();
+        let aged = |path: &Path, ms: u64| {
+            fs::write(path, "{}").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_millis(ms))
+                .unwrap();
+        };
+        aged(&h.join("agents/ch_fresh.json"), 60_000);
+        aged(&prompts.join("ch_fresh.md"), 0);
+        aged(&h.join("agents/ch_stale.json"), 60_000);
+        aged(&prompts.join("ch_stale.md"), ORPHAN_PROMPT_GRACE_MS + 1_000);
+        let none = HashSet::new();
+
+        let removed = sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms(), true);
+
+        assert_eq!(removed, ["ch_fresh", "ch_stale"]);
+        assert!(!h.join("agents/ch_fresh.json").exists());
+        assert!(prompts.join("ch_fresh.md").exists());
+        assert!(!prompts.join("ch_stale.md").exists());
+        // Kept only until it is an old orphan.
+        sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms() + 3_600_000, true);
+        assert!(!prompts.join("ch_fresh.md").exists());
         fs::remove_dir_all(&h).ok();
     }
 

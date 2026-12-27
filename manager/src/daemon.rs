@@ -7308,7 +7308,8 @@ mod tests {
         for id in [again, running, prompted, gone] {
             parked_record(&home, id, "s1", old);
             std::fs::write(prompt(id), "prompt").unwrap();
-            set_age(&prompt(id), 60_000);
+            // Old enough to go with its record (the orphan grace).
+            set_age(&prompt(id), 3_600_000);
         }
         let state = daemon_over(&home);
         let chosen =

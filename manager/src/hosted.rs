@@ -273,7 +273,7 @@ impl Hosted {
 
     /// Evict parked agents past `retention_ms`, then enforce the caps
     /// ([`over_parked`]). Returns the evicted child ids; their records and
-    /// prompts are already unlinked. The lock is let go every
+    /// old prompts are already unlinked. The lock is let go every
     /// `EVICT_BATCH` agents. Cold subagent Pi session JSONL files under
     /// `agents/sessions/` are not touched.
     pub fn evict_parked_for_gc(
@@ -1741,7 +1741,7 @@ impl Hosted {
     }
 }
 
-/// Drop agents from memory and unlink their record and prompt. Under the
+/// Drop agents from memory and unlink their record and old prompt. Under the
 /// hosted lock, so a record re-created for the same id (every `persist` holds
 /// it) cannot be unlinked afterwards.
 fn remove_agents(g: &mut Inner, ids: &[String]) {
@@ -1756,7 +1756,10 @@ fn remove_agents(g: &mut Inner, ids: &[String]) {
             }
         }
         let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
-        let _ = std::fs::remove_file(dir.join("prompts").join(format!("{id}.md")));
+        let prompt = dir.join("prompts").join(format!("{id}.md"));
+        if crate::gc::prompt_is_old(&prompt, now_ms()) {
+            let _ = std::fs::remove_file(prompt);
+        }
     }
 }
 
@@ -2443,6 +2446,41 @@ mod tests {
             .contains_key("ch_parked"));
         // File content stays verbatim (not pretty-printed/rewritten) when state is unchanged.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_leaves_a_fresh_prompt_behind() {
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = dir.join("agents/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        for id in ["ch_fresh", "ch_stale"] {
+            let mut a = Agent::new(id, "parent", "r1", id, "t", vec![], "/tmp".into());
+            a.residency = "parked".into();
+            a.activity = "idle".into();
+            a.idle_since = Some(100);
+            a.persist(&dir);
+            hosted.inner.lock().unwrap().agents.insert(id.into(), a);
+            std::fs::write(prompts.join(format!("{id}.md")), "sys").unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(prompts.join("ch_stale.md"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+            .unwrap();
+
+        let mut evicted = hosted.evict_parked_for_gc(10, 10, 10, 1_000);
+        evicted.sort();
+
+        assert_eq!(evicted, ["ch_fresh", "ch_stale"]);
+        assert!(!dir.join("agents/ch_fresh.json").exists());
+        assert!(prompts.join("ch_fresh.md").exists());
+        assert!(!prompts.join("ch_stale.md").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
