@@ -4460,6 +4460,68 @@ fn handle_status(
     })
 }
 
+/// `value` with its payload cut down: strings to `text` bytes, arrays and
+/// objects to `items` entries. What says which event this is, and of what,
+/// stays whole; the other lifecycle fields stay, cut down like any value.
+fn trim_payload(value: &serde_json::Value, text: usize, items: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(crate::proto::truncate_utf8_bytes(s, text)),
+        Value::Array(list) => list
+            .iter()
+            .take(items)
+            .map(|v| trim_payload(v, text, items))
+            .collect(),
+        Value::Object(fields) => {
+            let mut others = 0;
+            let kept = fields.iter().filter_map(|(key, v)| {
+                let v = match key.as_str() {
+                    "type" | "id" | "role" | "toolCallId" | "toolName" | "stopReason" | "usage" => {
+                        v.clone()
+                    }
+                    "isError" | "aborted" | "message" | "errorMessage" | "content" | "args" => {
+                        trim_payload(v, text, items)
+                    }
+                    _ => {
+                        others += 1;
+                        if others > items {
+                            return None;
+                        }
+                        trim_payload(v, text, items)
+                    }
+                };
+                Some((key.clone(), v))
+            });
+            Value::Object(kept.collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// An oversized `agent_rpc` record: the same event, marked
+/// `payload_truncated`, with as much of its payload as fits a frame.
+fn encode_trimmed_rpc(child_id: &str, record: &serde_json::Value, original: usize) -> OutFrame {
+    let encode = |mut record: serde_json::Value| {
+        if let Some(fields) = record.as_object_mut() {
+            fields.insert("payload_truncated".into(), true.into());
+            fields.insert("original_bytes".into(), original.into());
+        }
+        encode_event(&EventKind::AgentRpc {
+            child_id: child_id.to_string(),
+            record,
+        })
+    };
+    for (text, items) in [(64 << 10, 1_000), (4 << 10, 100), (256, 8), (64, 0)] {
+        let frame = encode(trim_payload(record, text, items));
+        if frame.bytes.len() <= MAX_FRAME_SIZE as usize {
+            return frame;
+        }
+    }
+    // The identifiers themselves are too big: the event's name alone.
+    let kind = record.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    encode(serde_json::json!({"type": crate::proto::truncate_utf8_bytes(kind, 256)}))
+}
+
 /// Encode an `EventKind` safely within `MAX_FRAME_SIZE`, replacing an oversized
 /// `AgentRpc` / `AgentUi` / `AgentDetach` / `AgentCommsEvent` payload with a
 /// compact truncated event instead of letting `writer_task` drop it silently.
@@ -4470,18 +4532,7 @@ fn encode_bounded_event(event: &EventKind) -> OutFrame {
     }
     let fallback = match event {
         EventKind::AgentRpc { child_id, record } => {
-            let ev_type = record
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            EventKind::AgentRpc {
-                child_id: child_id.clone(),
-                record: serde_json::json!({
-                    "type": "truncated",
-                    "original_type": ev_type,
-                    "original_bytes": frame.bytes.len(),
-                }),
-            }
+            return encode_trimmed_rpc(child_id, record, frame.bytes.len());
         }
         EventKind::AgentUi { child_id, request } => {
             let id = request
@@ -7192,6 +7243,57 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&home);
         }
+    }
+
+    /// What a connection receives for one `agent_rpc` record.
+    fn delivered_record(record: serde_json::Value) -> (usize, serde_json::Value) {
+        let frame = encode_bounded_event(&EventKind::AgentRpc {
+            child_id: "ch_0000000a".into(),
+            record,
+        });
+        let event: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+        (frame.bytes.len(), event["record"].clone())
+    }
+
+    /// The extension pairs a tool's end with its start by `toolCallId`.
+    #[test]
+    fn a_trimmed_agent_event_keeps_its_lifecycle_fields() {
+        let big = "x".repeat(MAX_FRAME_SIZE as usize);
+        let call = "call_".repeat(100);
+        let (len, record) = delivered_record(serde_json::json!({
+            "type": "tool_execution_end", "toolCallId": call, "toolName": "read",
+            "isError": true, "args": {"path": "/a"},
+            "result": {"content": [{"type": "text", "text": big}]},
+        }));
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(record["type"], "tool_execution_end");
+        assert_eq!(record["toolCallId"], serde_json::json!(call));
+        assert_eq!(record["toolName"], "read");
+        assert_eq!(record["isError"], true);
+        assert_eq!(record["args"], serde_json::json!({"path": "/a"}));
+        assert_eq!(record["payload_truncated"], true);
+
+        // Too many parts for any per-string cut to be enough.
+        let parts: Vec<_> = (0..200_000)
+            .map(|_| serde_json::json!({"type": "text", "text": "y".repeat(40)}))
+            .collect();
+        let (len, record) = delivered_record(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "stopReason": "error", "errorMessage": "boom",
+                "usage": {"input": 7, "output": 9}, "content": parts,
+            },
+        }));
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(record["type"], "message_end");
+        assert_eq!(record["message"]["role"], "assistant");
+        assert_eq!(record["message"]["stopReason"], "error");
+        assert_eq!(record["message"]["errorMessage"], "boom");
+        assert_eq!(record["message"]["usage"]["output"], 9);
+        assert_eq!(record["payload_truncated"], true);
+
+        let small = serde_json::json!({"type": "tool_execution_end", "toolCallId": "c"});
+        assert_eq!(delivered_record(small.clone()).1, small);
     }
 
     /// Past the cap, memory drops the disconnected sessions longest unseen.
