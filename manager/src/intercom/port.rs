@@ -679,6 +679,39 @@ mod tests {
         assert_eq!(row["id"], "pi/other");
     }
 
+    /// Only the harnesses' own prefixes make an id: a session named after a
+    /// branch is still reached by its name, and a real id wins over a name.
+    #[tokio::test]
+    async fn a_name_shaped_like_a_path_is_still_a_name() {
+        let rt = engine::transport_runtime_on(Config::default(), crate::clock::Clock::default());
+        let mut ports = Vec::new();
+        for (id, name) in [
+            ("branch", "fix/login"),
+            ("feature", "feature/x"),
+            ("real", "real"),
+            ("impostor", "pi/real"),
+        ] {
+            let (mut port, pushes) = session_port(&rt, id);
+            let mut req = register(id);
+            req["session"]["name"] = json!(name);
+            port.handle(&req).await.unwrap();
+            ports.push((port, pushes));
+        }
+        for (target, id) in [
+            ("fix/login", "pi/branch"),
+            ("feature/x", "pi/feature"),
+            ("pi/real", "pi/real"),
+        ] {
+            let (row, _) = rt.resolve_with_link(target).await.unwrap();
+            assert_eq!(row["id"], id, "{target}");
+        }
+        for harness in ["pi", "claude", "codex"] {
+            let id = format!("{harness}/login");
+            let got = rt.resolve_with_link(&id).await.map(|(row, _)| row);
+            assert_eq!(got.unwrap_err(), format!("unknown session {id:?}"));
+        }
+    }
+
     /// The extension reads a list without its own row as a lost port, so the
     /// caller's row is always inside the byte budget, wherever its id sorts.
     #[tokio::test]

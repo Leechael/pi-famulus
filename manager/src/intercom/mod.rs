@@ -1204,7 +1204,7 @@ impl Runtime {
     pub fn local_agent(&self, row: &Value) -> bool {
         (str_field(row, "machine_id").is_empty() || str_field(row, "machine_id") == self.machine)
             && row["all"] != true
-            && ["pi", "claude", "codex"].contains(&str_field(row, "harness"))
+            && HARNESS_KINDS.contains(&str_field(row, "harness"))
     }
     pub(in crate::intercom) async fn resolve_with_link(
         &self,
@@ -1990,10 +1990,18 @@ pub(crate) fn valid_intercom_id(id: &str) -> bool {
             && crate::daemon::valid_session_id(rest)
     })
 }
-/// A target that is a whole session id names that session or none: it is
-/// never matched against names.
+/// The harnesses whose adapters issue `<kind>/<session>` ids: pi
+/// (`port.rs`, register), Claude Code (`native.rs`) and Codex
+/// (`native/codex.rs`, `native/desktop.rs`). The one other kind is a webhook
+/// endpoint's (`endpoints.rs`), judged by the relay's own rule.
+const HARNESS_KINDS: [&str; 3] = ["pi", "claude", "codex"];
+/// A target that is a session id names that session or none: it is never
+/// matched against names. Any other `a/b` (a branch, say) is a name.
 pub(crate) fn full_session_id(id: &str) -> bool {
-    valid_intercom_id(id) || crate::relay::endpoint::valid_id(id)
+    let issued = id
+        .split_once('/')
+        .is_some_and(|(kind, _)| HARNESS_KINDS.contains(&kind));
+    (issued && valid_intercom_id(id)) || crate::relay::endpoint::valid_id(id)
 }
 /// The directory row as published beyond this daemon: `_`-prefixed fields are
 /// internal routing state and the pid is only meaningful on this host.

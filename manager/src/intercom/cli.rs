@@ -1890,6 +1890,9 @@ mod tests {
         for id in ["webhook/ops:alerts", "webhook/a+b", "webhook/a+b@minis"] {
             assert_eq!(resolve_listed(&listing, id).unwrap(), id);
         }
+        // A branch-shaped name is a name.
+        let branch = json!({"sessions": [{"id":"pi/other","name":"fix/login"}]});
+        assert_eq!(resolve_listed(&branch, "fix/login").unwrap(), "pi/other");
         // A session named like an id does not stand in for it.
         let named = json!({"sessions": [{"id":"pi/other","name":"pi/gone"}]});
         assert_eq!(resolve_listed(&named, "pi/gone").unwrap(), "pi/gone");
