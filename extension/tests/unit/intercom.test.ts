@@ -59,6 +59,73 @@ async function settledRecords(read: () => string[], want: string[]): Promise<str
   }
 }
 
+describe("a truncated session directory", () => {
+  const listed = [
+    { id: "pi/aaa", name: "worker", harness: "pi" },
+    { id: "pi/bbb", name: "billing-review", harness: "pi" },
+  ];
+  async function start(truncated = true) {
+    // The reply was cut to the byte budget: this session's own row is among the dropped ones.
+    const h = harness({ reply: (req) => (req.op === "list" ? { sessions: listed, ...(truncated ? { truncated } : {}) } : undefined) });
+    await h.emit("session_start", {});
+    const ops = (op: string) => h.fake.requests.filter((req) => req.op === op);
+    const send = async (to: string) => {
+      const result = await h.pi.tools.get("SendMessage").execute("call", { to, message: "hello" });
+      return String(result.content[0].text);
+    };
+    const list = async (params: Record<string, unknown> = {}) => {
+      const result = await h.pi.tools.get("ListSessions").execute("call", params);
+      return String(result.content[0].text);
+    };
+    return { h, ops, send, list };
+  }
+
+  it("does not treat the missing own row as a lost port", async () => {
+    const { h, ops, list } = await start();
+    const registrations = ops("register").length;
+    expect(await list()).toContain("pi/aaa");
+    expect(ops("register")).toHaveLength(registrations);
+    expect(ops("list")).toHaveLength(1);
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each([
+    ["a name with one listed match", "worker", "pi/aaa"],
+    ["a partial name", "billing", undefined],
+    ["a machine-qualified name", "worker@desk", undefined],
+  ])("refuses to send to %s", async (_label, to, candidate) => {
+    const { h, ops, send } = await start();
+    const reply = await send(to);
+    expect(reply).toContain("session directory was truncated");
+    expect(reply).toContain("exact session id");
+    if (candidate) expect(reply).toContain(candidate);
+    expect(ops("send")).toHaveLength(0);
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each(["pi/aaa", "pi/019a-cut.row_1", "codex/cut-thread"])("sends to the exact id %s, listed or not", async (to) => {
+    const { h, ops, send } = await start();
+    expect(await send(to)).toContain("Queued");
+    expect(ops("send").map((req) => req.to)).toEqual([to]);
+    await h.emit("session_shutdown", {});
+  });
+
+  it("resolves the same name when the list is complete", async () => {
+    const { h, ops, send } = await start(false);
+    expect(await send("worker")).toContain("Queued");
+    expect(ops("send").map((req) => req.to)).toEqual(["pi/aaa"]);
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each([true, false])("ListSessions reports truncation only when the flag is set (%s)", async (truncated) => {
+    const { h, list } = await start(truncated);
+    for (const output of [await list(), await list({ query: "no-such-thing" })]) {
+      expect(output.includes("truncated")).toBe(truncated);
+    }
+    await h.emit("session_shutdown", {});
+  });
+});
+
 describe("intercom behaviour", () => {
   it("never relays assistant text back without an explicit SendMessage", async () => {
     const h = harness();

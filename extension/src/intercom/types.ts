@@ -37,6 +37,8 @@ export interface IntercomFrame {
   status?: string;
   subscription_id?: string;
   sessions?: SessionRow[];
+  /** `list` only: rows were dropped to fit the reply's byte budget. */
+  truncated?: boolean;
   error?: string;
 }
 

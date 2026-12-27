@@ -103,6 +103,13 @@ function listSessionsParams(): unknown {
 const BRIDGE_DOWN =
   "the pi-famulus manager is not running on this machine, so cross-session messaging is unavailable";
 
+/** `<harness>/<session id>`, the form of a directory row's id (the daemon's
+ * `valid_intercom_id`). */
+const FULL_SESSION_ID = /^[a-z0-9]+\/[A-Za-z0-9._-]{1,128}$/;
+
+const TRUNCATED_NOTE =
+  "Note: the session directory was truncated, so this list is incomplete. Only exact session ids are reliable.";
+
 // Historical session-entry types: changing them would make existing
 // transcripts lose their renderers and wake classification.
 const CROSS_SESSION_MESSAGE_TYPE = "pi-famulus-cross-session";
@@ -762,37 +769,41 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
   // and @mention completion calls this on every keystroke. Two seconds of
   // staleness is invisible next to the bridge's own snapshot cadence.
   const LIST_CACHE_TTL_MS = 2000;
-  let listCache: { rows: SessionRow[]; at: number; epoch: number } | undefined;
+  /** `truncated`: the daemon dropped rows, so absence from `rows` proves nothing. */
+  type Directory = { rows: SessionRow[]; truncated: boolean };
+  let listCache: (Directory & { at: number; epoch: number }) | undefined;
 
-  async function listSessions(forceRefresh = false): Promise<SessionRow[]> {
+  const directoryOf = (resp: IntercomFrame): Directory => ({ rows: resp.sessions || [], truncated: resp.truncated === true });
+
+  async function listSessions(forceRefresh = false): Promise<Directory> {
     const listEpoch = epoch;
     assertActive(listEpoch);
     if (!forceRefresh && listCache?.epoch === listEpoch && now() - listCache.at < LIST_CACHE_TTL_MS) {
-      return listCache.rows;
+      return listCache;
     }
     const resp = await rpc("list");
     assertActive(listEpoch);
     if (resp.error) throw new Error(resp.error);
-    const rows = resp.sessions || [];
-    listCache = { rows, at: now(), epoch: listEpoch };
-    if (registered && sessionId && !rows.some((row) => row.id === sessionId)) {
+    const directory = directoryOf(resp);
+    listCache = { ...directory, at: now(), epoch: listEpoch };
+    if (registered && sessionId && !directory.truncated && !directory.rows.some((row) => row.id === sessionId)) {
       // The directory no longer lists us: the port died without a reset
       // we saw (lost event). Self-heal: re-register and answer from the
       // fresh listing.
       invalidatePort();
       if (lastCtx) await start(lastCtx, true);
-      if (!registered) return rows;
+      if (!registered) return directory;
       const fresh = await rpc("list");
       assertActive(listEpoch);
       if (fresh.error) throw new Error(fresh.error);
-      const freshRows = fresh.sessions || [];
-      listCache = { rows: freshRows, at: now(), epoch: listEpoch };
-      return freshRows;
+      const refreshed = directoryOf(fresh);
+      listCache = { ...refreshed, at: now(), epoch: listEpoch };
+      return refreshed;
     }
-    return rows;
+    return directory;
   }
 
-  function resolveTarget(to: string, rows: SessionRow[]): { id: string; name: string } | { error: string } {
+  function resolveTarget(to: string, { rows, truncated }: Directory): { id: string; name: string } | { error: string } {
     const q = to.trim();
     if (!q) return { error: "'to' is required" };
     const byID = rows.filter((r) => r.id === q);
@@ -800,6 +811,16 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     // Let the bridge resolve exact webhook IDs, including @machine, without
     // collapsing qualifiers or fuzzy-matching to an unrelated directory row.
     if (q.startsWith("webhook/")) return { id: q, name: q };
+    if (truncated) {
+      // The row may have been cut; the daemon accepts or rejects a full id.
+      if (FULL_SESSION_ID.test(q)) return { id: q, name: q };
+      // A name that looks unique here may be shared with a row that was cut.
+      const candidates = rows.filter((r) => !isPlaintextTarget(r) && matchesSessionAddress(r, q)).map((r) => r.id);
+      return {
+        error: `cannot resolve ${q}: the session directory was truncated, so an exact session id is needed` +
+          (candidates.length ? `. Listed matches: ${candidates.join(", ")}` : ""),
+      };
+    }
     const agents = rows.filter((r) => !isPlaintextTarget(r));
     let matches = agents.filter((r) => matchesSessionAddress(r, q));
     if (matches.length === 1) return { id: matches[0].id || q, name: matches[0].name || q };
@@ -1044,7 +1065,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     if (!event.text.includes("@") || !useContext(ctx) || !registered || !transport.isUp()) return;
     const inputEpoch = epoch;
     try {
-      const rows = await listSessions(true);
+      const { rows } = await listSessions(true);
       if (epoch !== inputEpoch || !useContext(ctx)) return;
       const note = submittedMentionContext(event.text, rows, sessionId);
       if (note) return { action: "transform" as const, text: `${event.text}\n\n${note}` };
@@ -1164,9 +1185,9 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         if (!toArg) return text("Error: 'to' is required.", true);
         const notifyWhenIdle = p.notify_when_idle === true;
         if (!message && !notifyWhenIdle) return text("Error: 'message' or notify_when_idle: true is required.", true);
-        const rows = await listSessions(true).catch(() => [] as SessionRow[]);
+        const directory = await listSessions(true).catch(() => ({ rows: [], truncated: false }));
         assertActive(toolEpoch);
-        const res = resolveTarget(toArg, rows);
+        const res = resolveTarget(toArg, directory);
         if ("error" in res) return text(`Error: ${res.error}.`, true);
         let sent = "";
         if (message) {
@@ -1236,16 +1257,17 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         const err = await ensureSock();
         if (err) return text(err, true);
         assertActive(toolEpoch);
-        const rows = await listSessions();
+        const { rows, truncated } = await listSessions();
         assertActive(toolEpoch);
         const query = String((params as { query?: string }).query ?? "").trim();
         const filtered = query
           ? fuzzyFilter(rows, query, (r) => `${sessionAddress(r)} ${r.machine_id ?? ""} ${r.id ?? ""} ${r.harness ?? ""} ${r.cwd ?? ""}`)
           : rows;
+        const note = truncated ? `\n${TRUNCATED_NOTE}` : "";
         if (!filtered.length) {
-          return text(query ? `No sessions matching "${query}".` : "No sessions.");
+          return text((query ? `No sessions matching "${query}".` : "No sessions.") + note);
         }
-        return text(`Live sessions (${filtered.length}):\n` + filtered.map(formatSession).join("\n"));
+        return text(`Live sessions (${filtered.length}):\n` + filtered.map(formatSession).join("\n") + note);
       } catch (e) {
         const msg = (e as Error).message || String(e);
         return text(`Error: ${msg}`, true);
@@ -1270,7 +1292,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
           return current.getSuggestions(lines, cursorLine, cursorCol, options);
         }
         try {
-          const rows = await listSessions();
+          const { rows } = await listSessions();
           if (options.signal.aborted) {
             return current.getSuggestions(lines, cursorLine, cursorCol, options);
           }
