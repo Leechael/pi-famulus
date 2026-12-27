@@ -481,6 +481,11 @@ pub enum RequestKind {
         cwd: String,
         #[serde(default)]
         env: HashMap<String, String>,
+        /// The file the child is to open: sent with every explicit
+        /// `--session`, so the daemon need not find it in `argv`. The control
+        /// record's file still comes first.
+        #[serde(default)]
+        session_file: Option<String>,
     },
     /// Write one RPC command to a hosted subagent. Respawns a parked one.
     AgentInput {

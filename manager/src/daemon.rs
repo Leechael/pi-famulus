@@ -2441,6 +2441,7 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             argv,
             cwd,
             env,
+            session_file,
         } => match parent_session(&state, conn_id) {
             Ok(parent) => {
                 let hosted = {
@@ -2451,7 +2452,16 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
                     &tx,
                     &id,
                     hosted
-                        .spawn(&parent, &child_id, &run_id, &name, argv, cwd, env)
+                        .spawn(
+                            &parent,
+                            &child_id,
+                            &run_id,
+                            &name,
+                            argv,
+                            session_file,
+                            cwd,
+                            env,
+                        )
                         .await,
                 )
                 .await

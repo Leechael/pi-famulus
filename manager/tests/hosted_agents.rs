@@ -996,3 +996,158 @@ fn a_parked_child_opened_through_a_symlink_is_taken_over() {
     assert_eq!(record["parent_session"], "sess-claimer", "{record}");
     assert_eq!(record["driver"], "external", "{record}");
 }
+
+/// `agent_spawn` of the fake pi behind a wrapper command, as a configured pi
+/// command may be: `flags` follow `/usr/bin/env -- python3 <script>`.
+fn spawn_wrapped(
+    home: &Home,
+    conn: &mut Conn,
+    child_id: &str,
+    flags: &[&str],
+    session_file: Option<&str>,
+) -> (Value, std::path::PathBuf) {
+    let script = home.path.join("fake-pi.py");
+    fs::write(&script, FAKE_PI).unwrap();
+    let log = home.path.join(format!("{child_id}.argv"));
+    let mut env = task_env();
+    env["ARGV_LOG"] = json!(log);
+    env["FAKE_SESSION_FILE"] = json!(home.path.join(format!("{child_id}.jsonl")));
+    let mut argv = vec![
+        "/usr/bin/env".to_string(),
+        "--".to_string(),
+        "python3".to_string(),
+        script.display().to_string(),
+    ];
+    argv.extend(flags.iter().map(|f| f.to_string()));
+    let mut request = json!({
+        "type": "agent_spawn", "child_id": child_id, "run_id": "r",
+        "name": "worker", "argv": argv, "cwd": "/tmp", "env": env,
+    });
+    if let Some(file) = session_file {
+        request["session_file"] = json!(file);
+    }
+    (conn.request(request), log)
+}
+
+fn session_at(home: &Home, name: &str, content: &str) -> String {
+    let path = home.path.join("agents/sessions").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, content).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// A wrapper's own `--` must not hide pi's `--session` from the daemon.
+#[test]
+fn a_wrapped_command_is_not_started_on_a_file_open_in_a_users_pi() {
+    let home = Home::new("hosted-wrap-open");
+    let _daemon = home.start_daemon();
+    let path = session_at(&home, "2026_ch_0c1a5000.jsonl", "{}\n");
+    let user = open_as_parent(&home, "sess-user", std::path::Path::new(&path));
+    let mut parent = home.connect();
+    parent.hello_ext("sess-origin");
+    let joined = format!("--session={path}");
+    let split = ["--mode", "rpc", "--session", &path, "--name", "n"];
+    let equals = ["--mode", "rpc", &joined, "--name", "n"];
+    let requests = [
+        (&split[..], Some(path.as_str())),
+        (&split[..], None),
+        (&equals[..], None),
+    ];
+
+    for (flags, field) in requests {
+        let (refused, log) = spawn_wrapped(&home, &mut parent, "ch_0c1a5000", flags, field);
+        assert_eq!(
+            refused["ok"],
+            json!(false),
+            "{flags:?} {field:?}: {refused}"
+        );
+        assert!(refused.to_string().contains("sess-user"), "{refused}");
+        assert!(started_with(&log).is_empty(), "a second writer was started");
+    }
+
+    drop(user);
+    let accepted = poll_until(Duration::from_secs(5), || {
+        let (reply, log) = spawn_wrapped(&home, &mut parent, "ch_0c1a5000", &equals, None);
+        (reply["ok"] == json!(true)).then_some(log)
+    });
+    let log = accepted.expect("still refused after the user's pi left");
+    assert_eq!(started_with(&log), [split]);
+}
+
+/// The record's file outranks what a request names, and the daemon's own
+/// `--session` lands on pi, not on the launcher.
+#[test]
+fn a_wrapped_respawn_opens_the_recorded_file() {
+    let home = Home::new("hosted-wrap-rec");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-rec");
+    let launch = [
+        "--mode",
+        "rpc",
+        "--session-id",
+        "ch_0c1a6000",
+        "--name",
+        "n",
+    ];
+    let (reply, log) = spawn_wrapped(&home, &mut parent, "ch_0c1a6000", &launch, None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let recorded = reply["session_file"].as_str().unwrap().to_string();
+    fs::write(&recorded, "{}\n").unwrap();
+    let on_record = ["--mode", "rpc", "--session", &recorded, "--name", "n"];
+    let other = session_at(&home, "2026_ch_0c1a6001.jsonl", "{}\n");
+    let _user = open_as_parent(&home, "sess-user", std::path::Path::new(&other));
+    let logged = || fs::read_to_string(home.path.join("manager.log")).unwrap_or_default();
+
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0c1a6000"}));
+    let (reply, _) = spawn_wrapped(&home, &mut parent, "ch_0c1a6000", &launch, None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log).last().unwrap(), &on_record);
+    assert!(
+        !logged().contains("named another session file"),
+        "{}",
+        logged()
+    );
+
+    // A request naming another file, one a user has open: it is not opened,
+    // so it blocks nothing.
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0c1a6000"}));
+    let asked = ["--mode", "rpc", "--session", &other, "--name", "n"];
+    let (reply, _) = spawn_wrapped(&home, &mut parent, "ch_0c1a6000", &asked, Some(&other));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log).len(), 3);
+    assert_eq!(started_with(&log).last().unwrap(), &on_record);
+    let line = logged();
+    assert!(
+        line.lines().any(|l| l.contains("ch_0c1a6000")
+            && l.contains("named another session file")
+            && l.contains(&other)),
+        "{line}"
+    );
+}
+
+/// Without a record the `session_file` field decides, whatever argv says, and
+/// pi is started on the very file that was checked.
+#[test]
+fn the_session_file_field_outranks_argv() {
+    let home = Home::new("hosted-field");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-field");
+    let a = session_at(&home, "2026_ch_0c1a7000.jsonl", "{}\n");
+    let b = session_at(&home, "2026_ch_0c1a7001.jsonl", "{}\n");
+    let empty = session_at(&home, "2026_ch_0c1a7002.jsonl", "");
+    let flags = ["--mode", "rpc", "--session", &b, "--name", "n"];
+
+    let (refused, log) = spawn_wrapped(&home, &mut parent, "ch_0c1a7002", &flags, Some(&empty));
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert!(refused.to_string().contains(&empty), "{refused}");
+    assert!(started_with(&log).is_empty());
+
+    let (reply, log) = spawn_wrapped(&home, &mut parent, "ch_0c1a7000", &flags, Some(&a));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(
+        started_with(&log),
+        [["--mode", "rpc", "--session", &a, "--name", "n"]]
+    );
+}

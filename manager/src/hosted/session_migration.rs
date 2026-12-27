@@ -108,12 +108,30 @@ struct Flag {
     value: String,
 }
 
-/// `--session`, `--session-id` and `--session-dir`, as `--flag value` or
-/// `--flag=value`, up to a `--` terminator.
+/// Where pi's own arguments start: its first `--mode`, which the extension
+/// puts directly after the pi command. What comes before may be a wrapper with
+/// its own `--`. Without one, the whole argv is pi's.
+fn pi_part(argv: &[String]) -> usize {
+    argv.iter()
+        .position(|a| a == "--mode" || a.starts_with("--mode="))
+        .unwrap_or(0)
+}
+
+/// Where pi's arguments end: a `--` terminator of its own, or the argv's end.
+fn flags_end(argv: &[String]) -> usize {
+    let start = pi_part(argv);
+    argv[start..]
+        .iter()
+        .position(|a| a == "--")
+        .map_or(argv.len(), |at| start + at)
+}
+
+/// pi's `--session`, `--session-id` and `--session-dir`, as `--flag value` or
+/// `--flag=value`.
 fn session_flags(argv: &[String]) -> Vec<Flag> {
     let mut found = Vec::new();
-    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
-    let mut at = 0;
+    let end = flags_end(argv);
+    let mut at = pi_part(argv);
     while at < end {
         let mut len = 1;
         for name in ["--session", "--session-id", "--session-dir"] {
@@ -150,27 +168,27 @@ pub(super) fn session_file_of(argv: &[String]) -> Option<String> {
 }
 
 /// The argv to start a child with. `recorded` is the session file in the
-/// daemon's record of the child: it, else an explicit `--session`, must be
-/// opened, at its own path or under the same base name in the archive, or the
-/// spawn fails; a start without it would be an empty conversation. With
-/// neither, this is a launch and argv stays as sent. A file is never chosen by
-/// child id: ids are unique only in memory. `cwd` resolves a relative path.
+/// daemon's record of the child and `named` the one the request says it is to
+/// open (older extensions say it only in argv's `--session`): the first of
+/// these must be opened, at its own path or under the same base name in the
+/// archive, or the spawn fails; a start without it would be an empty
+/// conversation. pi is then given exactly that file as its only session flag.
+/// With none, this is a launch and argv stays as sent. A file is never chosen
+/// by child id: ids are unique only in memory. `cwd` resolves a relative path.
 pub fn session_argv(
     mut argv: Vec<String>,
     cwd: &str,
     archive: &Path,
     recorded: Option<&str>,
+    named: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let flags = session_flags(&argv);
     let explicit = flags.iter().find(|f| f.name == "--session");
-    let Some(wanted) = recorded.or(explicit.map(|f| f.value.as_str())) else {
+    let Some(wanted) = recorded.or(named).or(explicit.map(|f| f.value.as_str())) else {
         return Ok(argv);
     };
     let path = Path::new(cwd).join(wanted);
     let file = if holds_session(&path) {
-        if recorded.is_none() {
-            return Ok(argv);
-        }
         wanted.to_string()
     } else {
         path.file_name()
@@ -182,13 +200,20 @@ pub fn session_argv(
             .to_string_lossy()
             .into_owned()
     };
-    let at = flags
-        .first()
-        .map(|f| f.at)
-        .unwrap_or_else(|| argv.iter().position(|a| a == "--").unwrap_or(argv.len()));
+    // Directly after `--mode <value>`; without one, where the flags were.
+    let start = pi_part(&argv);
+    let after_mode = match argv.get(start).map(String::as_str) {
+        Some("--mode") => Some(start + 2),
+        Some(mode) if mode.starts_with("--mode=") => Some(start + 1),
+        _ => None,
+    };
+    let at = after_mode
+        .or_else(|| flags.first().map(|f| f.at))
+        .unwrap_or_else(|| flags_end(&argv));
     for flag in flags.iter().rev() {
         argv.drain(flag.at..(flag.at + flag.len).min(argv.len()));
     }
+    let at = at.min(argv.len());
     argv.splice(at..at, ["--session".to_string(), file]);
     Ok(argv)
 }
@@ -1162,7 +1187,7 @@ mod tests {
         let here = path(home.join("old/here.jsonl"));
         fs::write(&here, "{}").unwrap();
         let run = |parts: &[&str], recorded: Option<&str>| {
-            session_argv(argv(parts), "/w", &archive, recorded)
+            session_argv(argv(parts), "/w", &archive, recorded, None)
         };
         let as_sent = |parts: &[&str]| assert_eq!(run(parts, None), Ok(argv(parts)));
 
@@ -1206,6 +1231,60 @@ mod tests {
             Ok(argv(&["pi", "--session", &here, "--", "--session-id", "x"]))
         );
         assert!(run(&by_id, Some(&nowhere)).is_err());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Only what follows pi's `--mode` is pi's; a wrapper stays as sent.
+    #[test]
+    fn a_wrapper_before_mode_is_left_alone() {
+        let home = temp("wrapper");
+        let archive = archive_dir(&home);
+        fs::create_dir_all(&archive).unwrap();
+        let path = |p: PathBuf| p.to_string_lossy().into_owned();
+        let a = path(home.join("a.jsonl"));
+        let moved = path(archive.join("b.jsonl"));
+        fs::write(&a, "{}").unwrap();
+        fs::write(&moved, "{}").unwrap();
+        let gone = path(home.join("old/b.jsonl"));
+        let wrap = |rest: &[&str]| {
+            let mut all = argv(&["/usr/bin/env", "--session-dir", "w", "--", "pi"]);
+            all.extend(argv(rest));
+            all
+        };
+        let run = |rest: &[&str], named: Option<&str>| {
+            session_argv(wrap(rest), "/w", &archive, None, named)
+        };
+
+        let launch = ["--mode", "rpc", "--session-id", "x"];
+        assert_eq!(run(&launch, None), Ok(wrap(&launch)));
+        assert_eq!(
+            run(&["--mode", "rpc", &format!("--session={gone}")], None),
+            Ok(wrap(&["--mode", "rpc", "--session", &moved]))
+        );
+        let others = [
+            "--mode=rpc",
+            "--name",
+            "n",
+            "--session-dir=/d",
+            "--session",
+            &moved,
+            "--",
+            "--session",
+            "kept",
+        ];
+        assert_eq!(
+            run(&others, Some(&a)),
+            Ok(wrap(&[
+                "--mode=rpc",
+                "--session",
+                &a,
+                "--name",
+                "n",
+                "--",
+                "--session",
+                "kept",
+            ]))
+        );
         let _ = fs::remove_dir_all(&home);
     }
 

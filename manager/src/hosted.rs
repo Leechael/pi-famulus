@@ -71,6 +71,8 @@ struct Agent {
     name: String,
     token: String,
     argv: Vec<String>,
+    /// `session_file` of the last `agent_spawn`, for a respawn from here.
+    named_file: Option<String>,
     cwd: String,
     env: HashMap<String, String>,
     residency: String,
@@ -533,6 +535,7 @@ impl Hosted {
         run_id: &str,
         name: &str,
         argv: Vec<String>,
+        session_file: Option<String>,
         cwd: String,
         mut env: HashMap<String, String>,
     ) -> Result<Value, ProtoError> {
@@ -597,9 +600,23 @@ impl Hosted {
             }
             // Only this process is started on the result; the stored argv
             // stays as sent.
+            let named = session_file.as_deref().filter(|f| !f.is_empty());
             let start_argv =
-                session_migration::session_argv(argv.clone(), &cwd, &archive, recorded)
+                session_migration::session_argv(argv.clone(), &cwd, &archive, recorded, named)
                     .map_err(|e| ProtoError::new(E_BAD_REQUEST, e))?;
+            if let (Some(_), Some(asked)) = (recorded, named) {
+                let real = |file: &str| canonical(&Path::new(&cwd).join(file));
+                if session_migration::session_file_of(&start_argv)
+                    .is_some_and(|chosen| real(&chosen) != real(asked))
+                {
+                    crate::lifecycle::log_line(
+                        &g.home,
+                        &format!(
+                            "{child_id}: the request named another session file ({asked}); opening the recorded one"
+                        ),
+                    );
+                }
+            }
             // Claimed or not, loaded or not: one file has one writer.
             if let Some(holder) = holder_of(&g, &cwd, &start_argv) {
                 return Err(ProtoError::new(
@@ -631,6 +648,7 @@ impl Hosted {
             agent.name = name.to_string();
             agent.token = token;
             agent.argv = argv;
+            agent.named_file = session_file;
             agent.cwd = cwd.clone();
             agent.env = env.clone();
             agent.residency = "warm".into();
@@ -1174,6 +1192,7 @@ impl Hosted {
                 }
                 (
                     agent.argv.clone(),
+                    agent.named_file.clone(),
                     agent.cwd.clone(),
                     agent.env.clone(),
                     agent.run_id.clone(),
@@ -1181,8 +1200,8 @@ impl Hosted {
                     agent.parent_session.clone(),
                 )
             };
-            let (argv, cwd, env, run_id, name, parent) = snapshot;
-            self.spawn(&parent, &child_id, &run_id, &name, argv, cwd, env)
+            let (argv, named, cwd, env, run_id, name, parent) = snapshot;
+            self.spawn(&parent, &child_id, &run_id, &name, argv, named, cwd, env)
                 .await
                 .map(|_| ())
         }
@@ -1933,6 +1952,7 @@ impl Agent {
             name: name.to_string(),
             token: token.to_string(),
             argv,
+            named_file: None,
             cwd,
             env: HashMap::new(),
             residency: "none".into(),
