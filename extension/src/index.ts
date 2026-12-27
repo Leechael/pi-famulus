@@ -1675,10 +1675,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       },
       onActivity: (childId) => {
         syncTranscript(childId);
-        const handle = registry.handle(childId);
-        const usage = handle?.tokenUsage();
-        const wall = handle?.wallUsage();
-        if (usage && wall) {
+        const totals = registry.handle(childId) && registry.usage(childId);
+        if (totals) {
+          const { tokenUsage: usage, wallUsage: wall } = totals;
           const metrics = {
             tokens_input: usage.input,
             tokens_output: usage.output,

@@ -689,6 +689,14 @@ export class SubagentRegistry implements RunRegistry {
     return { queuedBehind };
   }
 
+  /** A child's cumulative usage, including what it did before being recovered. */
+  usage(childId: string): { tokenUsage: ChildTokenUsage; wallUsage: ChildWallUsage } | undefined {
+    const child = this.children.get(childId);
+    const run = child && this.runs.get(child.runId);
+    const found = run && snapshot(run, this.now()).children.find((c) => c.childId === childId);
+    return found && { tokenUsage: found.tokenUsage!, wallUsage: found.wallUsage! };
+  }
+
   /** Current generation's result promise for a child (post-resume aware). */
   getResult(childId: string): Promise<ChildResult> | undefined {
     return this.children.get(childId)?.handle?.result;
