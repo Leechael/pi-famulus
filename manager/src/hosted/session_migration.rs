@@ -44,22 +44,25 @@ pub fn archive_dir(home: &Path) -> PathBuf {
     home.join("agents").join("sessions")
 }
 
-/// The archived session file of child `id` (`<timestamp>_<id>.jsonl`).
+/// The newest archived session file of child `id` (`<timestamp>_<id>.jsonl`).
 fn archived_file(archive: &Path, id: &str) -> Option<PathBuf> {
     let suffix = format!("_{id}.jsonl");
     fs::read_dir(archive)
         .ok()?
         .flatten()
-        .find(|e| e.file_name().to_string_lossy().ends_with(&suffix))
+        .filter(|e| e.file_name().to_string_lossy().ends_with(&suffix))
         .map(|e| e.path())
+        .max_by_key(|p| modified_ms(p))
 }
 
-/// Point a child's stored or old-extension argv at its archived session.
-/// Without this pi would not find the session and would start an empty one.
+/// Start a child on its archived session by naming the file. By id, pi would
+/// also match the directory recorded in the file and, spawned elsewhere, start
+/// an empty session.
 ///
-/// `--session-id X` without `--session-dir` gets the archive as its directory
-/// when it holds X. `--session <path>` that is gone follows the file there.
-/// `cwd` resolves a relative path.
+/// `--session-id X` becomes `--session <file>` and `--session-dir` goes, when
+/// the archive holds X. `--session <path>` that is gone follows the file there.
+/// Anything else, a new child included, is left as sent. `cwd` resolves a
+/// relative path.
 pub fn normalize_argv(mut argv: Vec<String>, cwd: &str, archive: &Path) -> Vec<String> {
     let value_of = |flag: &str, argv: &[String]| {
         argv.iter()
@@ -67,17 +70,31 @@ pub fn normalize_argv(mut argv: Vec<String>, cwd: &str, archive: &Path) -> Vec<S
             .filter(|i| i + 1 < argv.len())
             .map(|i| i + 1)
     };
+    let drop_flag = |flag: &str, argv: &mut Vec<String>| {
+        if let Some(at) = value_of(flag, argv) {
+            argv.drain(at - 1..=at);
+        }
+    };
     if let Some(at) = value_of("--session", &argv) {
         let path = Path::new(cwd).join(&argv[at]);
-        let moved = path.file_name().map(|name| archive.join(name));
-        if let Some(moved) = moved.filter(|m| !path.exists() && m.exists()) {
+        if path.exists() {
+            return argv;
+        }
+        let moved = path
+            .file_name()
+            .map(|name| archive.join(name))
+            .filter(|m| m.exists())
+            .or_else(|| archived_file(archive, child_id_of(&path)?));
+        if let Some(moved) = moved {
             argv[at] = moved.to_string_lossy().into_owned();
+            drop_flag("--session-dir", &mut argv);
+            drop_flag("--session-id", &mut argv);
         }
     } else if let Some(at) = value_of("--session-id", &argv) {
-        if !argv.iter().any(|a| a == "--session-dir") && archived_file(archive, &argv[at]).is_some()
-        {
-            let dir = archive.to_string_lossy().into_owned();
-            argv.splice(at + 1..at + 1, ["--session-dir".to_string(), dir]);
+        if let Some(file) = archived_file(archive, &argv[at]) {
+            let file = file.to_string_lossy().into_owned();
+            argv.splice(at - 1..=at, ["--session".to_string(), file]);
+            drop_flag("--session-dir", &mut argv);
         }
     }
     argv
@@ -639,47 +656,61 @@ mod tests {
     }
 
     #[test]
-    fn argv_follows_an_archived_session() {
+    fn argv_opens_an_archived_session_by_path() {
         let home = temp("argv");
         let archive = archive_dir(&home);
         fs::create_dir_all(&archive).unwrap();
         let moved = archive.join("2026-01-01_ch_0000000a.jsonl");
         fs::write(&moved, "{}").unwrap();
-        let dir = archive.to_str().unwrap();
         let moved = moved.to_str().unwrap();
+        let dir = archive.to_str().unwrap();
         let gone = home.join("old/2026-01-01_ch_0000000a.jsonl");
         let gone = gone.to_str().unwrap();
         let run = |parts: &[&str]| normalize_argv(argv(parts), "/w", &archive);
 
-        // Stored or old-extension argv: the id, no directory.
-        assert_eq!(
-            run(&["pi", "--session-id", "ch_0000000a", "--name", "n"]),
-            argv(&[
-                "pi",
-                "--session-id",
-                "ch_0000000a",
-                "--session-dir",
-                dir,
-                "--name",
-                "n"
-            ])
-        );
-        // A path to where the file was.
-        assert_eq!(
-            run(&["pi", "--session", gone]),
-            argv(&["pi", "--session", moved])
-        );
-        // Nothing archived for them: unchanged.
-        for parts in [
-            vec!["pi", "--session-id", "ch_0000000b"],
-            vec!["pi", "--session", "/nowhere/2026_ch_0000000b.jsonl"],
+        // `--session-dir` alone would filter by the directory in the file
+        // header, so the file is named outright.
+        let by_path = argv(&["pi", "--mode", "rpc", "--session", moved, "--name", "n"]);
+        for incoming in [
             vec![
                 "pi",
-                "--session-dir",
-                "/elsewhere",
+                "--mode",
+                "rpc",
                 "--session-id",
                 "ch_0000000a",
+                "--name",
+                "n",
             ],
+            vec![
+                "pi",
+                "--mode",
+                "rpc",
+                "--session-dir",
+                dir,
+                "--session-id",
+                "ch_0000000a",
+                "--name",
+                "n",
+            ],
+            vec![
+                "pi",
+                "--mode",
+                "rpc",
+                "--session-id",
+                "ch_0000000a",
+                "--name",
+                "n",
+                "--session-dir",
+                "/elsewhere",
+            ],
+            vec!["pi", "--mode", "rpc", "--session", gone, "--name", "n"],
+        ] {
+            assert_eq!(run(&incoming), by_path, "{incoming:?}");
+        }
+        // Nothing archived for the child: as sent.
+        for parts in [
+            vec!["pi", "--session-dir", dir, "--session-id", "ch_0000000b"],
+            vec!["pi", "--session", "/nowhere/2026_ch_0000000b.jsonl"],
         ] {
             assert_eq!(run(&parts), argv(&parts));
         }

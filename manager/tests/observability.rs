@@ -2453,6 +2453,33 @@ fn g1c_legacy_child_sessions_move_on_the_gc_tick() {
     );
 }
 
+/// What the runner executes for a child with an archived session names the
+/// file, whatever directory the child is spawned from.
+#[cfg(unix)]
+#[test]
+fn g1d_spawn_starts_a_child_on_its_archived_session() {
+    let home = Home::new("g1d");
+    let archived = home.path.join("agents/sessions/t_ch_0000000a.jsonl");
+    std::fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    std::fs::write(&archived, "{}").unwrap();
+    let _d = home.start_daemon();
+    let mut c = home.connect();
+    c.hello_ext("sess-g1d");
+    let seen = home.path.join("argv-seen");
+    let script = format!("printf '%s\\n' \"$@\" > '{}'", seen.display());
+    let reply = c.request(json!({
+        "type": "agent_spawn", "child_id": "ch_0000000a", "run_id": "r1", "name": "w",
+        "argv": ["/bin/sh", "-c", script, "pi", "--session-id", "ch_0000000a", "--name", "n"],
+        "cwd": "/tmp", "env": task_env(),
+    }));
+    assert_eq!(reply["ok"], json!(false), "the stand-in never answers");
+    let started = std::fs::read_to_string(&seen).unwrap_or_default();
+    assert_eq!(
+        started,
+        format!("--session\n{}\n--name\nn\n", archived.display())
+    );
+}
+
 /// Finished-task retention: in every session, connected or not, a finished
 /// task's files (record, output, stderr) are deleted `finishedTaskRetention`
 /// after it ended. A pi session left open for days otherwise keeps every
