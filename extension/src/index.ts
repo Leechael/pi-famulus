@@ -710,7 +710,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const childId = typeof extra.child_id === "string" ? extra.child_id : undefined;
     if (childId) {
       workIndex.patch(childId, { reconcileError: rec.message, reconcileCode: rec.code });
-      const existing = findAgentChildRecord(home, childId, sid || undefined);
+      const existing = findAgentChildRecord(home, childId, sid);
       if (existing) {
         writeAgentChildRecord(home, {
           ...existing,
@@ -977,8 +977,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       onTerminalWake: (run) => {
         const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? "";
         for (const child of run.children) {
-          const rec = findAgentChildRecord(home, child.childId, sid || undefined);
-          if (!rec || (sid && rec.session_id !== sid)) continue;
+          const rec = findAgentChildRecord(home, child.childId, sid);
+          if (!rec) continue;
           writeAgentChildRecord(home, { ...rec, wake_due: true });
         }
       },

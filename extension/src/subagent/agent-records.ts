@@ -309,30 +309,25 @@ export function loadAgentChildRecords(
   return out;
 }
 
-/** One child by id or name; checks `preferredSessionId` first to avoid scanning every session dir. */
+/**
+ * One child of `sessionId` by id or name. Never looks in another session, and
+ * throws when the name belongs to more than one child.
+ */
 export function findAgentChildRecord(
   home: string,
   childIdOrName: string,
-  preferredSessionId?: string,
+  sessionId: string | undefined,
 ): AgentChildRecord | undefined {
-  if (preferredSessionId) {
-    const local = loadAgentChildRecords(home, {
-      sessionId: preferredSessionId,
-      includeTerminal: true,
-    });
-    const byId = local.find((rec) => rec.child_id === childIdOrName);
-    if (byId) return byId;
-    const named = local.filter((rec) => rec.name === childIdOrName);
-    if (named.length > 0) {
-      return named.reduce((best, rec) => (rec.started_at >= best.started_at ? rec : best));
-    }
-  }
-  const recs = loadAgentChildRecords(home, { includeTerminal: true });
-  const byId = recs.find((rec) => rec.child_id === childIdOrName);
+  if (!sessionId) return undefined;
+  const records = loadAgentChildRecords(home, { sessionId, includeTerminal: true });
+  const byId = records.find((rec) => rec.child_id === childIdOrName);
   if (byId) return byId;
-  const named = recs.filter((rec) => rec.name === childIdOrName);
-  if (named.length === 0) return undefined;
-  return named.reduce((best, rec) => (rec.started_at >= best.started_at ? rec : best));
+  const named = records.filter((rec) => rec.name === childIdOrName);
+  if (named.length > 1) {
+    const ids = named.map((rec) => rec.child_id).sort().join(", ");
+    throw new Error(`child name "${childIdOrName}" is ambiguous (${ids}); pass one of these child ids`);
+  }
+  return named[0];
 }
 
 export function isAgentStatusActive(status: AgentChildRecord["status"]): boolean {
