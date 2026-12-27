@@ -540,11 +540,11 @@ describe("ManagerClient (integration, fake manager)", () => {
     await expect(oversized).resolves.toMatchObject({ error: expect.stringContaining("4 MiB frame limit") });
   }, 10000);
 
-  it("drops only the entry that cannot be encoded at re-send time", async () => {
+  it("sends a queued request as it was when it was made", async () => {
     await client.connect();
     const restored = fake.refuseFor(300);
     await new Promise((resolve) => setTimeout(resolve, 50));
-    // The queued message holds the caller's env object, so it can outgrow the limit while waiting.
+    // The caller keeps its env object; growing it while queued must not change or fail the request.
     const env: Record<string, string> = {};
     const grown = settledWithin(startOf("echo grown", env), 3000);
     env.BIG = OVERSIZED;
@@ -553,7 +553,8 @@ describe("ManagerClient (integration, fake manager)", () => {
     await restored;
     await expect(start).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
     await expect(list).resolves.toEqual({ value: [] });
-    await expect(grown).resolves.toMatchObject({ error: expect.stringContaining("4 MiB frame limit") });
+    await expect(grown).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+    expect(fake.received.find((m) => m.command === "echo grown")?.env).toEqual({});
     expect(pendingCount()).toBe(0);
   }, 10000);
 

@@ -315,6 +315,8 @@ interface PendingRequest {
   timeoutMs: number;
   retryable: boolean;
   requestId?: string;
+  /** Encoded once, when the request is made; every send writes these bytes. */
+  encoded: { id: string; frame: Buffer };
   removeAbortListener?: () => void;
 }
 
@@ -1127,27 +1129,26 @@ export class ManagerClient {
       };
       const timer = this.clock.setTimeout(() => done(new Error("hello timed out")), timeoutMs);
       this.helloWaiter = { resolve: () => done(), reject: (err) => done(err) };
+      const encoded = { id, frame: encodeFrame({
+        v: 1,
+        id,
+        type: "hello",
+        client_kind: "extension",
+        session_id: this.sessionId,
+        pi_pid: this.piPid,
+        ...(this.cwd ? { cwd: this.cwd } : {}),
+        extension_version: EXTENSION_VERSION,
+        protocol: PROTOCOL,
+        role: this.role,
+        ...(this.sessionFile ? { session_file: this.sessionFile } : {}),
+        ...(this.childId ? { child_id: this.childId } : {}),
+        ...(this.token ? { token: this.token } : {}),
+      }) };
       this.pending.set(id, {
         resolve: () => done(), reject: (err) => done(err), timer,
-        message: { type: "hello" }, timeoutMs, retryable: false, requestId: id,
+        message: { type: "hello" }, timeoutMs, retryable: false, requestId: id, encoded,
       });
-      socket.write(
-        encodeFrame({
-          v: 1,
-          id,
-          type: "hello",
-          client_kind: "extension",
-          session_id: this.sessionId,
-          pi_pid: this.piPid,
-          ...(this.cwd ? { cwd: this.cwd } : {}),
-          extension_version: EXTENSION_VERSION,
-          protocol: PROTOCOL,
-          role: this.role,
-          ...(this.sessionFile ? { session_file: this.sessionFile } : {}),
-          ...(this.childId ? { child_id: this.childId } : {}),
-          ...(this.token ? { token: this.token } : {}),
-        }),
-      );
+      socket.write(encoded.frame);
     });
   }
 
@@ -1245,13 +1246,15 @@ export class ManagerClient {
         return;
       }
       // Fail before registering: an entry that cannot be sent must never be pending.
-      encodeFrame({ v: 1, id: randomUUID(), ...msg });
+      const id = randomUUID();
+      const encoded = { id, frame: encodeFrame({ v: 1, id, ...msg }) };
       const entry: PendingRequest = {
         resolve,
         reject,
         message: msg,
         timeoutMs: effectiveTimeoutMs,
         retryable,
+        encoded,
       };
       const removeEntry = () => {
         if (entry.requestId) this.pending.delete(entry.requestId);
@@ -1284,7 +1287,7 @@ export class ManagerClient {
           const id = entry.requestId;
           const socket = this.socket;
           if (!id || this.pending.get(id) !== entry || !socket || this.state !== "connected") return;
-          socket.write(encodeFrame({ v: 1, id, ...entry.message }));
+          socket.write(entry.encoded.frame);
         }, 3000);
       }
       if (signal) {
@@ -1296,8 +1299,14 @@ export class ManagerClient {
         signal.addEventListener("abort", onAbort, { once: true });
         entry.removeAbortListener = () => signal.removeEventListener("abort", onAbort);
       }
-      if (this.socket && this.state === "connected") this.sendPending(entry);
-      else if (retryable && (this.reconnecting || this.connecting)) this.queuedRequests.add(entry);
+      if (this.socket && this.state === "connected") {
+        try {
+          this.sendPending(entry);
+        } catch (err) {
+          removeEntry();
+          reject(err as Error);
+        }
+      } else if (retryable && (this.reconnecting || this.connecting)) this.queuedRequests.add(entry);
       else {
         removeEntry();
         reject(new Error("pi-famulus not connected"));
@@ -1308,9 +1317,8 @@ export class ManagerClient {
   private sendPending(entry: PendingRequest): void {
     const socket = this.socket;
     if (!socket || this.state !== "connected") return;
-    const id = entry.requestId ?? randomUUID();
+    const { id, frame } = entry.encoded;
     entry.requestId = id;
-    const frame = encodeFrame({ v: 1, id, ...entry.message });
     this.pending.set(id, entry);
     socket.write(frame);
   }
