@@ -138,7 +138,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   readonly resolvedModel?: string;
   readonly effectiveThinkingLevel?: string;
   private readonly listeners = new Set<(event: ChildSessionEvent) => void>();
-  private unsubscribe: (() => void) | null = null;
+  private readonly unsubscribe: () => void;
   private streaming = false;
   private lastText = "";
   private lastFailure: { stopReason: "error" | "aborted"; errorMessage?: string } | undefined;
@@ -167,20 +167,7 @@ class HostedRpcSession implements ChildSessionAdapter {
       sessionId: init.sessionId,
     };
     if (activity === "running") this.streaming = true;
-    this.ensureSubscribed();
-  }
-
-  private ensureSubscribed(): void {
-    if (this.disposed || this.unsubscribe) return;
-    this.unsubscribe = this.client.onEvent((event) =>
-      this.onManagerEvent(event as ManagerEvent & Record<string, unknown>),
-    );
-  }
-
-  private detachEvents(): void {
-    if (!this.unsubscribe) return;
-    this.unsubscribe();
-    this.unsubscribe = null;
+    this.unsubscribe = this.client.onEvent((event) => this.onManagerEvent(event as ManagerEvent & Record<string, unknown>));
   }
 
   hosting(): HostingView {
@@ -188,7 +175,6 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async prompt(text: string): Promise<void> {
-    this.ensureSubscribed();
     // A run already in flight is not ours: a user/UI attach or a sibling drove
     // it. Steering delivers this prompt into that run, and its settle is this
     // turn's completion — returning early would report the child finished while
@@ -214,12 +200,10 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async steer(text: string): Promise<void> {
-    this.ensureSubscribed();
     await this.client.agentInput(this.childId, "prompt_steer", text, "parent");
   }
 
   async followUp(text: string): Promise<void> {
-    this.ensureSubscribed();
     await this.client.agentInput(this.childId, "prompt_follow", text, "parent");
   }
 
@@ -238,9 +222,6 @@ class HostedRpcSession implements ChildSessionAdapter {
   async park(): Promise<void> {
     await this.client.agentPark(this.childId);
     this.hostingView.residency = "parked";
-    // Unsubscribe from daemon event fanout while parked; prompt/steer/followUp
-    // re-subscribe automatically if this child is resumed.
-    this.detachEvents();
   }
 
   async waitForIdle(): Promise<void> {
@@ -289,7 +270,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.detachEvents();
+    this.unsubscribe();
     if (this.activeTurn) this.finishTurn(this.activeTurn);
   }
 
