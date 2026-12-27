@@ -1252,7 +1252,7 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
         ),
         Err(e) => r.fail(
             "finished agent retention",
-            format!("{e}; the daemon uses the default 24h"),
+            format!("{e}; the default 24h applies"),
         ),
     }
     match crate::gc::subagent_session_retention_ms(home) {

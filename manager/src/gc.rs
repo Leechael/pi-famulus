@@ -26,7 +26,9 @@ pub const DEFAULT_EMPTY_RETENTION_MS: u64 = 5 * 60_000;
 pub const DEFAULT_TASK_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Default retention for a parked hosted agent's control record (`agents/<id>.json`).
 pub const DEFAULT_PARKED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
-/// Default retention for finished session agent records & transcripts (`sessions/<sid>/agents/`).
+/// Default retention for finished session agent records & transcripts
+/// (`sessions/<sid>/agents/`). The extension trims its own session's; the
+/// daemon only validates the key (`doctor`).
 pub const DEFAULT_FINISHED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Default retention for cold subagent Pi session JSONL archives (`agents/sessions/`),
 /// kept ~2 months (60 days) by default for plugin debugging, decoupled from hot FIFO RAM.
@@ -36,8 +38,6 @@ pub const MAX_EMPTY_SESSIONS: usize = 256;
 pub const MAX_RETAINED_SESSIONS: usize = 2_000;
 pub const MAX_PARKED_AGENTS: usize = 256;
 pub const MAX_PARKED_AGENTS_PER_SESSION: usize = 64;
-pub const MAX_FINISHED_AGENTS_PER_SESSION: usize = 200;
-pub const MAX_FINISHED_AGENTS_GLOBAL: usize = 1_000;
 // deferred: enforcing the finished-task caps (per session and global) at task exit; only the GC tick applies them | impact: records and output files can exceed the caps until the next tick | trigger: a burst of short tasks that grows memory or disk noticeably within one GC interval
 pub const MAX_FINISHED_TASKS_PER_SESSION: usize = 500;
 pub const MAX_FINISHED_TASKS_GLOBAL: usize = 2_000;
@@ -183,6 +183,26 @@ pub fn session_dir_has_artifacts(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Whether the pi named in `<session dir>/owner.json` is still running. A
+/// session with such a pi may be written to without being connected. A pid
+/// that cannot be checked counts as alive; no marker, or one that does not
+/// parse, as no owner.
+pub fn owner_alive(session_dir: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        pid: u64,
+    }
+    let owner = fs::read(session_dir.join("owner.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Owner>(&b).ok());
+    match owner.map(|o| u32::try_from(o.pid)) {
+        None => false,
+        // 0 and what does not fit a pid_t would probe something else.
+        Some(Ok(pid)) if pid > 0 && i32::try_from(pid).is_ok() => crate::task::pid_alive(pid),
+        Some(_) => true,
+    }
 }
 
 /// A gone session directory the scan found removable. Nothing is deleted
@@ -470,123 +490,6 @@ pub fn sweep_agents_disk_at(
     removed
 }
 
-/// Sweep finished session agent inspection records & compact transcripts under
-/// `<home>/sessions/*/agents/<ch_id>.{json,jsonl}` using both TTL and
-/// per-session + global FIFO caps. Protects `pending`/`running` agents,
-/// currently `warm` hosted agents, and records with `wake_due == true`.
-pub fn sweep_session_agents(
-    home: &Path,
-    warm_ids: &HashSet<String>,
-    retention_ms: u64,
-) -> Vec<String> {
-    sweep_session_agents_at(
-        home,
-        warm_ids,
-        retention_ms,
-        MAX_FINISHED_AGENTS_PER_SESSION,
-        MAX_FINISHED_AGENTS_GLOBAL,
-        now_ms(),
-    )
-}
-
-pub fn sweep_session_agents_at(
-    home: &Path,
-    warm_ids: &HashSet<String>,
-    retention_ms: u64,
-    per_session_cap: usize,
-    global_cap: usize,
-    now: u64,
-) -> Vec<String> {
-    let mut removed = Vec::new();
-    let Ok(sessions) = fs::read_dir(home.join("sessions")) else {
-        return removed;
-    };
-    let mut per_session: HashMap<String, Vec<(u64, String, std::path::PathBuf)>> = HashMap::new();
-    for s in sessions.flatten() {
-        let agents_dir = s.path().join("agents");
-        let Ok(files) = fs::read_dir(&agents_dir) else {
-            continue;
-        };
-        let sid = s.file_name().to_string_lossy().into_owned();
-        for f in files.flatten() {
-            let path = f.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                continue;
-            };
-            let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
-            if !matches!(status, "completed" | "failed" | "interrupted") {
-                continue;
-            }
-            if v.get("wake_due").and_then(|x| x.as_bool()) == Some(true) {
-                continue;
-            }
-            let child_id = v
-                .get("child_id")
-                .and_then(|x| x.as_str())
-                .map(str::to_string)
-                .or_else(|| {
-                    path.file_stem()
-                        .and_then(|x| x.to_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_default();
-            if child_id.is_empty() || warm_ids.contains(&child_id) {
-                continue;
-            }
-            let ts = v
-                .get("ended_at")
-                .and_then(|x| x.as_u64())
-                .or_else(|| v.get("started_at").and_then(|x| x.as_u64()))
-                .unwrap_or_else(|| last_activity_ms(&path));
-            if now.saturating_sub(ts) >= retention_ms {
-                if remove_session_agent_files(&path) {
-                    removed.push(child_id);
-                }
-            } else {
-                per_session
-                    .entry(sid.clone())
-                    .or_default()
-                    .push((ts, child_id, path));
-            }
-        }
-    }
-    // Per-session FIFO cap first, then global FIFO cap.
-    let mut survivors: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
-    for (_, mut list) in per_session {
-        if list.len() > per_session_cap {
-            list.sort_by_key(|(ts, _, _)| *ts);
-            let excess = list.len() - per_session_cap;
-            for (_, id, path) in list.drain(..excess) {
-                if remove_session_agent_files(&path) {
-                    removed.push(id);
-                }
-            }
-        }
-        survivors.extend(list);
-    }
-    if survivors.len() > global_cap {
-        survivors.sort_by_key(|(ts, _, _)| *ts);
-        let excess = survivors.len() - global_cap;
-        for (_, id, path) in survivors.into_iter().take(excess) {
-            if remove_session_agent_files(&path) {
-                removed.push(id);
-            }
-        }
-    }
-    removed.sort();
-    removed
-}
-
-fn remove_session_agent_files(json_path: &Path) -> bool {
-    let transcript = json_path.with_extension("jsonl");
-    let _ = fs::remove_file(&transcript);
-    fs::remove_file(json_path).is_ok()
-}
-
 // deferred: a count or byte cap on the subagent session archive, which has only a time limit (60d by default; owner 2026-12-28: watch it on the /famulus Storage page first) | impact: heavy subagent use can fill the disk within the retention | trigger: the Storage page shows the archive growing past what is acceptable
 /// A cold subagent session file past `retention_ms` and not just written (a
 /// child launched a moment ago may still be writing it).
@@ -860,41 +763,6 @@ mod tests {
         assert!(!prompts.join("ch_old.md").exists());
         assert!(!prompts.join("ch_orphan.md").exists());
         assert!(prompts.join("ch_keep.md").exists());
-        fs::remove_dir_all(&h).ok();
-    }
-
-    #[test]
-    fn sweep_session_agents_protects_live_warm_wake_due_and_enforces_fifo() {
-        let h = home("sess-agents-gc");
-        let adir = h.join("sessions/s1/agents");
-        fs::create_dir_all(&adir).unwrap();
-        let write_rec = |id: &str, status: &str, ended_at: u64, wake_due: bool| {
-            let v = serde_json::json!({
-                "v": 1, "kind": "agent", "child_id": id, "session_id": "s1",
-                "status": status, "started_at": ended_at.saturating_sub(10),
-                "ended_at": ended_at, "wake_due": wake_due
-            });
-            fs::write(adir.join(format!("{id}.json")), v.to_string()).unwrap();
-            fs::write(adir.join(format!("{id}.jsonl")), "{}\n").unwrap();
-        };
-        let now = 1_000_000;
-        write_rec("ch_run", "running", now, false);
-        write_rec("ch_warm", "completed", now - 10_000, false);
-        write_rec("ch_wake", "completed", now - 10_000, true);
-        write_rec("ch_done1", "completed", now - 5_000, false);
-        write_rec("ch_done2", "completed", now - 3_000, false);
-        write_rec("ch_done3", "completed", now - 1_000, false);
-
-        let warm: HashSet<String> = ["ch_warm".to_string()].into();
-        // Per-session cap = 1 keeps only newest finished (ch_done3); live/warm/wake stay.
-        let removed = sweep_session_agents_at(&h, &warm, 86_400_000, 1, 10, now);
-        assert_eq!(removed, ["ch_done1", "ch_done2"]);
-        assert!(!adir.join("ch_done1.json").exists());
-        assert!(!adir.join("ch_done1.jsonl").exists());
-        assert!(adir.join("ch_done3.json").exists());
-        assert!(adir.join("ch_run.json").exists());
-        assert!(adir.join("ch_warm.json").exists());
-        assert!(adir.join("ch_wake.json").exists());
         fs::remove_dir_all(&h).ok();
     }
 
