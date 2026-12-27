@@ -1,8 +1,16 @@
 # Subagents hosted by the daemon as `pi --mode rpc` processes
 
-**Date:** 2026-10-17  
-**Status:** Implemented. This file is the design the code follows.  
+**Date:** 2026-10-17\
+**Status:** Implemented. This file is the design the code follows.\
 **Scope:** `manager/` (new `agent` task kind, RPC relay, hosting registry, retention, roles), `extension/src/subagent/` (RPC runner replaces `InProcessRunner` and `pi-runtime.ts`), `extension/src/comms/` (routing through the daemon), a child mode of the extension, `/tasks` and `pi-famulus top` (live attach), `docs/design.md` §1, §2, §3.2, §3.3, §4.6, §4.7, §6, `docs/global-capacity.md`.
+
+> **Amendment 2026-12-28** (§5, §6, §12). The text below is the original design. What changed since:
+>
+> - Child sessions live in `<home>/agents/sessions/`, not in pi's default session directory, and no longer appear in `pi -r`. Older children's files are moved there.
+> - A new child is started with `--session-dir <home>/agents/sessions --session-id <child_id>`; an existing file there is opened with `--session <file>`.
+> - Parked children do not stay reusable for as long as pi keeps the file: the daemon drops parked records after a retention and beyond caps, and the session files are removed 60 days after their last write.
+>
+> Current description: `docs/design.md` §4.6 and `docs/cli.md`, "Subagent session files" and "Retention and caps".
 
 ---
 
