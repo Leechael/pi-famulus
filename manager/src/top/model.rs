@@ -264,7 +264,14 @@ pub fn header_height(h: HeightClass) -> u16 {
 
 pub fn tree_cols(w: WidthClass) -> &'static [Col] {
     match w {
-        WidthClass::Compact => &[Col::Node, Col::Status, Col::Wall, Col::Cpu, Col::Now, Col::TokIo],
+        WidthClass::Compact => &[
+            Col::Node,
+            Col::Status,
+            Col::Wall,
+            Col::Cpu,
+            Col::Now,
+            Col::TokIo,
+        ],
         WidthClass::Standard => &[
             Col::Node,
             Col::CwdModel,
@@ -303,7 +310,16 @@ pub fn agent_cols(w: WidthClass) -> &'static [Col] {
 
 pub fn task_cols(w: WidthClass) -> &'static [Col] {
     match w {
-        WidthClass::Compact => &[Col::Id, Col::Kind, Col::Status, Col::Dur, Col::Now, Col::Mem, Col::TokIo, Col::Title],
+        WidthClass::Compact => &[
+            Col::Id,
+            Col::Kind,
+            Col::Status,
+            Col::Dur,
+            Col::Now,
+            Col::Mem,
+            Col::TokIo,
+            Col::Title,
+        ],
         WidthClass::Standard => &[
             Col::Id,
             Col::Kind,
@@ -530,7 +546,10 @@ impl HitRect {
     }
 
     pub fn contains(self, col: u16, row: u16) -> bool {
-        col >= self.x && col < self.x.saturating_add(self.w) && row >= self.y && row < self.y.saturating_add(self.h)
+        col >= self.x
+            && col < self.x.saturating_add(self.w)
+            && row >= self.y
+            && row < self.y.saturating_add(self.h)
     }
 }
 
@@ -575,7 +594,10 @@ pub enum DetailBody {
     Conversation(Chat),
     /// Task output or stderr tail, with the task's identity for the pinned
     /// info panel.
-    Log { info: Box<TaskInfo>, lines: Vec<String> },
+    Log {
+        info: Box<TaskInfo>,
+        lines: Vec<String>,
+    },
 }
 
 /// What the pinned panel above a task's output shows.
@@ -702,7 +724,10 @@ impl Ask {
             Ask::Reconnect => "reconnect".into(),
             Ask::Reload => "reload".into(),
             Ask::MaxLoad => "maxLoad".into(),
-            Ask::Nice { task_id, queued: true } => format!("admit {task_id}"),
+            Ask::Nice {
+                task_id,
+                queued: true,
+            } => format!("admit {task_id}"),
             Ask::Nice { task_id, .. } => format!("renice {task_id}"),
             Ask::Stop { task_id } => format!("stop {task_id}"),
         }
@@ -714,7 +739,10 @@ impl Ask {
             Ask::Reconnect => "reconnecting…".into(),
             Ask::Reload => "reloading messaging…".into(),
             Ask::MaxLoad => "telling the daemon about maxLoad…".into(),
-            Ask::Nice { task_id, queued: true } => format!("admitting {task_id}…"),
+            Ask::Nice {
+                task_id,
+                queued: true,
+            } => format!("admitting {task_id}…"),
             Ask::Nice { task_id, .. } => format!("renicing {task_id}…"),
             Ask::Stop { task_id } => format!("stopping {task_id}…"),
         }
@@ -740,7 +768,10 @@ impl Ask {
     pub fn timed_out(&self, secs: u64) -> String {
         match self.lost() {
             Some(lost) => format!("{}: no answer within {secs}s; {lost}", self.name()),
-            None => format!("{} is saved; the daemon did not answer within {secs}s", self.name()),
+            None => format!(
+                "{} is saved; the daemon did not answer within {secs}s",
+                self.name()
+            ),
         }
     }
 
@@ -748,7 +779,10 @@ impl Ask {
     /// by then. `None` for one that loses nothing by it.
     pub fn unanswered(&self) -> Option<String> {
         let lost = self.lost()?;
-        Some(format!("{}: no answer from the daemon before quitting; {lost}", self.name()))
+        Some(format!(
+            "{}: no answer from the daemon before quitting; {lost}",
+            self.name()
+        ))
     }
 }
 
@@ -906,7 +940,12 @@ impl TopState {
         }
     }
 
-    pub fn apply(&mut self, snap: &Snapshot, events: &[EventLine], kind_slots: &HashMap<String, (usize, usize)>) {
+    pub fn apply(
+        &mut self,
+        snap: &Snapshot,
+        events: &[EventLine],
+        kind_slots: &HashMap<String, (usize, usize)>,
+    ) {
         self.now = snap.now;
         let prefixes = inspect::session_prefixes(
             snap.sessions
@@ -935,7 +974,12 @@ impl TopState {
         self.roots = roots;
         self.rebuild_header(snap, kind_slots);
         self.task_rows = inspect::all_rows(snap);
-        self.task_index = self.task_rows.iter().enumerate().map(|(i, r)| (r.id.clone(), i)).collect();
+        self.task_index = self
+            .task_rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.clone(), i))
+            .collect();
         self.events = events.iter().map(|e| event_row(e, &prefixes)).collect();
         self.event_index = self
             .events
@@ -955,16 +999,25 @@ impl TopState {
     }
 
     fn rebuild_header(&mut self, snap: &Snapshot, kind_slots: &HashMap<String, (usize, usize)>) {
-        let names: HashMap<String, String> = snap.agents.iter().map(|a| (a.child_id.clone(), a.name.clone())).collect();
+        let names: HashMap<String, String> = snap
+            .agents
+            .iter()
+            .map(|a| (a.child_id.clone(), a.name.clone()))
+            .collect();
         let prefixes = inspect::session_prefixes(
-            snap.sessions.keys().map(|s| s.as_str()).chain(snap.tasks.iter().map(|t| t.session_id.as_str())),
+            snap.sessions
+                .keys()
+                .map(|s| s.as_str())
+                .chain(snap.tasks.iter().map(|t| t.session_id.as_str())),
         );
         let tasks: Vec<&TaskRecord> = snap
             .tasks
             .iter()
             .filter(|t| match self.scope {
                 Scope::ActiveOnly => t.status == TaskStatus::Running,
-                Scope::Connected => t.status == TaskStatus::Running || snap.connected.contains(&t.session_id),
+                Scope::Connected => {
+                    t.status == TaskStatus::Running || snap.connected.contains(&t.session_id)
+                }
                 Scope::AllRetained => true,
             })
             .collect();
@@ -973,7 +1026,9 @@ impl TopState {
         let tot = stats::total(&agent_groups);
         let agents_for_tokens = snap.agents.iter().filter(|a| match self.scope {
             Scope::ActiveOnly => !inspect::agent_status_terminal(&a.status),
-            Scope::Connected => !inspect::agent_status_terminal(&a.status) || snap.connected.contains(&a.session_id),
+            Scope::Connected => {
+                !inspect::agent_status_terminal(&a.status) || snap.connected.contains(&a.session_id)
+            }
             Scope::AllRetained => true,
         });
         let tokens_in = sum_partial(agents_for_tokens.clone().map(|a| a.tokens_input));
@@ -982,8 +1037,15 @@ impl TopState {
         let tool = sum_partial(agents_for_tokens.clone().map(|a| a.tool_ms));
         let queue = sum_partial(agents_for_tokens.clone().map(|a| a.queue_ms));
         let wall_split = llm.unwrap_or(0) + tool.unwrap_or(0) + queue.unwrap_or(0);
-        let share = |part: Option<u64>| part.filter(|_| wall_split > 0).map(|p| p * 100 / wall_split);
-        let running_agents = snap.agents.iter().filter(|a| !inspect::agent_status_terminal(&a.status)).count();
+        let share = |part: Option<u64>| {
+            part.filter(|_| wall_split > 0)
+                .map(|p| p * 100 / wall_split)
+        };
+        let running_agents = snap
+            .agents
+            .iter()
+            .filter(|a| !inspect::agent_status_terminal(&a.status))
+            .count();
         // The daemon counts slot leases; an agent from an extension that takes
         // no lease (pre-capacity) still runs, so never show fewer than that.
         let (agents_used, agents_total) = (running_agents, running_agents);
@@ -992,7 +1054,10 @@ impl TopState {
             .iter()
             .map(|g| {
                 let kind = g.kind.clone().unwrap_or_else(|| "unknown".into());
-                let (used, total) = kind_slots.get(&kind).copied().unwrap_or((0, kind_slot_default(&kind)));
+                let (used, total) = kind_slots
+                    .get(&kind)
+                    .copied()
+                    .unwrap_or((0, kind_slot_default(&kind)));
                 WorkKindRow {
                     kind,
                     used,
@@ -1005,7 +1070,11 @@ impl TopState {
             })
             .collect();
         self.header = Header {
-            version: snap.daemon.as_ref().map(|d| d.version.clone()).unwrap_or_else(|| crate::VERSION.to_string()),
+            version: snap
+                .daemon
+                .as_ref()
+                .map(|d| d.version.clone())
+                .unwrap_or_else(|| crate::VERSION.to_string()),
             pid: snap.daemon.as_ref().map(|d| d.pid),
             uptime_ms: snap.daemon.as_ref().map(|d| d.uptime_ms),
             live: snap.daemon.is_some(),
@@ -1014,15 +1083,28 @@ impl TopState {
             sessions_tot: snap.sessions.len(),
             agents_used,
             agents_total,
-            tasks_run: snap.tasks.iter().filter(|t| t.status == TaskStatus::Running).count(),
-            tasks_sh: tasks.iter().filter(|t| t.kind == crate::proto::TaskKind::Shell).count(),
-            tasks_mon: tasks.iter().filter(|t| t.kind == crate::proto::TaskKind::Monitor).count(),
+            tasks_run: snap
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Running)
+                .count(),
+            tasks_sh: tasks
+                .iter()
+                .filter(|t| t.kind == crate::proto::TaskKind::Shell)
+                .count(),
+            tasks_mon: tasks
+                .iter()
+                .filter(|t| t.kind == crate::proto::TaskKind::Monitor)
+                .count(),
             tasks_ag: snap
                 .agents
                 .iter()
                 .filter(|a| match self.scope {
                     Scope::ActiveOnly => !inspect::agent_status_terminal(&a.status),
-                    Scope::Connected => !inspect::agent_status_terminal(&a.status) || snap.connected.contains(&a.session_id),
+                    Scope::Connected => {
+                        !inspect::agent_status_terminal(&a.status)
+                            || snap.connected.contains(&a.session_id)
+                    }
                     Scope::AllRetained => true,
                 })
                 .count(),
@@ -1036,7 +1118,9 @@ impl TopState {
             tokens_in,
             tokens_out,
             tok_s: inspect::pooled_output_tokens_per_second(
-                agents_for_tokens.clone().map(|a| inspect::rate_pair(a.tokens_output, a.llm_ms)),
+                agents_for_tokens
+                    .clone()
+                    .map(|a| inspect::rate_pair(a.tokens_output, a.llm_ms)),
             ),
             llm_share: share(llm),
             tool_share: share(tool),
@@ -1046,9 +1130,13 @@ impl TopState {
             host_cpu_load: load.and_then(|l| l.host_cpu_load),
             managed_load: load.map(|l| l.managed_load).unwrap_or(0.0),
             effective_load: load.map(|l| l.effective_load).unwrap_or(0.0),
-            load_policy: load.map(|l| l.policy.clone()).unwrap_or_else(|| "hybrid".into()),
+            load_policy: load
+                .map(|l| l.policy.clone())
+                .unwrap_or_else(|| "hybrid".into()),
             max_load: load.and_then(|l| l.max_load),
-            max_load_configured: load.map(|l| l.max_load_configured.clone()).unwrap_or_else(|| "auto".into()),
+            max_load_configured: load
+                .map(|l| l.max_load_configured.clone())
+                .unwrap_or_else(|| "auto".into()),
             ncpu: load.map(|l| l.ncpu).unwrap_or(1),
             shells_running: load.map(|l| l.running_shells).unwrap_or(0),
             shells_queued: load.map(|l| l.queued_shells).unwrap_or(0),
@@ -1110,7 +1198,10 @@ impl TopState {
             Scope::Connected => {
                 node.status == "connected"
                     || node.metrics.running
-                    || self.nodes.get(&session_key(&node.session_id)).is_some_and(|s| s.status == "connected")
+                    || self
+                        .nodes
+                        .get(&session_key(&node.session_id))
+                        .is_some_and(|s| s.status == "connected")
             }
         }
     }
@@ -1195,10 +1286,15 @@ impl TopState {
 
     fn flatten_tree(&self) -> Vec<VisibleRow> {
         let mut out = Vec::new();
-        let mut roots: Vec<&String> = self.roots.iter().filter(|id| {
-            self.nodes.get(id.as_str()).is_some_and(|n| self.in_scope(n) || n.children.iter().any(|c| self.show_child(id, c)))
-                && (self.filter.is_empty() || self.subtree_matches(id))
-        }).collect();
+        let mut roots: Vec<&String> = self
+            .roots
+            .iter()
+            .filter(|id| {
+                self.nodes.get(id.as_str()).is_some_and(|n| {
+                    self.in_scope(n) || n.children.iter().any(|c| self.show_child(id, c))
+                }) && (self.filter.is_empty() || self.subtree_matches(id))
+            })
+            .collect();
         roots.sort_by(|a, b| self.cmp_nodes(a, b));
         for id in roots {
             self.walk(id, 0, &mut out);
@@ -1210,20 +1306,34 @@ impl TopState {
         let Some(n) = self.nodes.get(id) else {
             return;
         };
-        if self.scope == Scope::ActiveOnly && !n.metrics.running && !n.children.iter().any(|c| self.nodes.get(c).is_some_and(|x| x.metrics.running)) {
+        if self.scope == Scope::ActiveOnly
+            && !n.metrics.running
+            && !n
+                .children
+                .iter()
+                .any(|c| self.nodes.get(c).is_some_and(|x| x.metrics.running))
+        {
             return;
         }
         // Active view: skip the synthetic "main" bucket so session-owned
         // monitors sit directly under the session.
         if n.kind == NodeKind::Main && self.scope == Scope::ActiveOnly {
-            let mut kids: Vec<&String> = n.children.iter().filter(|c| self.show_child(id, c)).collect();
+            let mut kids: Vec<&String> = n
+                .children
+                .iter()
+                .filter(|c| self.show_child(id, c))
+                .collect();
             kids.sort_by(|a, b| self.cmp_nodes(a, b));
             for c in kids {
                 self.walk(c, depth, out);
             }
             return;
         }
-        let kids: Vec<&String> = n.children.iter().filter(|c| self.show_child(id, c)).collect();
+        let kids: Vec<&String> = n
+            .children
+            .iter()
+            .filter(|c| self.show_child(id, c))
+            .collect();
         let expanded = self.is_expanded(id) && !kids.is_empty();
         out.push(VisibleRow {
             id: id.to_string(),
@@ -1268,7 +1378,13 @@ impl TopState {
             .filter(|r| match self.scope {
                 Scope::AllRetained => true,
                 Scope::ActiveOnly => r.running,
-                Scope::Connected => r.running || self.nodes.get(&session_key(&r.session_id)).is_some_and(|s| s.status == "connected"),
+                Scope::Connected => {
+                    r.running
+                        || self
+                            .nodes
+                            .get(&session_key(&r.session_id))
+                            .is_some_and(|s| s.status == "connected")
+                }
             })
             .filter(|r| {
                 if self.filter.is_empty() {
@@ -1304,8 +1420,16 @@ impl TopState {
         self.events
             .iter()
             .rev()
-            .filter(|e| e.session_id.as_deref().is_none_or(|s| self.session_allowed(s)))
-            .filter(|e| self.events_id.as_ref().is_none_or(|id| e.keys.iter().any(|k| k == id) || e.id == *id))
+            .filter(|e| {
+                e.session_id
+                    .as_deref()
+                    .is_none_or(|s| self.session_allowed(s))
+            })
+            .filter(|e| {
+                self.events_id
+                    .as_ref()
+                    .is_none_or(|id| e.keys.iter().any(|k| k == id) || e.id == *id)
+            })
             .filter(|e| {
                 q.is_empty()
                     || e.id.to_ascii_lowercase().contains(&q)
@@ -1326,7 +1450,8 @@ impl TopState {
         let (Some(na), Some(nb)) = (self.nodes.get(a), self.nodes.get(b)) else {
             return a.cmp(b);
         };
-        cmp_metrics(&na.metrics, &nb.metrics, self.sort, self.sort_desc).then_with(|| na.id.cmp(&nb.id))
+        cmp_metrics(&na.metrics, &nb.metrics, self.sort, self.sort_desc)
+            .then_with(|| na.id.cmp(&nb.id))
     }
 
     fn stabilize_cursor(&mut self, prev: Option<&str>) {
@@ -1349,7 +1474,11 @@ impl TopState {
                 }
             }
         }
-        if self.selected.as_ref().is_none_or(|id| !self.visible.iter().any(|r| r.id == *id)) {
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|id| !self.visible.iter().any(|r| r.id == *id))
+        {
             self.selected = Some(self.visible[0].id.clone());
             self.scroll = 0;
         }
@@ -1455,7 +1584,11 @@ impl TopState {
     }
 
     pub fn cycle_sort(&mut self, prev: bool) {
-        self.sort = if prev { self.sort.prev() } else { self.sort.next() };
+        self.sort = if prev {
+            self.sort.prev()
+        } else {
+            self.sort.next()
+        };
         self.recompute_visible();
     }
 
@@ -1475,10 +1608,14 @@ impl TopState {
             return;
         }
         if let Some(id) = self.selected.clone() {
-            let key = self.nodes.get(&id).map(|n| match n.kind {
-                NodeKind::Session => n.session_id.clone(),
-                _ => n.id.clone(),
-            }).unwrap_or(id);
+            let key = self
+                .nodes
+                .get(&id)
+                .map(|n| match n.kind {
+                    NodeKind::Session => n.session_id.clone(),
+                    _ => n.id.clone(),
+                })
+                .unwrap_or(id);
             self.events_id = Some(key);
             self.tab = Tab::Events;
             self.recompute_visible();
@@ -1516,9 +1653,9 @@ impl TopState {
         !self.paused
             && self.tab != Tab::Events
             && self.visible.iter().any(|v| {
-                self.nodes
-                    .get(&v.id)
-                    .is_some_and(|n| n.metrics.running && matches!(n.kind, NodeKind::Task | NodeKind::Agent))
+                self.nodes.get(&v.id).is_some_and(|n| {
+                    n.metrics.running && matches!(n.kind, NodeKind::Task | NodeKind::Agent)
+                })
             })
     }
 
@@ -1527,7 +1664,8 @@ impl TopState {
     }
 
     pub fn selected_is_stoppable_task(&self) -> Option<&Node> {
-        self.selected_node().filter(|n| n.kind == NodeKind::Task && n.metrics.running)
+        self.selected_node()
+            .filter(|n| n.kind == NodeKind::Task && n.metrics.running)
     }
 
     pub fn count_tab(&self, tab: Tab) -> usize {
@@ -1536,8 +1674,9 @@ impl TopState {
                 .roots
                 .iter()
                 .filter(|id| {
-                    self.nodes.get(id.as_str()).is_some_and(|n| self.in_scope(n) || n.children.iter().any(|c| self.show_child(id, c)))
-                        && (self.filter.is_empty() || self.subtree_matches(id))
+                    self.nodes.get(id.as_str()).is_some_and(|n| {
+                        self.in_scope(n) || n.children.iter().any(|c| self.show_child(id, c))
+                    }) && (self.filter.is_empty() || self.subtree_matches(id))
                 })
                 .count(),
             Tab::Agents => self
@@ -1555,7 +1694,11 @@ impl TopState {
                     Scope::AllRetained => true,
                     Scope::ActiveOnly => r.running,
                     Scope::Connected => {
-                        r.running || self.nodes.get(&session_key(&r.session_id)).is_some_and(|s| s.status == "connected")
+                        r.running
+                            || self
+                                .nodes
+                                .get(&session_key(&r.session_id))
+                                .is_some_and(|s| s.status == "connected")
                     }
                 })
                 .filter(|r| {
@@ -1581,14 +1724,21 @@ impl TopState {
             Tab::Network => self
                 .network
                 .as_ref()
-                .map(|n| crate::intercom::mesh::devices::devices(&n.peers).iter().filter(|d| d.connected()).count())
+                .map(|n| {
+                    crate::intercom::mesh::devices::devices(&n.peers)
+                        .iter()
+                        .filter(|d| d.connected())
+                        .count()
+                })
                 .unwrap_or(0),
         }
     }
 
     /// The rows PEERS lists: one for each device or unidentified address.
     fn peer_rows(&self) -> usize {
-        self.network.as_ref().map_or(0, |net| crate::intercom::mesh::devices::devices(&net.peers).len())
+        self.network.as_ref().map_or(0, |net| {
+            crate::intercom::mesh::devices::devices(&net.peers).len()
+        })
     }
 
     pub fn apply_network(&mut self, net: Option<crate::proto::NetworkStatusOk>) {
@@ -1615,7 +1765,10 @@ impl TopState {
     /// Scroll REMOTE AGENTS by `delta` rows. It stops at the first row and
     /// at the last screen of rows.
     pub fn scroll_remote(&mut self, delta: isize) {
-        let total = self.network.as_ref().map_or(0, |net| net.remote_sessions.len());
+        let total = self
+            .network
+            .as_ref()
+            .map_or(0, |net| net.remote_sessions.len());
         let max = total.saturating_sub(self.remote_page.max(1));
         self.remote_scroll = self.remote_scroll.saturating_add_signed(delta).min(max);
     }
@@ -1627,11 +1780,17 @@ impl TopState {
 
     /// REMOTE AGENTS rows above and below the ones the last frame showed.
     pub fn remote_hidden(&self) -> (usize, usize) {
-        let total = self.network.as_ref().map_or(0, |net| net.remote_sessions.len());
+        let total = self
+            .network
+            .as_ref()
+            .map_or(0, |net| net.remote_sessions.len());
         if self.remote_page == 0 {
             return (0, 0);
         }
-        (self.remote_scroll, total.saturating_sub(self.remote_scroll + self.remote_page))
+        (
+            self.remote_scroll,
+            total.saturating_sub(self.remote_scroll + self.remote_page),
+        )
     }
 }
 
@@ -1645,9 +1804,18 @@ pub fn snap_interval(ms: u64) -> u64 {
 
 pub fn step_interval(current: u64, up: bool) -> u64 {
     if up {
-        INTERVALS_MS.iter().copied().find(|v| *v > current).unwrap_or(*INTERVALS_MS.last().unwrap())
+        INTERVALS_MS
+            .iter()
+            .copied()
+            .find(|v| *v > current)
+            .unwrap_or(*INTERVALS_MS.last().unwrap())
     } else {
-        INTERVALS_MS.iter().rev().copied().find(|v| *v < current).unwrap_or(INTERVALS_MS[0])
+        INTERVALS_MS
+            .iter()
+            .rev()
+            .copied()
+            .find(|v| *v < current)
+            .unwrap_or(INTERVALS_MS[0])
     }
 }
 
@@ -1675,7 +1843,10 @@ fn session_display_name(prefix: &str, cwd: Option<&str>, pid: Option<u32>) -> St
     }
 }
 
-fn build_forest(snap: &Snapshot, prefixes: &HashMap<String, String>) -> (HashMap<String, Node>, Vec<String>) {
+fn build_forest(
+    snap: &Snapshot,
+    prefixes: &HashMap<String, String>,
+) -> (HashMap<String, Node>, Vec<String>) {
     let mut nodes: HashMap<String, Node> = HashMap::new();
     let mut session_ids: HashSet<String> = snap.sessions.keys().cloned().collect();
     for t in &snap.tasks {
@@ -1753,7 +1924,10 @@ fn build_forest(snap: &Snapshot, prefixes: &HashMap<String, String>) -> (HashMap
             None => {
                 let main = main_key(&t.session_id);
                 if !nodes.contains_key(&main) {
-                    let prefix = prefixes.get(&t.session_id).cloned().unwrap_or_else(|| t.session_id.clone());
+                    let prefix = prefixes
+                        .get(&t.session_id)
+                        .cloned()
+                        .unwrap_or_else(|| t.session_id.clone());
                     link(
                         &mut nodes,
                         &sess,
@@ -1922,7 +2096,10 @@ fn task_node(t: &TaskRecord, now: u64) -> Node {
         reason: t.end_reason.clone(),
         work_kind: Some(inspect::work_kind(t).to_string()),
         cwd: Some(t.cwd.clone()),
-        exit: t.signal.clone().or_else(|| t.exit_code.map(|c| c.to_string())),
+        exit: t
+            .signal
+            .clone()
+            .or_else(|| t.exit_code.map(|c| c.to_string())),
         metrics: Metrics {
             tasks: 1,
             wall_ms: wall,
@@ -1941,7 +2118,10 @@ fn task_node(t: &TaskRecord, now: u64) -> Node {
 }
 
 fn rollup(nodes: &mut HashMap<String, Node>, id: &str) {
-    let children = nodes.get(id).map(|n| n.children.clone()).unwrap_or_default();
+    let children = nodes
+        .get(id)
+        .map(|n| n.children.clone())
+        .unwrap_or_default();
     for c in &children {
         rollup(nodes, c);
     }
@@ -1969,7 +2149,9 @@ fn rollup(nodes: &mut HashMap<String, Node>, id: &str) {
         )
     });
     let mut m = Metrics::default();
-    if let Some((tin, tout, toks, rate, cr, cw, llm, tool, queue, running, started, wall, active)) = own_tokens {
+    if let Some((tin, tout, toks, rate, cr, cw, llm, tool, queue, running, started, wall, active)) =
+        own_tokens
+    {
         if kind == NodeKind::Agent {
             m.tokens_in = tin;
             m.tokens_out = tout;
@@ -1990,14 +2172,20 @@ fn rollup(nodes: &mut HashMap<String, Node>, id: &str) {
     }
     for c in &children {
         let Some(cn) = nodes.get(c) else { continue };
-        m.tasks = m.tasks.saturating_add(if cn.kind == NodeKind::Task { 1 } else { cn.metrics.tasks });
-        m.wall_ms = m.wall_ms.saturating_add(if kind == NodeKind::Agent && cn.kind == NodeKind::Task {
-            cn.metrics.wall_ms
-        } else if kind == NodeKind::Agent {
-            0
+        m.tasks = m.tasks.saturating_add(if cn.kind == NodeKind::Task {
+            1
         } else {
-            cn.metrics.wall_ms
+            cn.metrics.tasks
         });
+        m.wall_ms =
+            m.wall_ms
+                .saturating_add(if kind == NodeKind::Agent && cn.kind == NodeKind::Task {
+                    cn.metrics.wall_ms
+                } else if kind == NodeKind::Agent {
+                    0
+                } else {
+                    cn.metrics.wall_ms
+                });
         if kind != NodeKind::Agent {
             m.tokens_in = add_partial(m.tokens_in, cn.metrics.tokens_in);
             m.tokens_out = add_partial(m.tokens_out, cn.metrics.tokens_out);
@@ -2005,7 +2193,9 @@ fn rollup(nodes: &mut HashMap<String, Node>, id: &str) {
             m.cache_w = add_partial(m.cache_w, cn.metrics.cache_w);
             m.llm_ms = add_partial(m.llm_ms, cn.metrics.llm_ms);
             m.rate = match (m.rate, cn.metrics.rate) {
-                (Some((t, ms)), Some((ct, cms))) => Some((t.saturating_add(ct), ms.saturating_add(cms))),
+                (Some((t, ms)), Some((ct, cms))) => {
+                    Some((t.saturating_add(ct), ms.saturating_add(cms)))
+                }
                 (a, b) => a.or(b),
             };
             m.tool_ms = add_partial(m.tool_ms, cn.metrics.tool_ms);
@@ -2016,7 +2206,11 @@ fn rollup(nodes: &mut HashMap<String, Node>, id: &str) {
         merge_now(&mut m, &cn.metrics);
         m.running |= cn.metrics.running;
         if cn.metrics.started_at > 0 {
-            m.started_at = if m.started_at == 0 { cn.metrics.started_at } else { m.started_at.min(cn.metrics.started_at) };
+            m.started_at = if m.started_at == 0 {
+                cn.metrics.started_at
+            } else {
+                m.started_at.min(cn.metrics.started_at)
+            };
         }
         m.active_at = m.active_at.max(cn.metrics.active_at);
     }
@@ -2165,7 +2359,11 @@ fn cmp_key(a: &Metrics, b: &Metrics, key: SortKey) -> Ordering {
         SortKey::Wall => a.wall_ms.cmp(&b.wall_ms),
         SortKey::Tasks => a.tasks.cmp(&b.tasks),
         SortKey::Tokens => a.tokens_out.unwrap_or(0).cmp(&b.tokens_out.unwrap_or(0)),
-        SortKey::Mem => a.mem_kb.or(a.peak_kb).unwrap_or(0).cmp(&b.mem_kb.or(b.peak_kb).unwrap_or(0)),
+        SortKey::Mem => a
+            .mem_kb
+            .or(a.peak_kb)
+            .unwrap_or(0)
+            .cmp(&b.mem_kb.or(b.peak_kb).unwrap_or(0)),
         SortKey::Time => a.active_at.cmp(&b.active_at),
     }
 }
@@ -2190,7 +2388,11 @@ fn row_metrics(r: &Row) -> Metrics {
         tasks: 1,
         wall_ms: r.duration_ms.unwrap_or(0),
         cpu_ms: cpu,
-        cpu_now: if r.live_cpu_stale { None } else { r.live_cpu_percent },
+        cpu_now: if r.live_cpu_stale {
+            None
+        } else {
+            r.live_cpu_percent
+        },
         cpu_stale: r.live_cpu_stale,
         mem_kb: if r.running { r.live_rss_kb } else { None },
         peak_kb: if r.running { None } else { r.max_rss_kb },
@@ -2210,7 +2412,9 @@ pub fn now_cell(percent: Option<f64>, stale: bool) -> String {
     if stale {
         "stale".into()
     } else {
-        percent.map(|p| format!("{p:.1}")).unwrap_or_else(|| "-".into())
+        percent
+            .map(|p| format!("{p:.1}"))
+            .unwrap_or_else(|| "-".into())
     }
 }
 
@@ -2221,7 +2425,11 @@ pub fn wall_cell(ms: u64) -> String {
 pub fn tok_io_cell(i: Option<u64>, o: Option<u64>) -> String {
     match (i, o) {
         (None, None) => "-".into(),
-        (i, o) => format!("{}/{}", compact_num(i.unwrap_or(0)), compact_num(o.unwrap_or(0))),
+        (i, o) => format!(
+            "{}/{}",
+            compact_num(i.unwrap_or(0)),
+            compact_num(o.unwrap_or(0))
+        ),
     }
 }
 
@@ -2280,13 +2488,19 @@ mod tests {
             ended_at: (status != TaskStatus::Running).then_some(1_000 + wall),
             output_path: String::new(),
             output_size: 0,
-            origin: child.map(|c| Origin {
-                via: "child-bash".into(),
-                child_id: Some(c.into()),
-                run_id: run.map(|r| r.into()),
-            }).or_else(|| {
-                Some(Origin { via: "bash-fg".into(), child_id: None, run_id: None })
-            }),
+            origin: child
+                .map(|c| Origin {
+                    via: "child-bash".into(),
+                    child_id: Some(c.into()),
+                    run_id: run.map(|r| r.into()),
+                })
+                .or_else(|| {
+                    Some(Origin {
+                        via: "bash-fg".into(),
+                        child_id: None,
+                        run_id: None,
+                    })
+                }),
             backgrounded_at: None,
             end_reason: None,
             cpu_user_ms: cpu.map(|c| c.0),
@@ -2304,7 +2518,14 @@ mod tests {
         }
     }
 
-    fn agent(id: &str, sid: &str, run: &str, name: &str, status: &str, tokens_in: Option<u64>) -> AgentRecord {
+    fn agent(
+        id: &str,
+        sid: &str,
+        run: &str,
+        name: &str,
+        status: &str,
+        tokens_in: Option<u64>,
+    ) -> AgentRecord {
         AgentRecord {
             child_id: id.into(),
             run_id: Some(run.into()),
@@ -2350,8 +2571,15 @@ mod tests {
         )
     }
 
-    fn snapshot(tasks: Vec<TaskRecord>, agents: Vec<AgentRecord>, sessions: Vec<(&str, &str)>) -> Snapshot {
-        let sessions: BTreeMap<_, _> = sessions.into_iter().map(|(id, st)| session(id, st)).collect();
+    fn snapshot(
+        tasks: Vec<TaskRecord>,
+        agents: Vec<AgentRecord>,
+        sessions: Vec<(&str, &str)>,
+    ) -> Snapshot {
+        let sessions: BTreeMap<_, _> = sessions
+            .into_iter()
+            .map(|(id, st)| session(id, st))
+            .collect();
         let connected: HashSet<String> = sessions
             .values()
             .filter(|s| s.state == "connected")
@@ -2378,13 +2606,60 @@ mod tests {
     fn tree_rolls_up_session_run_agent_task_and_folds_finished_leaves() {
         let snap = snapshot(
             vec![
-                rec("sh_live", "sessA", Some("ch_work"), Some("run_1"), "pytest -n 4", 4_000, Some((3_000, 200)), TaskStatus::Running, Some(85.0)),
-                rec("sh_old", "sessA", Some("ch_work"), Some("run_1"), "rg foo", 100, Some((50, 10)), TaskStatus::Completed, None),
-                rec("sh_main", "sessA", None, None, "git status", 200, Some((20, 20)), TaskStatus::Completed, None),
-                rec("sh_done", "sessB", Some("ch_idle"), Some("run_2"), "cargo build", 2_000, Some((1_000, 0)), TaskStatus::Completed, None),
+                rec(
+                    "sh_live",
+                    "sessA",
+                    Some("ch_work"),
+                    Some("run_1"),
+                    "pytest -n 4",
+                    4_000,
+                    Some((3_000, 200)),
+                    TaskStatus::Running,
+                    Some(85.0),
+                ),
+                rec(
+                    "sh_old",
+                    "sessA",
+                    Some("ch_work"),
+                    Some("run_1"),
+                    "rg foo",
+                    100,
+                    Some((50, 10)),
+                    TaskStatus::Completed,
+                    None,
+                ),
+                rec(
+                    "sh_main",
+                    "sessA",
+                    None,
+                    None,
+                    "git status",
+                    200,
+                    Some((20, 20)),
+                    TaskStatus::Completed,
+                    None,
+                ),
+                rec(
+                    "sh_done",
+                    "sessB",
+                    Some("ch_idle"),
+                    Some("run_2"),
+                    "cargo build",
+                    2_000,
+                    Some((1_000, 0)),
+                    TaskStatus::Completed,
+                    None,
+                ),
             ],
             vec![
-                agent("ch_work", "sessA", "run_1", "P5-contracts", "running", Some(100)),
+                agent(
+                    "ch_work",
+                    "sessA",
+                    "run_1",
+                    "P5-contracts",
+                    "running",
+                    Some(100),
+                ),
                 agent("ch_idle", "sessB", "run_2", "idle", "completed", None),
             ],
             vec![("sessA", "connected"), ("sessB", "gone")],
@@ -2400,49 +2675,112 @@ mod tests {
         assert_eq!(work.metrics.tasks, 2);
         assert_eq!(work.metrics.cpu_now, Some(85.0));
         assert!(work.metrics.running);
-        assert_eq!((work.metrics.tokens_in, work.metrics.tokens_out), (Some(100), Some(20)));
-        assert!(!work.label.contains("100/20"), "tokens live in the tok i/o column: {}", work.label);
+        assert_eq!(
+            (work.metrics.tokens_in, work.metrics.tokens_out),
+            (Some(100), Some(20))
+        );
+        assert!(
+            !work.label.contains("100/20"),
+            "tokens live in the tok i/o column: {}",
+            work.label
+        );
 
         let ids: Vec<&str> = s.visible.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.contains(&"s:sessA"), "{ids:?}");
         assert!(ids.contains(&"ch_work"), "live agent visible: {ids:?}");
-        assert!(ids.contains(&"sh_live"), "running leaf auto-expanded: {ids:?}");
+        assert!(
+            ids.contains(&"sh_live"),
+            "running leaf auto-expanded: {ids:?}"
+        );
         assert!(!ids.contains(&"sh_old"), "finished leaf folded: {ids:?}");
-        assert!(!ids.contains(&"sh_main"), "finished main shells folded: {ids:?}");
+        assert!(
+            !ids.contains(&"sh_main"),
+            "finished main shells folded: {ids:?}"
+        );
 
         s.selected = Some("ch_work".into());
         s.unfold();
         let ids: Vec<&str> = s.visible.iter().map(|r| r.id.as_str()).collect();
-        assert!(ids.contains(&"sh_old"), "unfold reveals finished child: {ids:?}");
+        assert!(
+            ids.contains(&"sh_old"),
+            "unfold reveals finished child: {ids:?}"
+        );
     }
 
     #[test]
     fn scope_hides_gone_idle_sessions_by_default() {
         let snap = snapshot(
             vec![
-                rec("sh_live", "sessA", Some("ch_work"), Some("run_1"), "sleep 1", 100, None, TaskStatus::Running, Some(10.0)),
-                rec("sh_old", "sessB", None, None, "echo", 50, Some((1, 0)), TaskStatus::Completed, None),
-                rec("sh_done", "sessC", Some("ch_done"), Some("run_3"), "rg foo", 50, Some((1, 0)), TaskStatus::Completed, None),
+                rec(
+                    "sh_live",
+                    "sessA",
+                    Some("ch_work"),
+                    Some("run_1"),
+                    "sleep 1",
+                    100,
+                    None,
+                    TaskStatus::Running,
+                    Some(10.0),
+                ),
+                rec(
+                    "sh_old",
+                    "sessB",
+                    None,
+                    None,
+                    "echo",
+                    50,
+                    Some((1, 0)),
+                    TaskStatus::Completed,
+                    None,
+                ),
+                rec(
+                    "sh_done",
+                    "sessC",
+                    Some("ch_done"),
+                    Some("run_3"),
+                    "rg foo",
+                    50,
+                    Some((1, 0)),
+                    TaskStatus::Completed,
+                    None,
+                ),
             ],
             vec![
                 agent("ch_work", "sessA", "run_1", "w", "running", Some(1)),
                 agent("ch_done", "sessC", "run_3", "done", "completed", None),
             ],
-            vec![("sessA", "connected"), ("sessB", "gone"), ("sessC", "connected")],
+            vec![
+                ("sessA", "connected"),
+                ("sessB", "gone"),
+                ("sessC", "connected"),
+            ],
         );
         let mut s = TopState::new(1_000, None, None);
         s.apply(&snap, &[], &HashMap::new());
         let ids: Vec<&str> = s.visible.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.iter().any(|id| id.contains("sessA")), "{ids:?}");
-        assert!(!ids.iter().any(|id| id.contains("sessB")), "gone idle hidden: {ids:?}");
-        assert!(!ids.iter().any(|id| id.contains("sessC")), "idle connected hidden: {ids:?}");
-        assert!(!ids.iter().any(|id| *id == "ch_done" || *id == "sh_done" || *id == "sh_old"), "completed hidden: {ids:?}");
+        assert!(
+            !ids.iter().any(|id| id.contains("sessB")),
+            "gone idle hidden: {ids:?}"
+        );
+        assert!(
+            !ids.iter().any(|id| id.contains("sessC")),
+            "idle connected hidden: {ids:?}"
+        );
+        assert!(
+            !ids.iter()
+                .any(|id| *id == "ch_done" || *id == "sh_done" || *id == "sh_old"),
+            "completed hidden: {ids:?}"
+        );
         assert_eq!(s.scope, Scope::ActiveOnly);
 
         s.scope = Scope::Connected;
         s.recompute_visible();
         let ids: Vec<&str> = s.visible.iter().map(|r| r.id.as_str()).collect();
-        assert!(ids.iter().any(|id| id.contains("sessC")), "connected idle session: {ids:?}");
+        assert!(
+            ids.iter().any(|id| id.contains("sessC")),
+            "connected idle session: {ids:?}"
+        );
 
         s.scope = Scope::AllRetained;
         s.recompute_visible();
@@ -2454,8 +2792,28 @@ mod tests {
     fn default_hides_completed_even_when_unfolded() {
         let snap = snapshot(
             vec![
-                rec("sh_live", "sessA", Some("ch_work"), Some("run_1"), "pytest", 100, None, TaskStatus::Running, Some(10.0)),
-                rec("sh_old", "sessA", Some("ch_work"), Some("run_1"), "rg foo", 50, Some((1, 0)), TaskStatus::Completed, None),
+                rec(
+                    "sh_live",
+                    "sessA",
+                    Some("ch_work"),
+                    Some("run_1"),
+                    "pytest",
+                    100,
+                    None,
+                    TaskStatus::Running,
+                    Some(10.0),
+                ),
+                rec(
+                    "sh_old",
+                    "sessA",
+                    Some("ch_work"),
+                    Some("run_1"),
+                    "rg foo",
+                    50,
+                    Some((1, 0)),
+                    TaskStatus::Completed,
+                    None,
+                ),
             ],
             vec![
                 agent("ch_work", "sessA", "run_1", "w", "running", Some(1)),
@@ -2474,7 +2832,10 @@ mod tests {
         s.unfold();
         s.toggle_expand_all();
         let ids: Vec<&str> = s.visible.iter().map(|r| r.id.as_str()).collect();
-        assert!(!ids.contains(&"sh_old"), "active scope never reveals completed: {ids:?}");
+        assert!(
+            !ids.contains(&"sh_old"),
+            "active scope never reveals completed: {ids:?}"
+        );
         assert!(!ids.contains(&"ch_done"), "{ids:?}");
         assert_eq!(s.count_tab(Tab::Tasks), 2, "running shell + running agent");
         assert_eq!(s.count_tab(Tab::Agents), 1);
@@ -2483,23 +2844,67 @@ mod tests {
     #[test]
     fn filter_reveals_matching_finished_leaf() {
         let snap = snapshot(
-            vec![rec("sh_old", "sessA", Some("ch_work"), Some("run_1"), "rg secret-token", 100, Some((1, 0)), TaskStatus::Completed, None)],
+            vec![rec(
+                "sh_old",
+                "sessA",
+                Some("ch_work"),
+                Some("run_1"),
+                "rg secret-token",
+                100,
+                Some((1, 0)),
+                TaskStatus::Completed,
+                None,
+            )],
             vec![agent("ch_work", "sessA", "run_1", "w", "completed", None)],
             vec![("sessA", "connected")],
         );
         let mut s = state_from(&snap);
         assert!(!s.visible.iter().any(|r| r.id == "sh_old"));
         s.set_filter("secret-token".into());
-        assert!(s.visible.iter().any(|r| r.id == "sh_old"), "{:?}", s.visible.iter().map(|r| &r.id).collect::<Vec<_>>());
+        assert!(
+            s.visible.iter().any(|r| r.id == "sh_old"),
+            "{:?}",
+            s.visible.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn default_sort_ranks_running_and_hot_cpu_first() {
         let snap = snapshot(
             vec![
-                rec("sh_hot", "s1", Some("ch_hot"), Some("run_h"), "pytest", 1_000, Some((100, 0)), TaskStatus::Running, Some(90.0)),
-                rec("sh_warm", "s1", Some("ch_warm"), Some("run_w"), "pytest", 8_000, Some((5_000, 0)), TaskStatus::Completed, None),
-                rec("sh_idle", "s1", Some("ch_idle"), Some("run_i"), "echo", 50, None, TaskStatus::Completed, None),
+                rec(
+                    "sh_hot",
+                    "s1",
+                    Some("ch_hot"),
+                    Some("run_h"),
+                    "pytest",
+                    1_000,
+                    Some((100, 0)),
+                    TaskStatus::Running,
+                    Some(90.0),
+                ),
+                rec(
+                    "sh_warm",
+                    "s1",
+                    Some("ch_warm"),
+                    Some("run_w"),
+                    "pytest",
+                    8_000,
+                    Some((5_000, 0)),
+                    TaskStatus::Completed,
+                    None,
+                ),
+                rec(
+                    "sh_idle",
+                    "s1",
+                    Some("ch_idle"),
+                    Some("run_i"),
+                    "echo",
+                    50,
+                    None,
+                    TaskStatus::Completed,
+                    None,
+                ),
             ],
             vec![
                 agent("ch_hot", "s1", "run_h", "hot", "running", Some(1)),
@@ -2519,8 +2924,28 @@ mod tests {
     fn cursor_follows_id_across_refresh_and_falls_back_to_parent() {
         let mut snap = snapshot(
             vec![
-                rec("sh_a", "s1", Some("ch_a"), Some("run_1"), "true", 10, Some((1, 0)), TaskStatus::Running, Some(5.0)),
-                rec("sh_b", "s1", Some("ch_b"), Some("run_1"), "true", 10, Some((9, 0)), TaskStatus::Running, Some(50.0)),
+                rec(
+                    "sh_a",
+                    "s1",
+                    Some("ch_a"),
+                    Some("run_1"),
+                    "true",
+                    10,
+                    Some((1, 0)),
+                    TaskStatus::Running,
+                    Some(5.0),
+                ),
+                rec(
+                    "sh_b",
+                    "s1",
+                    Some("ch_b"),
+                    Some("run_1"),
+                    "true",
+                    10,
+                    Some((9, 0)),
+                    TaskStatus::Running,
+                    Some(50.0),
+                ),
             ],
             vec![
                 agent("ch_a", "s1", "run_1", "a", "running", None),
@@ -2534,7 +2959,11 @@ mod tests {
         assert_eq!(s.selected.as_deref(), Some("sh_a"));
         snap.tasks.retain(|t| t.task_id != "sh_a");
         s.apply(&snap, &[], &HashMap::new());
-        assert_eq!(s.selected.as_deref(), Some("ch_a"), "gone leaf → parent agent");
+        assert_eq!(
+            s.selected.as_deref(),
+            Some("ch_a"),
+            "gone leaf → parent agent"
+        );
     }
 
     #[test]
@@ -2545,7 +2974,10 @@ mod tests {
         for w in [WidthClass::Compact, WidthClass::Standard, WidthClass::Wide] {
             let cols = tree_cols(w);
             assert!(cols.contains(&Col::Node) && cols.contains(&Col::Now));
-            assert!(cols.iter().any(|c| c.width().is_none()), "{w:?} needs a flex column");
+            assert!(
+                cols.iter().any(|c| c.width().is_none()),
+                "{w:?} needs a flex column"
+            );
             let t = task_cols(w);
             assert!(t.contains(&Col::Title) && t.iter().any(|c| c.width().is_none()));
         }
@@ -2557,9 +2989,29 @@ mod tests {
 
     #[test]
     fn header_counts_running_agents_shells_and_monitors_separately() {
-        let mut mon = rec("mon_1", "sessA", None, None, "tail -F app.log", 100, None, TaskStatus::Running, None);
+        let mut mon = rec(
+            "mon_1",
+            "sessA",
+            None,
+            None,
+            "tail -F app.log",
+            100,
+            None,
+            TaskStatus::Running,
+            None,
+        );
         mon.kind = TaskKind::Monitor;
-        let sh = rec("sh_1", "sessA", None, None, "pytest", 100, None, TaskStatus::Running, None);
+        let sh = rec(
+            "sh_1",
+            "sessA",
+            None,
+            None,
+            "pytest",
+            100,
+            None,
+            TaskStatus::Running,
+            None,
+        );
         let live = agent("ch_old", "sessA", "run_1", "worker", "running", None);
         let mut snap = snapshot(vec![mon, sh], vec![live], vec![("sessA", "connected")]);
         // A daemon that saw no slot lease: the agent's extension took none.
@@ -2574,8 +3026,15 @@ mod tests {
         let mut s = TopState::new(1_000, None, None);
         s.apply(&snap, &[], &HashMap::new());
         let h = &s.header;
-        assert_eq!((h.agents_used, h.agents_total), (1, 1), "running agents are counted without a slot lease");
-        assert_eq!((h.tasks_run, h.tasks_sh, h.tasks_mon, h.tasks_ag), (2, 1, 1, 1));
+        assert_eq!(
+            (h.agents_used, h.agents_total),
+            (1, 1),
+            "running agents are counted without a slot lease"
+        );
+        assert_eq!(
+            (h.tasks_run, h.tasks_sh, h.tasks_mon, h.tasks_ag),
+            (2, 1, 1, 1)
+        );
         assert_eq!(h.tokens_in, None, "no recorded usage reads as -, not 0");
     }
 
@@ -2605,20 +3064,45 @@ mod tests {
         let mut missing = agent("ch_c", "sessA", "run_1", "c", "running", Some(5_000));
         missing.tokens_output = Some(9_000);
         missing.llm_ms = None;
-        let snap = snapshot(vec![], vec![fast, zero, missing], vec![("sessA", "connected")]);
+        let snap = snapshot(
+            vec![],
+            vec![fast, zero, missing],
+            vec![("sessA", "connected")],
+        );
         let mut s = TopState::new(1_000, None, None);
         s.apply(&snap, &[], &HashMap::new());
-        let run = s.nodes.values().find(|n| n.kind == NodeKind::Run).expect("run node");
+        let run = s
+            .nodes
+            .values()
+            .find(|n| n.kind == NodeKind::Run)
+            .expect("run node");
         assert_eq!(run.metrics.tok_s, Some(100.0));
-        assert_eq!(s.nodes.get(&session_key("sessA")).unwrap().metrics.tok_s, Some(100.0));
+        assert_eq!(
+            s.nodes.get(&session_key("sessA")).unwrap().metrics.tok_s,
+            Some(100.0)
+        );
         assert_eq!(s.header.tok_s, Some(100.0));
         assert_eq!(s.nodes.get("ch_b").unwrap().metrics.tok_s, None);
-        assert_eq!(run.metrics.tokens_out, Some(19_000), "token totals still count every agent");
+        assert_eq!(
+            run.metrics.tokens_out,
+            Some(19_000),
+            "token totals still count every agent"
+        );
     }
 
     #[test]
     fn monitor_row_uses_readable_description() {
-        let mut t = rec("mon_watch", "sessA", None, None, "tail -n +1 -F app.log | grep --line-buffered ERROR", 100, None, TaskStatus::Running, None);
+        let mut t = rec(
+            "mon_watch",
+            "sessA",
+            None,
+            None,
+            "tail -n +1 -F app.log | grep --line-buffered ERROR",
+            100,
+            None,
+            TaskStatus::Running,
+            None,
+        );
         t.kind = TaskKind::Monitor;
         t.label = Some("dev server errors".into());
         assert_eq!(inspect::task_title(&t), "dev server errors");
@@ -2630,7 +3114,10 @@ mod tests {
         assert_eq!(n.title, "dev server errors");
         let ids: Vec<&str> = s.visible.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.contains(&"mon_watch"), "{ids:?}");
-        assert!(!ids.iter().any(|id| id.starts_with("m:")), "Active skips main: {ids:?}");
+        assert!(
+            !ids.iter().any(|id| id.starts_with("m:")),
+            "Active skips main: {ids:?}"
+        );
         let sess = s.nodes.get(&session_key("sessA")).unwrap();
         assert!(sess.label.starts_with("app · sessA"), "{}", sess.label);
     }
@@ -2673,15 +3160,28 @@ mod tests {
             None,
         );
         tick.kind = TaskKind::Monitor;
-        let snap = snapshot(vec![incident, ssh, tick], vec![], vec![("sessA", "connected")]);
+        let snap = snapshot(
+            vec![incident, ssh, tick],
+            vec![],
+            vec![("sessA", "connected")],
+        );
         let mut s = TopState::new(1_000, None, None);
         s.apply(&snap, &[], &HashMap::new());
-        assert_eq!(s.nodes.get("mon_inc").unwrap().label, "stripe-risk-block-cooldown");
-        assert_eq!(s.nodes.get("mon_ssh").unwrap().label, "journalctl @phala-cloud-01");
+        assert_eq!(
+            s.nodes.get("mon_inc").unwrap().label,
+            "stripe-risk-block-cooldown"
+        );
+        assert_eq!(
+            s.nodes.get("mon_ssh").unwrap().label,
+            "journalctl @phala-cloud-01"
+        );
         assert_eq!(s.nodes.get("mon_tick").unwrap().label, "tick every 2m");
         let ids: Vec<&str> = s.visible.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids.iter().filter(|id| id.starts_with("s:")).count(), 1);
-        assert!(ids.contains(&"mon_inc") && ids.contains(&"mon_ssh") && ids.contains(&"mon_tick"), "{ids:?}");
+        assert!(
+            ids.contains(&"mon_inc") && ids.contains(&"mon_ssh") && ids.contains(&"mon_tick"),
+            "{ids:?}"
+        );
         assert!(!ids.iter().any(|id| id.starts_with("m:")), "{ids:?}");
         assert_eq!(s.count_tab(Tab::Agents), 0);
     }

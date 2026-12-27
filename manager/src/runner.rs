@@ -123,11 +123,13 @@ fn unix_main(command: &OsStr) -> i32 {
         (None, None) => "exit 0".to_string(),
     };
     // `sh` is our only child and is reaped now: this is its whole tree.
-    let usage = sys::children_usage().ok().map(|(cpu_user_us, cpu_sys_us, max_rss_kb)| Usage {
-        cpu_user_us,
-        cpu_sys_us,
-        max_rss_kb,
-    });
+    let usage = sys::children_usage()
+        .ok()
+        .map(|(cpu_user_us, cpu_sys_us, max_rss_kb)| Usage {
+            cpu_user_us,
+            cpu_sys_us,
+            max_rss_kb,
+        });
     let alone_now = alone(me);
     report_usage(&what, alone_now, usage);
     if !alone_now {
@@ -135,7 +137,11 @@ fn unix_main(command: &OsStr) -> i32 {
         // behind is gone (or the lifeline breaks and takes the group down).
         let mut stable = Duration::ZERO;
         while !alone(me) {
-            let poll = if stable >= GUARD_STABLE_FOR { GUARD_POLL_SLOW } else { GUARD_POLL };
+            let poll = if stable >= GUARD_STABLE_FOR {
+                GUARD_POLL_SLOW
+            } else {
+                GUARD_POLL
+            };
             std::thread::sleep(poll);
             stable += poll;
         }
@@ -164,7 +170,10 @@ fn parse_gate(text: &str) -> Option<Gate> {
         _ => return None,
     };
     let program = lines.next().filter(|p| !p.is_empty())?.into();
-    Some(Gate { status, shell: sys::TaskShell { program, kind } })
+    Some(Gate {
+        status,
+        shell: sys::TaskShell { program, kind },
+    })
 }
 
 /// Windows: the task's Job Object stands in for the process group and its
@@ -183,7 +192,8 @@ fn windows_main(command: &OsStr) -> i32 {
         return 127;
     };
     // SAFETY: the daemon duplicated this handle into us for our sole use.
-    let mut status_file = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(gate.status as RawHandle) });
+    let mut status_file =
+        std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(gate.status as RawHandle) });
     let mut report = |what: &str, alone: bool| {
         let line = format!("{what} {}\n", if alone { "alone" } else { "linger" });
         let _ = status_file.write_all(line.as_bytes());
@@ -207,7 +217,10 @@ fn windows_main(command: &OsStr) -> i32 {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("pi-famulus: cannot run {}: {e}", gate.shell.program.display());
+            eprintln!(
+                "pi-famulus: cannot run {}: {e}",
+                gate.shell.program.display()
+            );
             report("exit 127", alone(me));
             return 127;
         }
@@ -229,7 +242,11 @@ fn windows_main(command: &OsStr) -> i32 {
     if !alone_now {
         let mut stable = Duration::ZERO;
         while !alone(me) {
-            let poll = if stable >= GUARD_STABLE_FOR { GUARD_POLL_SLOW } else { GUARD_POLL };
+            let poll = if stable >= GUARD_STABLE_FOR {
+                GUARD_POLL_SLOW
+            } else {
+                GUARD_POLL
+            };
             std::thread::sleep(poll);
             stable += poll;
         }
@@ -361,7 +378,9 @@ pub fn parse_status(line: &str) -> Option<Reported> {
     };
     let (mut user, mut sys, mut rss) = (None, None, None);
     for tok in it {
-        let Some((k, v)) = tok.split_once('=') else { continue };
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
         let v = v.parse::<u64>().ok();
         match k {
             "cpu_user_us" => user = v,
@@ -371,12 +390,26 @@ pub fn parse_status(line: &str) -> Option<Reported> {
         }
     }
     let usage = match (user, sys, rss) {
-        (Some(cpu_user_us), Some(cpu_sys_us), Some(max_rss_kb)) => Some(Usage { cpu_user_us, cpu_sys_us, max_rss_kb }),
+        (Some(cpu_user_us), Some(cpu_sys_us), Some(max_rss_kb)) => Some(Usage {
+            cpu_user_us,
+            cpu_sys_us,
+            max_rss_kb,
+        }),
         _ => None,
     };
     match kind {
-        "exit" => Some(Reported { code: Some(n), signal: None, linger, usage }),
-        "signal" => Some(Reported { code: None, signal: Some(n), linger, usage }),
+        "exit" => Some(Reported {
+            code: Some(n),
+            signal: None,
+            linger,
+            usage,
+        }),
+        "signal" => Some(Reported {
+            code: None,
+            signal: Some(n),
+            linger,
+            usage,
+        }),
         _ => None,
     }
 }
@@ -387,8 +420,24 @@ mod tests {
 
     #[test]
     fn status_lines() {
-        assert_eq!(parse_status("exit 3 alone\n"), Some(Reported { code: Some(3), signal: None, linger: false, usage: None }));
-        assert_eq!(parse_status("signal 9 linger"), Some(Reported { code: None, signal: Some(9), linger: true, usage: None }));
+        assert_eq!(
+            parse_status("exit 3 alone\n"),
+            Some(Reported {
+                code: Some(3),
+                signal: None,
+                linger: false,
+                usage: None
+            })
+        );
+        assert_eq!(
+            parse_status("signal 9 linger"),
+            Some(Reported {
+                code: None,
+                signal: Some(9),
+                linger: true,
+                usage: None
+            })
+        );
         assert_eq!(parse_status("exit x alone"), None);
         assert_eq!(parse_status("exit 1"), None);
         assert_eq!(parse_status("boom 1 alone"), None);
@@ -399,15 +448,38 @@ mod tests {
     /// line with a broken tail both keep their exit status.
     #[test]
     fn status_lines_with_usage() {
-        let u = Usage { cpu_user_us: 1_500_000, cpu_sys_us: 20_000, max_rss_kb: 4096 };
+        let u = Usage {
+            cpu_user_us: 1_500_000,
+            cpu_sys_us: 20_000,
+            max_rss_kb: 4096,
+        };
         let line = status_line("exit 0", true, Some(u));
-        assert_eq!(line, "exit 0 alone cpu_user_us=1500000 cpu_sys_us=20000 max_rss_kb=4096\n");
-        assert_eq!(parse_status(&line), Some(Reported { code: Some(0), signal: None, linger: false, usage: Some(u) }));
+        assert_eq!(
+            line,
+            "exit 0 alone cpu_user_us=1500000 cpu_sys_us=20000 max_rss_kb=4096\n"
+        );
+        assert_eq!(
+            parse_status(&line),
+            Some(Reported {
+                code: Some(0),
+                signal: None,
+                linger: false,
+                usage: Some(u)
+            })
+        );
         assert_eq!(status_line("signal 15", false, None), "signal 15 linger\n");
         // Unknown keys (a newer runner) are ignored; order does not matter.
-        let r = parse_status("exit 1 linger max_rss_kb=7 future=x cpu_sys_us=2 cpu_user_us=3").unwrap();
+        let r =
+            parse_status("exit 1 linger max_rss_kb=7 future=x cpu_sys_us=2 cpu_user_us=3").unwrap();
         assert_eq!((r.code, r.linger), (Some(1), true));
-        assert_eq!(r.usage, Some(Usage { cpu_user_us: 3, cpu_sys_us: 2, max_rss_kb: 7 }));
+        assert_eq!(
+            r.usage,
+            Some(Usage {
+                cpu_user_us: 3,
+                cpu_sys_us: 2,
+                max_rss_kb: 7
+            })
+        );
         // Missing or malformed values: no usage, status intact.
         for bad in [
             "exit 2 alone cpu_user_us=3 cpu_sys_us=2",
@@ -423,7 +495,15 @@ mod tests {
     /// the first three tokens: they must not change.
     #[test]
     fn usage_tail_keeps_the_first_three_tokens() {
-        let line = status_line("signal 9", false, Some(Usage { cpu_user_us: 1, cpu_sys_us: 2, max_rss_kb: 3 }));
+        let line = status_line(
+            "signal 9",
+            false,
+            Some(Usage {
+                cpu_user_us: 1,
+                cpu_sys_us: 2,
+                max_rss_kb: 3,
+            }),
+        );
         let head: Vec<&str> = line.split_whitespace().take(3).collect();
         assert_eq!(head, ["signal", "9", "linger"]);
     }
@@ -446,9 +526,21 @@ mod windows_tests {
         let g = parse_gate("1234\nposix\nC:\\Program Files\\Git\\bin\\bash.exe\n").unwrap();
         assert_eq!(g.status, 1234);
         assert_eq!(g.shell.kind, sys::ShellKind::Posix);
-        assert_eq!(g.shell.program, std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"));
-        assert_eq!(parse_gate("8\ncmd\ncmd.exe").unwrap().shell.kind, sys::ShellKind::Cmd);
-        for bad in ["", "x\nposix\nbash\n", "8\nzsh\nbash\n", "8\nposix\n\n", "8\nposix\n"] {
+        assert_eq!(
+            g.shell.program,
+            std::path::PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")
+        );
+        assert_eq!(
+            parse_gate("8\ncmd\ncmd.exe").unwrap().shell.kind,
+            sys::ShellKind::Cmd
+        );
+        for bad in [
+            "",
+            "x\nposix\nbash\n",
+            "8\nzsh\nbash\n",
+            "8\nposix\n\n",
+            "8\nposix\n",
+        ] {
             assert!(parse_gate(bad).is_none(), "{bad:?}");
         }
     }
