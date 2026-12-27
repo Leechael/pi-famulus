@@ -232,7 +232,39 @@ pub fn empty_trash(home: &Path) {
     }
 }
 
-// deferred: looking for subagent records that still owe a completion wake (`wake_due`) before a session directory becomes removable, past retention or over a cap | impact: that wake and its result tail are lost with the directory | trigger: a report of a subagent completion that never woke its session
+/// Whether a finished agent of the session still owes its parent the
+/// completion wake (`docs/decisions/async-rejection-delivery.md`). What
+/// cannot be read is taken to; what does not parse, not.
+fn owes_wake(session_dir: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        status: Option<String>,
+        #[serde(default)]
+        wake_due: bool,
+    }
+    let unreadable = |e: std::io::Error| e.kind() != std::io::ErrorKind::NotFound;
+    let entries = match fs::read_dir(session_dir.join("agents")) {
+        Ok(entries) => entries,
+        Err(e) => return unreadable(e),
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            return false;
+        }
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Record>(&bytes).is_ok_and(|r| {
+                r.wake_due
+                    && matches!(
+                        r.status.as_deref(),
+                        Some("completed" | "failed" | "interrupted")
+                    )
+            }),
+            Err(e) => unreadable(e),
+        }
+    })
+}
+
 /// Tiered session GC, scan only:
 /// - Empty gone sessions (no `tasks/` or `agents/` files) expire after
 ///   `empty_retention_ms` AND are capped at `max_empty` (oldest-first).
@@ -240,7 +272,8 @@ pub fn empty_trash(home: &Path) {
 ///   at `max_retained` (oldest-first).
 ///
 /// Sessions in `keep` (connected, or owning running/lingering work) are never
-/// candidates.
+/// candidates. Neither is one that [`owes_wake`], however old, and it does not
+/// count toward the cap.
 pub fn scan_tiered(
     home: &Path,
     keep: &HashSet<String>,
@@ -290,7 +323,9 @@ pub fn scan_tiered_at(
         };
         let last = last_activity_ms(&path);
         if now.saturating_sub(last) >= ttl {
-            found.push(Candidate { sid, path });
+            if !(has_artifacts && owes_wake(&path)) {
+                found.push(Candidate { sid, path });
+            }
             continue;
         }
         if has_artifacts {
@@ -306,6 +341,10 @@ pub fn scan_tiered_at(
         for (_, sid, path) in kept_empty.into_iter().take(excess) {
             found.push(Candidate { sid, path });
         }
+    }
+    // Read only when the cap bites: it takes every record of every session.
+    if kept_artifacts.len() > max_retained {
+        kept_artifacts.retain(|(_, _, path)| !owes_wake(path));
     }
     if kept_artifacts.len() > max_retained {
         kept_artifacts.sort_by_key(|(ts, _, _)| *ts);

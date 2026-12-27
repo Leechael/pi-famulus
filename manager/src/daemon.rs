@@ -7101,6 +7101,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&st.home);
     }
 
+    /// A session directory holding one agent record, last touched `age_ms` ago.
+    #[cfg(unix)]
+    fn agent_session(home: &std::path::Path, sid: &str, status: &str, wake_due: bool, age_ms: u64) {
+        let dir = home.join("sessions").join(sid);
+        let agents = dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let record = agents.join("ch_0000000a.json");
+        let body = serde_json::json!({"status": status, "wake_due": wake_due});
+        std::fs::write(&record, body.to_string()).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_millis(age_ms);
+        for path in [record, agents, dir] {
+            std::fs::File::open(path).unwrap().set_modified(at).unwrap();
+        }
+    }
+
+    fn session_ids(home: &std::path::Path) -> Vec<String> {
+        let mut ids: Vec<String> = std::fs::read_dir(home.join("sessions"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// One session GC and one agent GC, the latter with an archive retention
+    /// of zero when `no_archive` says so (in the config too).
+    async fn gc_tick(home: &std::path::Path, retention_ms: u64, no_archive: bool) {
+        let day = 86_400_000;
+        if no_archive {
+            std::fs::write(
+                home.join("config.json"),
+                r#"{"subagentSessionRetention":"0s"}"#,
+            )
+            .unwrap();
+        }
+        let state = daemon_over(home);
+        run_session_gc(&state, retention_ms, retention_ms).await;
+        agent_gc(&state, if no_archive { 0 } else { 60 * day }).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_session_cap_neither_removes_nor_counts_an_owed_wake() {
+        for no_archive in [false, true] {
+            let home = gc_home("wake-cap");
+            agent_session(&home, "flagged", "completed", true, 600_000);
+            let plain = crate::gc::MAX_RETAINED_SESSIONS + 1;
+            for i in 0..plain {
+                let age = 500_000 - 10 * i as u64;
+                agent_session(&home, &format!("s{i:05}"), "completed", false, age);
+            }
+
+            gc_tick(&home, 86_400_000, no_archive).await;
+
+            let mut kept: Vec<String> = (1..plain).map(|i| format!("s{i:05}")).collect();
+            kept.insert(0, "flagged".into());
+            assert_eq!(kept.len(), crate::gc::MAX_RETAINED_SESSIONS + 1);
+            assert_eq!(session_ids(&home), kept, "no_archive {no_archive}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retention_spares_only_a_finished_agents_owed_wake() {
+        for no_archive in [false, true] {
+            let home = gc_home("wake-ttl");
+            for (sid, status, wake_due) in [
+                ("completed", "completed", true),
+                ("failed", "failed", true),
+                ("interrupted", "interrupted", true),
+                ("delivered", "completed", false),
+                ("running", "running", true),
+            ] {
+                agent_session(&home, sid, status, wake_due, 120_000);
+            }
+
+            gc_tick(&home, 60_000, no_archive).await;
+
+            assert_eq!(
+                session_ids(&home),
+                ["completed", "failed", "interrupted"],
+                "no_archive {no_archive}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
     /// Past the cap, memory drops the disconnected sessions longest unseen.
     #[tokio::test]
     async fn pruning_evicts_the_inactive_sessions_longest_unseen() {
