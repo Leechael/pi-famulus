@@ -30,7 +30,7 @@ import { installPollGuard } from "./poll-guard";
 import { describeManagerSearch, famulusPaths, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
 import { ensureNativeManagerInstalled } from "./native-manager.js";
 import { formatDuration, formatExitFacts, formatMonitorTerminal, formatSubagentNotification, type TaskExitInfo } from "./format";
-import { EXTENSION_VERSION, ManagerClient, type ManagerEvent, type TaskRecord } from "./manager-client";
+import { EXTENSION_VERSION, ManagerClient, type ListTasksOptions, type ManagerEvent, type TaskRecord } from "./manager-client";
 import { messagingAvailable, registerIntercom } from "./intercom/intercom";
 import { createMonitorTool, exitEventFromRecord, MonitorRegistry } from "./monitor";
 import { attachCompactRecovery, NotifyCenter } from "./notify";
@@ -392,7 +392,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     let listed: TaskRecord[] = [];
     if (manager?.isAvailable()) {
       try {
-        listed = await manager.list(true);
+        listed = await manager.list(true, { excludeChildBash: true });
         if (!recoverPreviousProcess || client !== manager || notifyCenter !== center) return;
       } catch {
         listed = [];
@@ -522,9 +522,28 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const center = notifyCenter;
     let tasks: TaskRecord[];
     if (c && c.isAvailable()) {
+      const includeIds = [
+        ...new Set([
+          ...(monitorRegistry?.trackedIds() ?? []),
+          ...workIndex.activeTaskIds(),
+          ...notifyOnExit,
+        ]),
+      ];
+      const filter: ListTasksOptions = recoverPreviousProcess
+        ? {
+            excludeChildBash: true,
+            endedSinceMs: Math.max(0, clock.now() - WORK_RETAIN_MS),
+            ...(includeIds.length > 0 ? { includeIds } : {}),
+          }
+        : {
+            excludeChildBash: true,
+            runningOnly: true,
+            ...(includeIds.length > 0 ? { includeIds } : {}),
+          };
       try {
-        tasks = await c.list(true);
+        tasks = await c.list(true, filter);
       } catch (err) {
+        if (client !== c || notifyCenter !== center || c.isRebound?.()) return;
         recordSessionWarn(WARN_CODE.RECONCILE_TASKS, err);
         return;
       }
@@ -681,7 +700,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     } else {
       // If task_started was missed (e.g. reconnect), recover the daemon's start
       // time rather than making this task appear younger than it is.
-      void client?.list(true).then((tasks) => {
+      void client?.list(true, { taskIds: [taskId] }).then((tasks) => {
         const task = tasks.find((candidate) => candidate.task_id === taskId);
         const recoveredStart = taskMeta.get(taskId)?.startedAt ?? task?.started_at;
         if (recoveredStart !== undefined && notifyOnExit.has(taskId)) {

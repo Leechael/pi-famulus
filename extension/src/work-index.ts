@@ -135,6 +135,15 @@ export class WorkIndex {
     return [...active, ...finished.slice(0, this.finishedCap)];
   }
 
+  /** Non-agent task ids currently marked live in the index (for reconcile). */
+  activeTaskIds(): string[] {
+    const ids: string[] = [];
+    for (const row of this.items.values()) {
+      if (row.kind !== "agent" && isActiveStatus(row.status)) ids.push(row.id);
+    }
+    return ids;
+  }
+
   /**
    * Shell/monitor rows still shown as live although the manager reports the
    * task ended: their exit event was lost (reconnect, a race, an older

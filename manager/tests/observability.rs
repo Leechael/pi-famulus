@@ -2638,4 +2638,38 @@ fn c9_inspection_works_past_one_frame_of_records() {
     let last = ids.last().unwrap();
     let out = cli_ok(&home, &["show", last]);
     assert!(out.stdout.contains(last.as_str()), "{}", out.stdout);
+
+    // Extension-scoped `list` also survives >4 MiB of session history via
+    // server-side filtering (`running_only`) and via `paged: true`.
+    let filtered = c.request_ok(json!({
+        "type": "list",
+        "all": true,
+        "paged": true,
+        "exclude_child_bash": true,
+        "running_only": true,
+        "include_ids": [last],
+    }));
+    let filtered_ids: Vec<&str> = filtered["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["task_id"].as_str())
+        .collect();
+    assert_eq!(filtered_ids, vec![last.as_str()]);
+
+    let mut ext_total = 0usize;
+    let mut after = Value::Null;
+    loop {
+        let mut req = json!({"type": "list", "all": true, "paged": true});
+        if !after.is_null() {
+            req["after"] = after.clone();
+        }
+        let page = c.request_ok(req);
+        ext_total += page["tasks"].as_array().unwrap().len();
+        match page.get("next").and_then(|v| v.as_str()) {
+            Some(next) => after = json!(next),
+            None => break,
+        }
+    }
+    assert_eq!(ext_total, 50, "extension paged list returns all 50 records");
 }

@@ -103,6 +103,19 @@ export interface TaskRecord {
   nice?: number;
 }
 
+export interface ListTasksOptions {
+  /** Exact task-id lookup filter (scoped to the connection's session). */
+  taskIds?: string[];
+  /** Exclude subagent `child-bash` shells (`origin.via == "child-bash"`). */
+  excludeChildBash?: boolean;
+  /** Exclude finished tasks unless named in `includeIds`. */
+  runningOnly?: boolean;
+  /** Exclude finished tasks whose `ended_at` precedes this epoch-ms cutoff (unless in `includeIds`). */
+  endedSinceMs?: number;
+  /** Task ids always retained across `excludeChildBash`, `runningOnly`, and `endedSinceMs`. */
+  includeIds?: string[];
+}
+
 /** Rust-framed logical output. Fingerprints cover full content, not the preview. */
 export interface MonitorOutputRecord {
   version: 1;
@@ -426,6 +439,11 @@ export class ManagerClient {
     return this.state === "connected";
   }
 
+  /** Whether a newer connection took over this session (`session_rebound`). */
+  isRebound(): boolean {
+    return this.rebound;
+  }
+
   /** A binary found after construction. The first path wins. */
   useManagerPath(path: string): void {
     if (!this.managerPath) this.managerPath = path;
@@ -558,9 +576,25 @@ export class ManagerClient {
     };
   }
 
-  async list(all = false): Promise<TaskRecord[]> {
-    const res = await this.request({ type: "list", all });
-    return ((res.tasks as TaskRecord[] | undefined) ?? []) as TaskRecord[];
+  async list(all = false, options?: ListTasksOptions): Promise<TaskRecord[]> {
+    const base: Record<string, unknown> = { type: "list", all, paged: true };
+    if (options?.taskIds !== undefined) base.task_ids = options.taskIds;
+    if (options?.excludeChildBash) base.exclude_child_bash = true;
+    if (options?.runningOnly) base.running_only = true;
+    if (typeof options?.endedSinceMs === "number") base.ended_since_ms = options.endedSinceMs;
+    if (options?.includeIds && options.includeIds.length > 0) base.include_ids = options.includeIds;
+
+    const tasks: TaskRecord[] = [];
+    let after: string | undefined;
+    for (;;) {
+      const res = await this.request(after === undefined ? base : { ...base, after });
+      const page = (res.tasks as TaskRecord[] | undefined) ?? [];
+      tasks.push(...page);
+      const next = typeof res.next === "string" && res.next.length > 0 ? res.next : undefined;
+      if (!next || next === after) break;
+      after = next;
+    }
+    return tasks;
   }
 
   async acquireAgent(

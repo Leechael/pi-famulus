@@ -85,6 +85,8 @@ export class FakeHostedManager {
   readonly uiResponses: UiResponseCall[] = [];
   readonly commsReplies: Array<{ requestId: string; childId: string; message: string }> = [];
   readonly stops: Array<{ taskId: string; reason?: string }> = [];
+  readonly listCalls: Array<{ all?: boolean; options?: Record<string, unknown> }> = [];
+  reboundState = false;
   shutdownCalls = 0;
   closeCalls = 0;
   private connected: boolean;
@@ -167,7 +169,12 @@ export class FakeHostedManager {
     this.rpc(childId, { type: "agent_settled" });
   }
 
-  async list(): Promise<Array<Record<string, unknown>>> {
+  isRebound(): boolean {
+    return this.reboundState;
+  }
+
+  async list(all?: boolean, options?: Record<string, unknown>): Promise<Array<Record<string, unknown>>> {
+    this.listCalls.push({ all, options });
     const error = hostedFakeState().listError;
     if (error) throw error;
     return hostedFakeState().tasks;
