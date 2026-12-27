@@ -19,6 +19,8 @@ use tokio::sync::{mpsc, oneshot};
 
 const USER_DRIVER_MS: u64 = 10 * 60 * 1000;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub mod session_migration;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
@@ -481,6 +483,16 @@ impl Hosted {
             agent.idle_since = None;
             generation
         };
+        // After the agent is marked starting: migration moves no file of a
+        // live agent, so what the archive holds now cannot change under us.
+        let argv = {
+            let home = self.inner.lock().unwrap().home.clone();
+            let archive = session_migration::archive_dir(&home);
+            session_migration::normalize_argv(argv, &cwd, &archive)
+        };
+        if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+            agent.argv = argv.clone();
+        }
         let proc = spawn_rpc(&argv, &cwd, &env).await.map_err(|e| {
             self.mark_failed(child_id, &e.to_string());
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
@@ -2351,6 +2363,35 @@ mod tests {
         let newest: Vec<String> = (44..total).map(|i| format!("ch_{i:04}")).collect();
         assert_eq!(left.len(), newest.len());
         assert_eq!(left, newest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A respawn goes through `spawn` with the stored argv: it must reach pi
+    /// already pointing at the archived session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_points_argv_at_the_archived_session() {
+        let (dir, hosted) = trim_home("argv");
+        let archive = super::session_migration::archive_dir(&dir);
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("t_ch_0000000a.jsonl"), "{}").unwrap();
+        let argv = ["/bin/false", "--session-id", "ch_0000000a"].map(String::from);
+        let spawned = hosted
+            .spawn(
+                "s1",
+                "ch_0000000a",
+                "r1",
+                "n",
+                argv.to_vec(),
+                "/".into(),
+                std::env::vars().collect(),
+            )
+            .await;
+        assert!(spawned.is_err());
+        let stored = hosted.inner.lock().unwrap().agents["ch_0000000a"]
+            .argv
+            .clone();
+        assert_eq!(stored[3..], ["--session-dir", archive.to_str().unwrap()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
