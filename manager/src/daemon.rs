@@ -18,6 +18,13 @@ use tokio::sync::{mpsc, Notify};
 
 /// §3.2: zero active connections for this long -> graceful shutdown.
 const IDLE_SHUTDOWN: Duration = Duration::from_secs(5);
+/// The latest the first GC tick comes after a start: long enough for live
+/// sessions to reconnect after a crash, however long the interval is.
+const FIRST_SWEEP_MAX: Duration = Duration::from_secs(10);
+/// What the sweep before an idle shutdown does at most, so that exit is not
+/// held: session directories removed, and legacy session files migrated.
+const IDLE_SWEEP_MAX_SESSIONS: usize = 256;
+const IDLE_SWEEP_MAX_MIGRATIONS: usize = 64;
 /// §3.2/§3.3: SIGTERM grace before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Hygiene: a connection must complete hello within this window (it does not
@@ -156,6 +163,8 @@ pub struct DaemonState {
     /// Active (hello-completed) connections; the §3.2 idle rule counts these.
     pub conns: HashMap<u64, ConnHandle>,
     pub sessions: HashMap<String, SessionEntry>,
+    /// Set once session GC is running (`spawn_session_gc`).
+    sweeper: Option<Arc<SessionSweeper>>,
     /// Counts session connects and disconnects, so that session GC can tell
     /// what happened after its scan began without comparing clock readings.
     pub activity_seq: u64,
@@ -264,6 +273,7 @@ impl DaemonState {
             registry,
             conns: HashMap::new(),
             sessions: HashMap::new(),
+            sweeper: None,
             activity_seq: 0,
             next_conn_id: 1,
             idle_timer: None,
@@ -1663,20 +1673,34 @@ fn spawn_session_gc(state: &Shared) {
         crate::gc::subagent_session_retention_ms(&home),
         crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
     );
+    let sweeper = Arc::new(SessionSweeper {
+        retention_ms: retention,
+        empty_retention_ms: empty_retention,
+        migration: Default::default(),
+        swept: Default::default(),
+    });
+    state.lock().unwrap().sweeper = Some(sweeper.clone());
+    // Taken before the task runs: whoever wants the migration waits for its
+    // discovery.
+    let discovering = sweeper.migration.clone().try_lock_owned().ok();
     let state2 = state.clone();
     tokio::spawn(async move {
         // Startup sweeps run asynchronously so startup/handover accepts connections
         // immediately. The session sweep is not among them: after a crash, live
-        // sessions have not reconnected yet, so it waits one interval.
+        // sessions have not reconnected yet, so it waits one interval, or
+        // `FIRST_SWEEP_MAX`.
         let trash_home = home.clone();
         let _ = tokio::task::spawn_blocking(move || crate::gc::empty_trash(&trash_home)).await;
         // Before agent GC below evicts the records that name the directories.
         let migration_home = home.clone();
-        let mut migration = tokio::task::spawn_blocking(move || {
+        let found = tokio::task::spawn_blocking(move || {
             crate::hosted::session_migration::Migration::discover(&migration_home)
         })
         .await
         .ok();
+        if let Some(mut migration) = discovering {
+            *migration = found;
+        }
         run_task_gc(&state2, task_retention).await;
         run_agent_gc(&state2, agent_retention, subagent_session_retention).await;
         let every = Duration::from_millis(crate::gc::interval_ms(
@@ -1685,17 +1709,58 @@ fn spawn_session_gc(state: &Shared) {
                 .min(empty_retention)
                 .min(crate::gc::FAST_SWEEP_INTERVAL_MS),
         ));
+        let mut wait = every.min(FIRST_SWEEP_MAX);
         loop {
-            clock.sleep("gc", every).await;
+            clock.sleep("gc", wait).await;
+            wait = every;
             if state2.lock().unwrap().shutdown {
                 break;
             }
-            run_session_gc(&state2, retention, empty_retention).await;
-            run_session_migration(&state2, &mut migration).await;
+            run_session_gc(&state2, retention, empty_retention, usize::MAX).await;
+            run_session_migration(
+                &state2,
+                &mut *sweeper.migration.lock().await,
+                SESSION_MIGRATION_BATCH,
+            )
+            .await;
             run_task_gc(&state2, task_retention).await;
             run_agent_gc(&state2, agent_retention, subagent_session_retention).await;
         }
     });
+}
+
+/// What session GC and migration need, for the periodic loop and for the
+/// sweep before an idle shutdown.
+struct SessionSweeper {
+    retention_ms: u64,
+    empty_retention_ms: u64,
+    migration: Arc<tokio::sync::Mutex<Option<crate::hosted::session_migration::Migration>>>,
+    /// A session sweep has completed in this daemon lifetime.
+    swept: std::sync::atomic::AtomicBool,
+}
+
+/// A daemon that only ever serves short pi invocations idles out before its
+/// first tick, so it sweeps once, within the caps, on the way out.
+async fn sweep_before_idle_exit(state: Shared) {
+    let Some(sweeper) = state.lock().unwrap().sweeper.clone() else {
+        return;
+    };
+    if sweeper.swept.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    run_session_gc(
+        &state,
+        sweeper.retention_ms,
+        sweeper.empty_retention_ms,
+        IDLE_SWEEP_MAX_SESSIONS,
+    )
+    .await;
+    run_session_migration(
+        &state,
+        &mut *sweeper.migration.lock().await,
+        IDLE_SWEEP_MAX_MIGRATIONS,
+    )
+    .await;
 }
 
 /// What task GC needs of a task it retires. Not the record: up to 2,000 of
@@ -1765,6 +1830,7 @@ const SESSION_MIGRATION_BATCH: usize = 1_000;
 async fn run_session_migration(
     state: &Shared,
     migration: &mut Option<crate::hosted::session_migration::Migration>,
+    limit: usize,
 ) {
     let (hosted, home) = {
         let st = state.lock().unwrap();
@@ -1777,7 +1843,7 @@ async fn run_session_migration(
         return;
     };
     let pass = tokio::task::spawn_blocking(move || {
-        running.pass(&hosted, now_ms(), SESSION_MIGRATION_BATCH);
+        running.pass(&hosted, now_ms(), limit);
         (!running.done).then_some(running)
     })
     .await;
@@ -1913,7 +1979,8 @@ fn commit_session_removals(
     removed
 }
 
-async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u64) {
+/// One session GC, removing at most `limit` sessions.
+async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u64, limit: usize) {
     // Snapshot active sessions and release `state.lock()` BEFORE scanning on
     // disk so a large `sessions/` directory never blocks RPCs or heartbeats.
     let (home, keep, since) = {
@@ -1932,7 +1999,9 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
     let home_sweep = home.clone();
     let state_sweep = state.clone();
     let removed = tokio::task::spawn_blocking(move || {
-        let found = crate::gc::scan_tiered(&home_sweep, &keep, retention_ms, empty_retention_ms);
+        let mut found =
+            crate::gc::scan_tiered(&home_sweep, &keep, retention_ms, empty_retention_ms);
+        found.truncate(limit);
         let mut removed = Vec::new();
         for batch in found.chunks(SESSION_GC_COMMIT_BATCH) {
             let mut st = state_sweep.lock().unwrap();
@@ -1943,6 +2012,11 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
     })
     .await
     .unwrap_or_default();
+    if let Some(sweeper) = &state.lock().unwrap().sweeper {
+        sweeper
+            .swept
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if removed.is_empty() {
         return;
     }
@@ -2143,6 +2217,8 @@ pub fn maybe_arm_idle_timer(state: &Shared) {
     let clock = st.clock.clone();
     st.idle_timer = Some(tokio::spawn(async move {
         clock.sleep("idle", IDLE_SHUTDOWN).await;
+        // Its own task: a new connection aborts this timer, not the sweep.
+        let _ = tokio::spawn(sweep_before_idle_exit(state2.clone())).await;
         let fired = {
             let mut st = state2.lock().unwrap();
             let session_conn = st.conns.values().any(|c| c.role != ConnRole::Child);
@@ -6915,7 +6991,7 @@ mod tests {
 
         let (state, mut migration) = start_legacy(&legacy.home).await;
         assert!(record_ids(&legacy.home).is_empty(), "all three evicted");
-        run_session_migration(&state, &mut migration).await;
+        run_session_migration(&state, &mut migration, usize::MAX).await;
         assert!(!sibling.exists() && legacy.archived(&sibling).exists());
         agent_gc(&state, 0).await;
 
@@ -6936,7 +7012,7 @@ mod tests {
         std::fs::write(legacy.home.join("claimed-sessions.json"), "[\"trunc").unwrap();
 
         let (state, mut migration) = start_legacy(&legacy.home).await;
-        run_session_migration(&state, &mut migration).await;
+        run_session_migration(&state, &mut migration, usize::MAX).await;
         agent_gc(&state, 0).await;
 
         legacy.assert_kept(&claimed, "ch_0000000a");
@@ -6953,7 +7029,7 @@ mod tests {
 
         // Repaired: the same daemon carries on.
         std::fs::remove_file(legacy.home.join("claimed-sessions.json")).unwrap();
-        run_session_migration(&state, &mut migration).await;
+        run_session_migration(&state, &mut migration, usize::MAX).await;
         agent_gc(&state, 60 * 86_400_000).await;
         assert!(legacy.archived(&unclaimed).exists());
         assert!(!orphan.exists());
@@ -6986,7 +7062,7 @@ mod tests {
         drop(state);
 
         let (state, mut migration) = start_legacy(&legacy.home).await;
-        run_session_migration(&state, &mut migration).await;
+        run_session_migration(&state, &mut migration, usize::MAX).await;
 
         legacy.assert_kept(&claimed, "ch_0000000a");
         assert!(legacy.archived(&sibling).exists());
@@ -7104,7 +7180,7 @@ mod tests {
         }
         let state = daemon_over(&home);
         let day = 86_400_000;
-        run_session_gc(&state, day, day).await;
+        run_session_gc(&state, day, day, usize::MAX).await;
         agent_gc(&state, 60 * day).await;
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -7207,7 +7283,7 @@ mod tests {
             .unwrap();
         }
         let state = daemon_over(home);
-        run_session_gc(&state, retention_ms, retention_ms).await;
+        run_session_gc(&state, retention_ms, retention_ms, usize::MAX).await;
         agent_gc(&state, if no_archive { 0 } else { 60 * day }).await;
     }
 
@@ -7318,7 +7394,7 @@ mod tests {
         let (state, mut migration) = start_legacy(&legacy.home).await;
         migration.as_mut().unwrap().panic_on_next_pass_for_test();
 
-        run_session_migration(&state, &mut migration).await;
+        run_session_migration(&state, &mut migration, usize::MAX).await;
 
         assert!(migration.is_some(), "migration abandoned: {}", legacy.log());
         assert!(
@@ -7327,7 +7403,7 @@ mod tests {
             legacy.log()
         );
         legacy.assert_kept(&file, "ch_0000000a");
-        run_session_migration(&state, &mut migration).await;
+        run_session_migration(&state, &mut migration, usize::MAX).await;
         assert!(legacy.archived(&file).exists());
     }
 

@@ -411,6 +411,8 @@ fn a_session_file_a_connected_pi_reported_outlives_the_archive_retention() {
     let _daemon = home.start_daemon();
     let mut cli = home.connect();
     cli.hello_cli();
+    // The startup sweeps are over once the first tick is armed.
+    home.wait_timer("gc", 10_000);
     let archive = home.path.join("agents/sessions");
     fs::create_dir_all(&archive).unwrap();
     let file = archive.join("2026_ch_0be70000.jsonl");
@@ -421,20 +423,19 @@ fn a_session_file_a_connected_pi_reported_outlives_the_archive_retention() {
         .unwrap()
         .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
         .unwrap();
-    // One whole GC tick: the timer is armed again only after the sweeps.
-    let tick = || {
-        home.advance("gc", 60_000);
-        home.wait_timer("gc", 60_000);
-    };
-    home.wait_timer("gc", 60_000);
-    // Written before the daemon's first sweep could see it would not do.
     let mut pi = home.connect();
     pi.request_ok(json!({
         "type": "hello", "client_kind": "extension", "session_id": "sess-open",
         "pi_pid": std::process::id(), "session_file": file,
         "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
     }));
-    tick();
+    // One whole GC tick: the next is armed only after the sweeps. The first
+    // comes early, the rest an interval apart.
+    let tick = |ms: u64| {
+        home.advance("gc", ms);
+        home.wait_timer("gc", 60_000);
+    };
+    tick(10_000);
     let status = cli.request_ok(json!({"type": "status"}));
     assert_eq!(status["sessions"][0]["connected"], json!(true), "{status}");
     assert!(file.exists(), "unlinked while its pi is connected");
@@ -448,7 +449,7 @@ fn a_session_file_a_connected_pi_reported_outlives_the_archive_retention() {
             .then_some(())
     });
     assert!(gone.is_some(), "disconnect was never recorded");
-    tick();
+    tick(60_000);
     assert!(!file.exists(), "expired and no longer open");
 }
 

@@ -2444,7 +2444,7 @@ fn g1c_legacy_child_sessions_move_on_the_gc_tick() {
         .path
         .join("agents/sessions/2026-01-01_ch_0000000a.jsonl");
 
-    home.advance_almost("gc", 60_000);
+    home.advance_almost("gc", 10_000);
     assert!(legacy.exists() && !moved.exists(), "moved before the tick");
     home.advance_past();
     assert!(
@@ -2492,7 +2492,7 @@ fn g1e_a_session_file_named_in_hello_is_not_migrated() {
         "pi_pid": std::process::id(), "session_file": files[0],
     }));
 
-    home.advance("gc", 60_000);
+    home.advance("gc", 10_000);
     // The other file moving shows the pass ran.
     assert!(poll_true(S(10), || !files[1].exists()), "no pass ran");
     home.settle();
@@ -3011,4 +3011,58 @@ fn active_status_keeps_a_disconnected_parent_of_a_warm_agent() {
         json!("sess-parent"),
         "{status}"
     );
+}
+
+/// An event log of a session with nothing else, untouched for two hours.
+#[cfg(unix)]
+fn stale_empty_session(home: &Home, sid: &str) -> std::path::PathBuf {
+    let dir = home.path.join("sessions").join(sid);
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = dir.join("events.jsonl");
+    std::fs::write(&events, "{}\n").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(7_200);
+    for path in [events, dir.clone()] {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    dir
+}
+
+/// Short pi invocations start and stop the daemon before any sweep is due.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_idles_out_before_its_first_sweep_sweeps_on_the_way() {
+    let home = Home::new("gc-short");
+    let stale = stale_empty_session(&home, "sess-stale");
+    let mut daemon = home.start_daemon();
+    let mut c = home.connect();
+    c.hello_cli();
+    drop(c);
+    home.advance("idle", 5_000);
+    let status = poll_until(S(10), || daemon.try_wait().unwrap());
+    assert!(status.is_some_and(|s| s.success()), "daemon did not exit");
+    assert!(!stale.exists(), "left for a daemon that never gets there");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_daemon_sweeps_soon_after_start_and_then_on_its_interval() {
+    let home = Home::new("gc-long");
+    let first = stale_empty_session(&home, "sess-first");
+    let _d = home.start_daemon();
+    let mut client = home.connect();
+    client.hello_cli();
+    home.advance_almost("gc", 10_000);
+    assert!(first.exists(), "swept before sessions could reconnect");
+    home.advance_past();
+    home.wait_timer("gc", 60_000);
+    assert!(!first.exists());
+    let second = stale_empty_session(&home, "sess-second");
+    home.advance_almost("gc", 60_000);
+    assert!(second.exists(), "swept before the interval");
+    home.advance_past();
+    home.wait_timer("gc", 60_000);
+    assert!(!second.exists());
 }
