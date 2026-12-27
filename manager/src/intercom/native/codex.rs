@@ -18,6 +18,7 @@ const CACHE_TTL: u64 = 20_000;
 const FULL_REFRESH: u64 = 60_000;
 const RECEIPT_TTL: u64 = 600_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
+// deferred: keeping a partial thread list at the page-count and time limits, as at the byte budget; both still fail the whole refresh | impact: a catalog that large or slow is never refreshed, so new `codex/<id>` targets resolve as unknown (all of them if no refresh ever succeeded) and the refresh retries every 5s | trigger: a Codex host with thousands of threads, or `codex/<id>` unknown while its app-server is up
 /// Pagination is observation-only but must terminate: a host returning
 /// endless unique cursors would otherwise stall sends indefinitely. Exhausted
 /// budgets fail as ownership/observation errors before any mutation, except

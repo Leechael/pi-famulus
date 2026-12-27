@@ -38,6 +38,7 @@ pub const MAX_PARKED_AGENTS: usize = 256;
 pub const MAX_PARKED_AGENTS_PER_SESSION: usize = 64;
 pub const MAX_FINISHED_AGENTS_PER_SESSION: usize = 200;
 pub const MAX_FINISHED_AGENTS_GLOBAL: usize = 1_000;
+// deferred: enforcing the finished-task caps (per session and global) at task exit; only the GC tick applies them | impact: records and output files can exceed the caps until the next tick | trigger: a burst of short tasks that grows memory or disk noticeably within one GC interval
 pub const MAX_FINISHED_TASKS_PER_SESSION: usize = 500;
 pub const MAX_FINISHED_TASKS_GLOBAL: usize = 2_000;
 /// Sweep cadence bounds: short retentions are honoured within a second,
@@ -54,6 +55,7 @@ pub fn retention_ms(home: &Path) -> Result<u64, String> {
     config_duration(home, "goneSessionRetention", DEFAULT_RETENTION_MS)
 }
 
+// deferred: scaling the per-agent (parked, finished) and empty-session retentions with a user-configured `goneSessionRetention`; a longer one raises none of them, a shorter one only caps the empty tier | impact: a user who keeps gone sessions for days still loses parked children after 24h and empty sessions after 5m unless each key is set | trigger: a report of history gone sooner than the configured retention
 /// `emptySessionRetention` from `<home>/config.json` (default 5m).
 /// Always clamped to at most `gone_retention` so setting `goneSessionRetention: "0s"`
 /// sweeps empty sessions immediately too.
@@ -206,6 +208,7 @@ pub fn empty_trash(home: &Path) {
     }
 }
 
+// deferred: looking for subagent records that still owe a completion wake (`wake_due`) before a session directory becomes removable, past retention or over a cap | impact: that wake and its result tail are lost with the directory | trigger: a report of a subagent completion that never woke its session
 /// Tiered session GC, scan only:
 /// - Empty gone sessions (no `tasks/` or `agents/` files) expire after
 ///   `empty_retention_ms` AND are capped at `max_empty` (oldest-first).
@@ -529,6 +532,7 @@ fn remove_session_agent_files(json_path: &Path) -> bool {
     fs::remove_file(json_path).is_ok()
 }
 
+// deferred: a count or byte cap on the subagent session archive, which has only a time limit (60d by default; owner 2026-12-28: watch it on the /famulus Storage page first) | impact: heavy subagent use can fill the disk within the retention | trigger: the Storage page shows the archive growing past what is acceptable
 /// Sweep expired cold subagent Pi session JSONL archives under
 /// `<home>/agents/sessions/` older than `retention_ms` (default 60d / 2 months).
 /// Never touches files listed in `keep_files` (currently warm/open/claimed).

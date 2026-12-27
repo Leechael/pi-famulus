@@ -187,6 +187,7 @@ impl Hosted {
         ids
     }
 
+    // deferred: counting the session files of control records that are on disk but not loaded into memory | impact: the archive sweep can delete such a file once it is past `subagentSessionRetention`, and resuming the child then starts an empty session | trigger: a short retention in real use, or a report of a resumed child with no history
     /// Session files still referenced by a control record. Any of these
     /// children can be resumed, so cold archive GC must keep them all.
     pub fn referenced_session_files(&self) -> HashSet<String> {
