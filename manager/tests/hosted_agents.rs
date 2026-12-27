@@ -862,3 +862,46 @@ fn a_child_reporting_its_own_file_does_not_block_its_next_start() {
     assert_eq!(reply["ok"], json!(true), "{reply}");
     assert_eq!(started_with(&log).len(), 2);
 }
+
+/// pi starts an empty conversation over a zero-length `--session` file, so
+/// one is as lost as a missing one.
+#[test]
+fn a_child_that_replied_is_not_started_on_an_empty_session_file() {
+    let home = Home::new("hosted-empty-r");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-empty");
+    let flags = ["--session-id", "ch_00000f66"];
+    let (reply, log) = spawn_with(&home, &mut conn, "ch_00000f66", "r", &flags);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": "ch_00000f66", "op": "prompt",
+        "text": "hi", "source": "parent",
+    }));
+    replied(&home, "ch_00000f66");
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000f66"}));
+    fs::write(home.path.join("ch_00000f66.jsonl"), "").unwrap();
+
+    let (reply, _) = spawn_with(&home, &mut conn, "ch_00000f66", "r", &flags);
+
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert_eq!(started_with(&log), [flags]);
+}
+
+#[test]
+fn a_child_that_never_replied_is_launched_again_over_an_empty_session_file() {
+    let home = Home::new("hosted-empty-n");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-empty");
+    let flags = ["--session-id", "ch_00000f77"];
+    let (reply, log) = spawn_with(&home, &mut conn, "ch_00000f77", "r", &flags);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000f77"}));
+    fs::write(home.path.join("ch_00000f77.jsonl"), "").unwrap();
+
+    let (reply, _) = spawn_with(&home, &mut conn, "ch_00000f77", "r", &flags);
+
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log), [flags, flags]);
+}

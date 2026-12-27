@@ -59,13 +59,19 @@ pub fn archive_dir(home: &Path) -> PathBuf {
     home.join("agents").join("sessions")
 }
 
+/// Whether `path` holds a conversation. pi starts an empty one over a
+/// zero-length file, so such a file is as good as missing.
+fn holds_session(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 /// Whether [`session_argv`] can open the recorded `session_file`.
 pub(super) fn session_exists(cwd: &str, archive: &Path, session_file: &str) -> bool {
     let path = Path::new(cwd).join(session_file);
-    path.exists()
+    holds_session(&path)
         || path
             .file_name()
-            .is_some_and(|name| archive.join(name).exists())
+            .is_some_and(|name| holds_session(&archive.join(name)))
 }
 
 /// A directory with the name pi gives a cwd's sessions.
@@ -161,7 +167,7 @@ pub fn session_argv(
         return Ok(argv);
     };
     let path = Path::new(cwd).join(wanted);
-    let file = if path.exists() {
+    let file = if holds_session(&path) {
         if recorded.is_none() {
             return Ok(argv);
         }
@@ -169,9 +175,9 @@ pub fn session_argv(
     } else {
         path.file_name()
             .map(|name| archive.join(name))
-            .filter(|moved| moved.exists())
+            .filter(|moved| holds_session(moved))
             .ok_or_else(|| {
-                format!("session file {wanted} is gone and not in the archive; not starting an empty session")
+                format!("session file {wanted} is gone or empty and not in the archive; not starting an empty session")
             })?
             .to_string_lossy()
             .into_owned()
