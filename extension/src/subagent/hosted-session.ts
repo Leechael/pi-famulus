@@ -17,6 +17,7 @@ import {
   ChildSessionEvent,
   ChildTokenUsage,
   CreateSessionFn,
+  RevivalPlan,
 } from "./types";
 
 export interface HostedSessionDeps extends PiRuntimeDeps {
@@ -196,19 +197,27 @@ function resumeFile(home: string, childId: string, known: string | undefined, lo
 }
 
 /**
- * The conversation a resume of this child would reopen: what the daemon says of
- * the child, and the usable session file, if any. Read-only.
+ * The one look at the evidence for reviving a child. A turn the daemon reports
+ * is noted at once: its control record can be evicted at any later time.
  */
-export async function resolveResume(
+export async function planRevival(
   client: ManagerClient | null,
   home: string,
   childId: string,
   lastFile: string | undefined,
   lookup: SessionLookup,
-): Promise<{ hosted: Record<string, unknown> | null; file: string | undefined }> {
-  const hosted = (await client?.hostedLookup({ sessionId: childId }).catch(() => null)) ?? null;
+  record: Pick<HostedSessionDeps, "hadConversation" | "noteConversation">,
+): Promise<RevivalPlan> {
+  const connected = await client?.ensureAvailable().catch(() => false);
+  const hosted = (connected ? await client!.hostedLookup({ sessionId: childId }).catch(() => null) : null) ?? null;
+  if (hosted?.had_turn === true) record.noteConversation?.(childId);
   const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile;
-  return { hosted, file: resumeFile(home, childId, known, lookup) };
+  const file = resumeFile(home, childId, known, lookup);
+  return {
+    hadTurn: hosted?.had_turn === true || (record.hadConversation?.(childId) ?? true),
+    file,
+    ...(file === undefined && hosted?.residency === "warm" ? { warm: hosted } : {}),
+  };
 }
 
 export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
@@ -268,22 +277,26 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     env.PI_FAMULUS_CHILD_NAME = req.name;
     // Also re-creates a child whose record the daemon evicted, which deletes
     // its prompt file along with it.
-    const spawn = async (lastFile?: string): Promise<Record<string, unknown>> => {
+    // `again` is set when the daemon no longer knows a child of this session.
+    const spawn = async (again?: { lastFile?: string; plan?: RevivalPlan }): Promise<Record<string, unknown>> => {
       let session = ["--session-dir", sessionDir, "--session-id", req.childId];
       let sessionFile: string | undefined;
       if (exists) {
-        const { hosted, file } = await resolveResume(
-          client, deps.getHome(), req.childId, lastFile ?? req.resume?.sessionFile, lookup,
+        const carried = again ? again.plan : req.resume?.plan;
+        const plan = carried ?? await planRevival(
+          client, deps.getHome(), req.childId, again?.lastFile ?? req.resume?.sessionFile, lookup, deps,
         );
-        if (hosted?.had_turn === true) deps.noteConversation?.(req.childId);
-        if (file) {
-          session = ["--session", file];
-          sessionFile = file;
-        } else if (hosted?.residency === "warm") {
+        const refuse = (reason: string) => new Error(`subagent ${req.childId} was not started: ${reason}`);
+        if (plan.file) {
+          if (!hasContent(plan.file)) throw refuse(`its session file ${plan.file} is gone or empty`);
+          session = ["--session", plan.file];
+          sessionFile = plan.file;
+        } else if (plan.warm) {
+          if (carried && again) throw refuse("the process the message was meant for is gone");
           // A process the daemon still runs needs watching, not starting.
           await client.agentWatch(req.childId);
-          return hosted;
-        } else if (deps.hadConversation?.(req.childId) ?? true) {
+          return plan.warm;
+        } else if (plan.hadTurn || (deps.hadConversation?.(req.childId) ?? true)) {
           // pi creates the file only once a conversation starts, so a child
           // that never answered keeps the launch arguments.
           throw new ConversationGoneError(req.childId);
@@ -319,6 +332,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
       onConversation: () => deps.noteConversation?.(req.childId),
     });
+    if (req.resume?.plan) session.carryRevival(req.resume.plan);
     return session;
   };
 }
@@ -352,11 +366,12 @@ class HostedRpcSession implements ChildSessionAdapter {
   /** Counts hosting reports, so a slow reply cannot overwrite a newer one. */
   private stateReports = 0;
   private recreating: Promise<void> | null = null;
+  private revival: RevivalPlan | undefined;
 
   constructor(
     private readonly client: ManagerClient,
     private readonly childId: string,
-    private readonly spawn: (lastFile?: string) => Promise<Record<string, unknown>>,
+    private readonly spawn: (again: { lastFile?: string; plan?: RevivalPlan }) => Promise<Record<string, unknown>>,
     init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; onConversation: () => void },
   ) {
     this.onConversation = init.onConversation;
@@ -373,6 +388,10 @@ class HostedRpcSession implements ChildSessionAdapter {
     };
     if (activity === "running") this.streaming = true;
     this.unsubscribe = this.client.onEvent((event) => this.onManagerEvent(event as ManagerEvent & Record<string, unknown>));
+  }
+
+  carryRevival(plan: RevivalPlan): void {
+    this.revival = plan;
   }
 
   hosting(): HostingView {
@@ -396,6 +415,8 @@ class HostedRpcSession implements ChildSessionAdapter {
     } catch (err) {
       this.finishTurn(turn);
       throw err;
+    } finally {
+      this.revival = undefined;
     }
     await turn.done;
   }
@@ -435,7 +456,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   private recreate(): Promise<void> {
     this.recreating ??= (async () => {
       try {
-        const spawned = await this.spawn(this.hostingView.sessionFile);
+        const spawned = await this.spawn({ lastFile: this.hostingView.sessionFile, plan: this.revival });
         this.stateReports++;
         this.lost = false;
         this.gone = false;

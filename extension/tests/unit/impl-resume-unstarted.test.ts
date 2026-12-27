@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { ManagerError } from "../../src/manager-client";
 import { agentRecordPath, headOf, writeAgentChildRecord } from "../../src/subagent/agent-records";
 import { hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until, writeSessionFile } from "./hosted-fakes";
 import "../../src/index";
@@ -314,4 +315,137 @@ describe("a call that is going to be rejected", () => {
       });
     },
   );
+});
+
+describe("one decision per revival, however the evidence changes before the spawn", () => {
+  function seed(sessionId: string, childId: string): void {
+    writeAgentChildRecord(home, {
+      v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name: "old", agent: "worker",
+      status: "interrupted", started_at: Date.now() - 2000, ended_at: Date.now() - 1000, prompt_head: "work",
+    });
+  }
+  const archive = () => join(home, "agents", "sessions");
+  const recordOf = (sessionId: string, childId: string) => JSON.parse(readFileSync(agentRecordPath(home, sessionId, childId), "utf8"));
+
+  /** The daemon's control record is there for one lookup of the child, then evicted. */
+  function answerOnce(ext: Extension, childId: string, record: Record<string, unknown>) {
+    let answers = 1;
+    return vi.spyOn(ext.manager, "hostedLookup").mockImplementation(async (query) =>
+      query.sessionId === childId && answers-- > 0 ? record : null);
+  }
+
+  /** `file` disappears after the resume is decided, before the child is spawned. */
+  function removeBeforeSpawn(ext: Extension, file: string): void {
+    vi.spyOn(ext.manager, "requireHostedProtocol").mockImplementationOnce(() => rmSync(file));
+  }
+
+  const message = async (ext: Extension, to: string) =>
+    textOf(await ext.pi.tool("agent_message").execute("call", { action: "send", to, message: "again" }, undefined, undefined, ext.ctx));
+
+  const VIA = [
+    ["resume", async (ext: Extension, childId: string) => {
+      await ext.run({ action: "resume", child_id: childId, message: "again" });
+    }],
+    ["agent_message", async (ext: Extension, childId: string) => {
+      const reply = await message(ext, childId);
+      if (!reply.includes("started a new turn")) throw new Error(reply);
+    }],
+  ] as const;
+
+  it.each(VIA.map(([via, revive], n) => [via, `ch_0000a00${n}`, revive] as const))(
+    "%s refuses a child whose turn only the first lookup reported",
+    async (via, childId, revive) => {
+      const sid = `sess-evicted-${via}`;
+      seed(sid, childId);
+      await withExtension(sid, async (ext) => {
+        answerOnce(ext, childId, { residency: "parked", activity: "idle", had_turn: true });
+        await expect(revive(ext, childId)).rejects.toThrow(/conversation is gone/);
+        expect(ext.manager.spawns).toEqual([]);
+        expect(prompts(ext)).toEqual([]);
+        expect(recordOf(sid, childId).had_turn).toBe(true);
+      });
+    },
+  );
+
+  it.each(VIA.map(([via, revive], n) => [via, `ch_0000a01${n}`, revive] as const))(
+    "%s fails when the session file it was decided on disappears",
+    async (via, childId, revive) => {
+      const sid = `sess-vanished-${via}`;
+      seed(sid, childId);
+      const file = writeSessionFile(archive(), childId, home);
+      await withExtension(sid, async (ext) => {
+        removeBeforeSpawn(ext, file);
+        await expect(revive(ext, childId)).rejects.toThrow(/session file .* is gone or empty/);
+        expect(ext.manager.spawns).toEqual([]);
+        expect(prompts(ext)).toEqual([]);
+      });
+    },
+  );
+
+  it("fails the turn when the file disappears before a held child is re-created", async () => {
+    const sid = "sess-vanished-held";
+    await withExtension(sid, async (ext) => {
+      const childId = await ext.spawnChild("work");
+      await ext.run({ action: "interrupt", child_id: childId });
+      await until(() => recordOf(sid, childId).status === "interrupted", "the interrupt");
+      const [name] = readdirSync(archive()).filter((entry) => entry.endsWith(`_${childId}.jsonl`));
+      ext.manager.spawns.length = 0;
+      ext.manager.inputs.length = 0;
+      vi.spyOn(ext.manager, "agentInput").mockImplementationOnce(async () => {
+        rmSync(join(archive(), name!));
+        throw new ManagerError("E_NOT_FOUND", "unknown child");
+      });
+      await ext.run({ action: "resume", child_id: childId, message: "again" });
+      await until(() => recordOf(sid, childId).status === "failed", "the refused turn");
+      expect(recordOf(sid, childId).error).toMatch(/session file .* is gone or empty/);
+      expect(ext.manager.spawns).toEqual([]);
+      expect(prompts(ext)).toEqual([]);
+    });
+  });
+
+  it("fails the turn when the warm process it was decided on is gone", async () => {
+    const sid = "sess-warm-gone";
+    const childId = "ch_0000a040";
+    seed(sid, childId);
+    await withExtension(sid, async (ext) => {
+      answerOnce(ext, childId, { residency: "warm", activity: "idle", had_turn: true });
+      vi.spyOn(ext.manager, "agentInput").mockRejectedValueOnce(new ManagerError("E_NOT_FOUND", "unknown child"));
+      await ext.run({ action: "resume", child_id: childId, message: "again" });
+      await until(() => recordOf(sid, childId).status === "failed", "the refused turn");
+      expect(recordOf(sid, childId).error).toMatch(/process the message was meant for is gone/);
+      expect(ext.manager.spawns).toEqual([]);
+      expect(prompts(ext)).toEqual([]);
+    });
+  });
+
+  it("resumes on the file the daemon named, though its record is evicted before the spawn", async () => {
+    const childId = "ch_0000a020";
+    seed("sess-record-evicted", childId);
+    const file = writeSessionFile(join(home, "moved"), childId, "/elsewhere");
+    await withExtension("sess-record-evicted", async (ext) => {
+      answerOnce(ext, childId, { residency: "parked", activity: "idle", session_file: file });
+      await resumed(ext, childId, "again");
+      expect(ext.manager.spawns).toHaveLength(1);
+      const argv = ext.manager.spawns[0]!.argv;
+      expect(argv[argv.indexOf("--session") + 1]).toBe(file);
+      expect(argv).not.toContain("--session-id");
+    });
+  });
+
+  it.each([
+    ["no file", "ch_0000a030", undefined, "--session-id", "work\n\nagain"],
+    ["a zero-byte file", "ch_0000a031", "", "--session-id", "work\n\nagain"],
+    ["a session file", "ch_0000a032", `${JSON.stringify({ type: "session", cwd: home })}\n`, "--session", "again"],
+  ])("spawns a child with %s as before", async (_what, childId, content, flag, expected) => {
+    seed(`sess-mode-${childId}`, childId);
+    if (content !== undefined) {
+      mkdirSync(archive(), { recursive: true });
+      writeFileSync(join(archive(), `2026-01-01_${childId}.jsonl`), content);
+    }
+    await withExtension(`sess-mode-${childId}`, async (ext) => {
+      await resumed(ext, childId, expected);
+      expect(ext.manager.spawns).toHaveLength(1);
+      expect(ext.manager.spawns[0]!.argv).toContain(flag);
+    });
+  });
 });

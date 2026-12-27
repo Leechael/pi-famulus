@@ -3,12 +3,13 @@
  * re-creating it first when it has no live session.
  */
 import type { RunRecord, SubagentRegistry } from "./registry";
-import { ConversationGoneError } from "./types";
+import { ConversationGoneError, type RevivalPlan } from "./types";
 import { resumePrompt, type ResumeSources } from "./unstarted";
 
 export interface RestartDeps extends Omit<ResumeSources, "heldTask"> {
   registry: SubagentRegistry;
-  recoverChild?: (childId: string) => Promise<unknown>;
+  planRevival?: (childId: string) => Promise<RevivalPlan | undefined>;
+  recoverChild?: (childId: string, plan?: RevivalPlan) => Promise<unknown>;
 }
 
 /**
@@ -17,7 +18,7 @@ export interface RestartDeps extends Omit<ResumeSources, "heldTask"> {
  * started, for a child that must not be started.
  */
 export async function reviveChild(
-  { registry, recoverChild, ...sources }: RestartDeps,
+  { registry, planRevival, recoverChild, resolveAgent }: RestartDeps,
   run: RunRecord,
   childId: string,
   message: string,
@@ -28,11 +29,13 @@ export async function reviveChild(
   const restarted = !queued && !registry.live(childId);
   if (restarted && child.conversationGone) throw new ConversationGoneError(childId);
   const ended = child.status !== "running" && child.status !== "pending";
-  // Composed before recovery: attaching may create the child's session file,
-  // and a child whose task is lost must not be started at all.
+  // Decided and composed before recovery: attaching may create the child's
+  // session file, and a child whose task is lost must not be started at all.
+  const plan = restarted || ended ? await planRevival?.(childId) : undefined;
   const prompt = restarted || ended
-    ? await resumePrompt({ ...sources, heldTask: (id) => registry.taskOf(id) }, child, message)
+    ? resumePrompt({ resolveAgent, heldTask: (id) => registry.taskOf(id) }, child, message, plan)
     : undefined;
-  if (restarted) await recoverChild?.(childId);
+  if (restarted) await recoverChild?.(childId, plan);
+  else if (plan) registry.carryRevival(childId, plan);
   return { prompt, restarted };
 }

@@ -69,13 +69,12 @@ import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operat
 import { pruneTaskMeta } from "./task-meta";
 import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "./work-index";
 import { fileURLToPath } from "node:url";
-import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
+import { AGENT_WORK_KINDS, type AgentWorkKind, type RevivalPlan } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
-import { childSessionExists, createHostedSessionFn, resolveResume } from "./subagent/hosted-session";
+import { childSessionExists, createHostedSessionFn, planRevival } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
 import { resolveTarget } from "./subagent/resolve";
 import { reviveChild } from "./subagent/restart";
-import type { UnstartedChild } from "./subagent/unstarted";
 import { HerdrStatusReporter } from "./herdr-status";
 import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
@@ -993,14 +992,21 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     envDir: process.env.PI_CODING_AGENT_SESSION_DIR,
     trusted: ctx?.isProjectTrusted() ?? false,
   });
-  /** A child with no answer on record and no file to reopen has no memory of its task. */
-  const unstartedChild = async (childId: string): Promise<UnstartedChild | undefined> => {
+  /** What reviving a recorded child will do; its `prompt_head` is its task. */
+  const planRecordedRevival = async (childId: string): Promise<RevivalPlan | undefined> => {
     const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
-    if (!rec || hadConversation(rec)) return undefined;
-    const { hosted, file } = await resolveResume(client, home, childId, rec.session_file, sessionLookup());
-    if (file || hosted?.had_turn === true) return undefined;
-    const task = wholePrompt(rec.prompt_head);
-    return task === undefined ? {} : { task };
+    if (!rec) return undefined;
+    const plan = await planRevival(client, home, childId, rec.session_file, sessionLookup(), {
+      hadConversation: () => hadConversation(rec),
+      noteConversation: () => {
+        try {
+          noteAgentConversation(home, rec.session_id, childId);
+        } catch (err) {
+          recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: childId, run_id: rec.run_id });
+        }
+      },
+    });
+    return { ...plan, task: wholePrompt(rec.prompt_head) };
   };
   const recordSources = {
     recordedChildrenNamed: (name: string) => {
@@ -1023,7 +1029,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       return records.length ? runRecordOf(runId, records) : undefined;
     },
   };
-  const recoverChild = async (childId: string) => {
+  const recoverChild = async (childId: string, plan?: RevivalPlan) => {
     const registry = subagentRegistry;
     if (!registry) return undefined;
     const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
@@ -1054,7 +1060,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       agent,
       timeoutMs: subagentConfig.timeoutMs,
       depth: 1,
-      resume: { sessionFile: rec.session_file },
+      resume: { sessionFile: rec.session_file, plan },
       ...(workKind ? { workKind } : {}),
     });
     return registry.get(rec.run_id);
@@ -1069,7 +1075,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       const found = resolveTarget({ held: () => registry.list(), ...recordSources }, { childId });
       if (!found) return message;
       const revived = await reviveChild(
-        { registry, recoverChild, unstartedChild, resolveAgent: resolveChildAgent },
+        { registry, recoverChild, planRevival: planRecordedRevival, resolveAgent: resolveChildAgent },
         found.run,
         childId,
         message,
@@ -1128,7 +1134,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         watchResume = watch;
       },
       resolveAgent: resolveChildAgent,
-      unstartedChild,
+      planRevival: planRecordedRevival,
       ...recordSources,
       recoverChild,
       listModels: () => {

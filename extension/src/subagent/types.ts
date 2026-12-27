@@ -88,7 +88,21 @@ export interface ChildRunRequest {
    * Present when the child already exists: its own session file is reopened,
    * never a new one. `sessionFile` is the last one it was known to use.
    */
-  resume?: { sessionFile?: string };
+  resume?: { sessionFile?: string; plan?: RevivalPlan };
+}
+
+/**
+ * What one revival found, deciding both the prompt and the spawn: reopen
+ * `file`, else reach the `warm` process, else refuse a child that had a turn,
+ * else launch anew with its `task`.
+ */
+export interface RevivalPlan {
+  hadTurn: boolean;
+  file?: string;
+  /** The daemon's record of a process it still runs, when there is no file. */
+  warm?: Record<string, unknown>;
+  /** The child's recorded task, when the record holds all of it. */
+  task?: string;
 }
 
 /** A resume found no session file: starting one would lose the child's memory unnoticed. */
@@ -139,6 +153,8 @@ export interface ChildHandle {
   hasSession?(): boolean;
   /** terminal -> continue running; opts.timeoutMs is the new turn's soft budget (default: spawn budget). */
   resume(message: string, opts?: { timeoutMs?: number }): Promise<void>;
+  /** Hold the next turn to the plan its prompt was composed from. */
+  carryRevival?(plan: RevivalPlan): void;
   /**
    * running -> soft deadline = now + timeoutMs (default: spawn budget);
    * otherwise throws. Returns the new deadline and the unmoved hard ceiling.
@@ -181,6 +197,8 @@ export interface ChildSessionAdapter {
   /** Effective thinking level passed to createAgentSession, after model fallbacks. */
   readonly effectiveThinkingLevel?: string;
   prompt(text: string): Promise<void>;
+  /** Any re-creation up to the next prompt's delivery follows `plan`. */
+  carryRevival?(plan: RevivalPlan): void;
   steer(text: string): Promise<void>;
   followUp(text: string): Promise<void>;
   abort(): Promise<void>;

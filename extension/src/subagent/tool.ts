@@ -29,8 +29,8 @@ import { isSelfContained, runChain, runTasks, validateChainSteps } from "./pool"
 import type { RunRecord, SubagentRegistry } from "./registry";
 import { resolveTarget } from "./resolve";
 import { reviveChild } from "./restart";
-import { buildPrompt, type UnstartedChild } from "./unstarted";
-import { type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest } from "./types";
+import { buildPrompt } from "./unstarted";
+import { type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest, type RevivalPlan } from "./types";
 
 
 /** Overall result text cap (§4.6: truncateTail 512 lines / 48KB). */
@@ -139,11 +139,11 @@ export interface SubagentToolDeps {
   /** Receives the watcher for turns started by agent_message send. */
   registerResumeWatch?: (watch: (childId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
-  recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
+  recoverChild?: (childId: string, plan?: RevivalPlan) => Promise<RunRecord | undefined>;
   /** Ids of this session's recorded children called `name`; none for a child id. */
   recordedChildrenNamed?: (name: string) => string[];
   /** Set for a child that never had a conversation; no side effects. */
-  unstartedChild?: (childId: string) => Promise<UnstartedChild | undefined>;
+  planRevival?: (childId: string) => Promise<RevivalPlan | undefined>;
   /** The disk record's view of a child this session no longer holds; no side effects. */
   readChildRecord?: (childId: string) => RunRecord | undefined;
   /** The same for a run id. */
@@ -649,7 +649,7 @@ export function createSubagentTool(
       const childId = named ?? soleTarget(action, record);
       if (childId !== undefined && record.children.some((c) => c.childId === childId)) {
         const revived = await reviveChild(
-          { registry, recoverChild: deps.recoverChild, unstartedChild: deps.unstartedChild, resolveAgent },
+          { registry, recoverChild: deps.recoverChild, planRevival: deps.planRevival, resolveAgent },
           record,
           childId,
           message,

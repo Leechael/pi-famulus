@@ -51,6 +51,7 @@ import type {
   ChildWallUsage,
   CreateSessionFn,
   DisposableChildHandle,
+  RevivalPlan,
 } from "./types";
 
 /** Inactivity abort. Paused while a tool is executing or a need_decision is pending. */
@@ -313,6 +314,10 @@ class InProcessChildHandle implements DisposableChildHandle {
 
   conversationGone(): boolean {
     return this.session?.conversationGone?.() ?? false;
+  }
+
+  carryRevival(plan: RevivalPlan): void {
+    this.session?.carryRevival?.(plan);
   }
 
   resolvedModel(): string | undefined {

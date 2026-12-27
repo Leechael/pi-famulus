@@ -30,6 +30,7 @@ import type {
   ChildTokenUsage,
   ChildWallUsage,
   DisposableChildHandle,
+  RevivalPlan,
 } from "./types";
 import type { PriorChildState } from "./stored-run";
 import { ConversationGoneError } from "./types";
@@ -428,6 +429,11 @@ export class SubagentRegistry implements RunRegistry {
     this.children.set(child.childId, child);
     if (!info.live) this.recomputeRunStatus(run);
     this.emit(run);
+  }
+
+  /** Hold a held child's next turn to the plan its prompt was composed from. */
+  carryRevival(childId: string, plan: RevivalPlan): void {
+    this.children.get(childId)?.handle?.carryRevival?.(plan);
   }
 
   /** Bind a live hosted session to an adopted child without sending its first prompt. */
