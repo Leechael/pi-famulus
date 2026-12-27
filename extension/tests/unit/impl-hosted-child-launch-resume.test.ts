@@ -359,3 +359,97 @@ describe("a session file with nothing in it", () => {
     }
   });
 });
+
+/** A record a parent that went away left running. */
+function seedRunning(sessionId: string, childId: string): void {
+  writeAgentChildRecord(home, {
+    v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name: childId, agent: "worker",
+    status: "running", started_at: Date.now() - 2000, prompt_head: "work",
+  });
+}
+
+describe("a turn the daemon saw while the parent was away", () => {
+  it("is not resumed blank after the daemon and the file are gone", async () => {
+    const sid = "sess-had-turn-away";
+    const childId = "ch_0000f004";
+    seedRunning(sid, childId);
+    // The only reply was a tool call, so there is no last text to go by.
+    hostedFakeState().lookups.set(childId, { residency: "parked", activity: "idle", last_settle: "aborted", had_turn: true });
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home, reason: "resume" });
+    try {
+      await until(() => recordOf(sid, childId).status !== "running", "the adoption");
+      expect(recordOf(sid, childId).had_turn).toBe(true);
+      hostedFakeState().lookups.clear();
+      await expectGone(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("is kept from a child adopted while still running", async () => {
+    const sid = "sess-had-turn-live";
+    const childId = "ch_0000f005";
+    seedRunning(sid, childId);
+    hostedFakeState().lookups.set(childId, { residency: "warm", activity: "running", had_turn: true });
+    let ext = await startHostedExtension({ sessionId: sid, cwd: home, reason: "resume" });
+    try {
+      await until(() => recordOf(sid, childId).had_turn === true, "the persisted turn");
+      await interrupt(ext, sid, childId);
+      hostedFakeState().lookups.clear();
+      ext = await restart(ext, sid);
+      await expectGone(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("is kept when the daemon restarts under a parent holding the child", async () => {
+    const sid = "sess-had-turn-reconnect";
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      hostedFakeState().lookups.set(childId, { residency: "parked", activity: "idle", had_turn: true });
+      ext.manager.fireReconnect();
+      await until(() => recordOf(sid, childId).had_turn === true, "the persisted turn");
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("is learned from the lookup a resume makes, which then spawns nothing", async () => {
+    const sid = "sess-had-turn-resume";
+    const childId = "ch_0000f006";
+    writeAgentChildRecord(home, {
+      v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sid, name: "quiet", agent: "worker",
+      status: "interrupted", started_at: Date.now() - 2000, ended_at: Date.now() - 1000, prompt_head: "work",
+    });
+    hostedFakeState().lookups.set(childId, { residency: "parked", activity: "idle", had_turn: true });
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home, reason: "resume" });
+    try {
+      await expectGone(ext, sid, childId);
+      expect(recordOf(sid, childId).had_turn).toBe(true);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it.each([
+    ["reports no turn", { had_turn: false }],
+    ["is too old to report turns", {}],
+  ])("leaves a child to be launched again when the daemon %s", async (label, reported) => {
+    const sid = `sess-no-turn-${label.replace(/\W+/g, "-")}`;
+    const childId = "had_turn" in reported ? "ch_0000f007" : "ch_0000f008";
+    seedRunning(sid, childId);
+    hostedFakeState().lookups.set(childId, { residency: "parked", activity: "idle", last_settle: "aborted", ...reported });
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home, reason: "resume" });
+    try {
+      await until(() => recordOf(sid, childId).status !== "running", "the adoption");
+      expect(recordOf(sid, childId).had_turn).toBeUndefined();
+      hostedFakeState().lookups.clear();
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await expectRelaunch(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});

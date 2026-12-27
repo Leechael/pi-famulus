@@ -420,6 +420,21 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     return (typeof labeled === "string" && labeled.trim()) || task.command || task.task_id;
   };
   /**
+   * The daemon's view of a recorded child. A turn it saw is put on the record
+   * at once: the control record that holds it can be evicted at any later time.
+   */
+  const lookupRecordedChild = async (manager: ManagerClient, rec: AgentChildRecord) => {
+    const found = await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
+    if (found?.had_turn === true) {
+      try {
+        noteAgentConversation(home, rec.session_id, rec.child_id);
+      } catch (err) {
+        recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });
+      }
+    }
+    return found;
+  };
+  /**
    * A running disk record whose hosted process is gone: interrupt the live
    * handle when this process still holds it (daemon crash), otherwise
    * write the record. Warm children stay for resume.
@@ -440,8 +455,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       if (handle?.status() === "pending") continue;
       let live = false;
       if (manager?.isAvailable() && manager.protocolLevel() >= 6) {
-        const found =
-          await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
+        const found = await lookupRecordedChild(manager, rec);
         if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return [];
         live = Boolean(found && (found.residency === "warm" || found.activity === "running" || found.activity === "starting"));
       }
@@ -1138,7 +1152,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           replayFromRecord(childStatus, rec.result_tail ?? "", rec.error);
           continue;
         }
-        const found = await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
+        const found = await lookupRecordedChild(manager, rec);
         if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
         // Output produced while no parent was watching.
         if (found?.last_text) noteAgentConversation(home, rec.session_id, rec.child_id);

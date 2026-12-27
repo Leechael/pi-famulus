@@ -257,6 +257,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       let sessionFile: string | undefined;
       if (exists) {
         const hosted = await client.hostedLookup({ sessionId: req.childId }).catch(() => null);
+        if (hosted?.had_turn === true) deps.noteConversation?.(req.childId);
         const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile ?? req.resume?.sessionFile;
         const file = resumeFile(deps.getHome(), req.childId, known, lookup);
         if (file) {
