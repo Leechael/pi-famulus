@@ -306,6 +306,10 @@ class InProcessChildHandle implements DisposableChildHandle {
     return this.lastEvent;
   }
 
+  resumable(): boolean {
+    return this.session?.resumable?.() ?? true;
+  }
+
   resolvedModel(): string | undefined {
     return this.resolvedModel_ ?? this.session?.resolvedModel;
   }

@@ -598,7 +598,7 @@ export function createSubagentTool(
         const head = `${run.runId} [${run.kind}] ${run.status} — ${run.children.length} children (${summary}), created ${ago} ago`;
         const kids = run.children.map((c) => {
           const idle = c.status === "completed" || c.status === "failed" || c.status === "interrupted";
-          const label = idle ? "idle (resumable by name or child_id)" : c.status;
+          const label = !idle ? c.status : c.resumable === false ? `${c.status} (not resumable)` : "idle (resumable by name or child_id)";
           return `  ${c.name} (${c.childId}): ${label}`;
         });
         return [head, ...kids];
@@ -640,7 +640,11 @@ export function createSubagentTool(
       const lines = record.children.map((child) => {
         const elapsed = formatDurationMs((child.endedAt ?? now) - child.startedAt);
         const idle = child.status === "completed" || child.status === "failed" || child.status === "interrupted";
-        const shown = idle ? `${child.status}, idle (resumable by name or child_id)` : child.status;
+        const shown = !idle
+          ? child.status
+          : child.resumable === false
+            ? `${child.status}, not resumable`
+            : `${child.status}, idle (resumable by name or child_id)`;
         let line = `${child.name} (${child.childId}): ${shown}, ${elapsed} elapsed`;
         if (child.model) line += `, model ${child.model}`;
         if (child.status === "running" || child.status === "pending") {

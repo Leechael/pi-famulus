@@ -144,6 +144,8 @@ export interface ChildHandle {
   wallUsage(): ChildWallUsage;
   /** Hosted-process view, when this child runs as `pi --mode rpc`. */
   hosting?(): { residency?: string; driver?: string; cacheExpiresAt?: number; sessionFile?: string; sessionId?: string } | undefined;
+  /** False once the child's session is known to be unrecoverable. */
+  resumable?(): boolean;
 }
 
 /**
@@ -174,6 +176,8 @@ export interface ChildSessionAdapter {
   getActiveToolNames?(): string[];
   getSystemPrompt?(): string;
   isStreaming(): boolean;
+  /** False once the session cannot be brought back for another turn. */
+  resumable?(): boolean;
   /** Current queued steering drain mode, when supported by the runtime. */
   getSteeringMode?(): "all" | "one-at-a-time";
   subscribe(listener: (event: ChildSessionEvent) => void): () => void;

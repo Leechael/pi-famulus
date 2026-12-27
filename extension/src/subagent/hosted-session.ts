@@ -75,14 +75,11 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       model.thinkingOverride ?? req.agent.thinking ?? deps.getParentThinkingLevel() ?? "off";
     const cwd = deps.getCwd();
     const promptPath = join(deps.getHome(), "agents", "prompts");
-    mkdirSync(promptPath, { recursive: true });
     const promptFile = join(promptPath, `${req.childId}.md`);
-    writeFileSync(promptFile, req.agent.systemPrompt);
     // Keep subagent Pi session JSONLs in a dedicated directory under famulus
     // home (governed by `subagentSessionRetention`, default 60d) so ephemeral
     // subagents never pollute the user's `~/.pi/agent/sessions/` or `pi -r`.
     const sessionDir = join(deps.getHome(), "agents", "sessions");
-    mkdirSync(sessionDir, { recursive: true });
     const inherited = parentResourceArgs();
     const extensionPaths = inherited.filter((_, i) => inherited[i - 1] === "-e");
     const alreadyLoadsUs = extensionPaths.some((path) => path === deps.extensionEntry);
@@ -111,17 +108,26 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     if (req.agent.tools) env.PI_FAMULUS_CHILD_TOOLS = hostedChildTools(req.agent.tools).join(",");
     env.PI_FAMULUS_CHILD_RUN = req.runId;
     env.PI_FAMULUS_CHILD_NAME = req.name;
-    const spawned = await client.agentSpawn({
-      childId: req.childId,
-      runId: req.runId,
-      name: req.name,
-      argv,
-      cwd,
-      env,
-    });
+    // Also re-creates a child whose record the daemon evicted, which deletes
+    // its prompt file along with it.
+    const spawn = async () => {
+      mkdirSync(promptPath, { recursive: true });
+      writeFileSync(promptFile, req.agent.systemPrompt);
+      mkdirSync(sessionDir, { recursive: true });
+      const spawned = await client.agentSpawn({
+        childId: req.childId,
+        runId: req.runId,
+        name: req.name,
+        argv,
+        cwd,
+        env,
+      });
+      await client.agentWatch(req.childId);
+      return spawned;
+    };
+    const spawned = await spawn();
     const warning = model.warning;
-    await client.agentWatch(req.childId);
-    const session = new HostedRpcSession(client, req.childId, {
+    const session = new HostedRpcSession(client, req.childId, spawn, {
       warning,
       resolvedModel: model.model ? `${model.model.provider}/${model.model.id}` : undefined,
       effectiveThinkingLevel: typeof thinking === "string" ? thinking : undefined,
@@ -131,6 +137,11 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     });
     return session;
   };
+}
+
+function isUnknownChild(err: unknown): boolean {
+  const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+  return code === "E_NOT_FOUND" && message === "unknown child";
 }
 
 class HostedRpcSession implements ChildSessionAdapter {
@@ -149,10 +160,14 @@ class HostedRpcSession implements ChildSessionAdapter {
   private activeTurn: ActiveTurn | null = null;
   private hostingView: HostingView;
   private disposed = false;
+  /** Re-creating an evicted child failed; cleared when a later attempt works. */
+  private lost = false;
+  private recreating: Promise<void> | null = null;
 
   constructor(
     private readonly client: ManagerClient,
     private readonly childId: string,
+    private readonly spawn: () => Promise<Record<string, unknown>>,
     init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string },
   ) {
     this.warning = init.warning;
@@ -185,12 +200,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (this.activeTurn) this.finishTurn(this.activeTurn);
     const turn = this.beginTurn(joinedRun);
     try {
-      const response = await this.client.agentInput(
-        this.childId,
-        joinedRun ? "prompt_steer" : "prompt",
-        text,
-        "parent",
-      );
+      const response = await this.input(joinedRun ? "prompt_steer" : "prompt", text, () => this.activeTurn === turn);
       this.acceptPrompt(turn, response);
     } catch (err) {
       this.finishTurn(turn);
@@ -200,11 +210,55 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async steer(text: string): Promise<void> {
-    await this.client.agentInput(this.childId, "prompt_steer", text, "parent");
+    await this.input("prompt_steer", text);
   }
 
   async followUp(text: string): Promise<void> {
-    await this.client.agentInput(this.childId, "prompt_follow", text, "parent");
+    await this.input("prompt_follow", text);
+  }
+
+  resumable(): boolean {
+    return !this.lost;
+  }
+
+  /**
+   * Send input, re-creating a child the daemon no longer knows (it drops old
+   * parked records without a notice). One re-creation and one retry.
+   */
+  private async input(op: "prompt" | "prompt_steer" | "prompt_follow", text: string, stillWanted = () => true): Promise<Record<string, unknown>> {
+    const send = () => this.client.agentInput(this.childId, op, text, "parent");
+    try {
+      return await send();
+    } catch (err) {
+      if (!isUnknownChild(err)) throw err;
+    }
+    await this.recreate();
+    if (this.disposed || !stillWanted()) throw new Error(`subagent ${this.childId} turn ended while it was being re-created`);
+    return await send();
+  }
+
+  private recreate(): Promise<void> {
+    this.recreating ??= (async () => {
+      try {
+        const spawned = await this.spawn();
+        this.lost = false;
+        this.streaming = false;
+        this.hostingView = {
+          ...this.hostingView,
+          residency: "warm",
+          activity: typeof spawned.activity === "string" ? spawned.activity : "starting",
+          ...(typeof spawned.session_file === "string" ? { sessionFile: spawned.session_file } : {}),
+        };
+      } catch (err) {
+        this.lost = true;
+        this.hostingView.residency = "none";
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(`subagent ${this.childId} cannot be resumed: the daemon no longer holds it and re-creating it failed: ${reason}`);
+      } finally {
+        this.recreating = null;
+      }
+    })();
+    return this.recreating;
   }
 
   async abort(): Promise<void> {
@@ -220,7 +274,14 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async park(): Promise<void> {
-    await this.client.agentPark(this.childId);
+    try {
+      await this.client.agentPark(this.childId);
+    } catch (err) {
+      if (!isUnknownChild(err)) throw err;
+      // Evicted: there is no process to park. The next input re-creates it.
+      this.hostingView.residency = "none";
+      return;
+    }
     this.hostingView.residency = "parked";
   }
 

@@ -52,6 +52,8 @@ export interface RunRecord {
     queueMs?: number;
     model?: string;
     status: ChildStatus;
+    /** Set to false once the child's session cannot be brought back. */
+    resumable?: boolean;
     /** User-authored prompt (after chain interpolation), without injected preamble. */
     prompt?: string;
     /** Agent-authored instructions prepended to the task prompt. */
@@ -887,6 +889,7 @@ function snapshot(run: InternalRun, now: number): RunRecord {
       ...(c.queueMs !== undefined ? { queueMs: c.queueMs } : {}),
       ...(c.model !== undefined ? { model: c.model } : {}),
       status: c.status,
+      ...(c.handle?.resumable?.() === false ? { resumable: false } : {}),
       ...(c.prompt !== undefined ? { prompt: c.prompt } : {}),
       ...(c.preamble !== undefined ? { preamble: c.preamble } : {}),
       result: c.result,
