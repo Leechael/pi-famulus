@@ -277,12 +277,12 @@ impl Native {
             .for_each_concurrent(None, alias::retire)
             .await;
     }
-    /// Whether [`Native::list`] is known to be missing sessions.
-    pub fn partial(&self) -> bool {
-        let codex = self.codex.lock().unwrap().clone();
-        codex.is_some_and(|codex| codex.partial())
-    }
     pub async fn list(&self) -> Vec<Value> {
+        self.snapshot().await.0
+    }
+    /// [`Native::list`], and whether it is known to be missing sessions.
+    pub async fn snapshot(&self) -> (Vec<Value>, bool) {
+        let mut partial = false;
         let mut rows = self
             .rows
             .lock()
@@ -293,13 +293,15 @@ impl Native {
             .collect::<Vec<_>>();
         let codex = self.codex.lock().unwrap().clone();
         if let Some(codex) = codex {
-            rows.extend(codex.list());
+            let (threads, missing) = codex.snapshot();
+            rows.extend(threads);
+            partial = missing;
         }
         let desktop = self.desktop.lock().unwrap().clone();
         if let Some(desktop) = desktop {
             rows.extend(desktop.list());
         }
-        rows
+        (rows, partial)
     }
     fn peer_message(&self, target: &str, origin: &str, body: &str) -> String {
         let owner = self.owner.lock().unwrap().upgrade();

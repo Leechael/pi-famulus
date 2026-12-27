@@ -1118,6 +1118,14 @@ impl Runtime {
         &self,
         machine: Option<&str>,
     ) -> (Vec<Value>, HashMap<(String, String), link::LinkId>) {
+        let (rows, routes, _) = self.directory_snapshot(machine).await;
+        (rows, routes)
+    }
+    /// The third value: the rows are known not to be every session.
+    async fn directory_snapshot(
+        &self,
+        machine: Option<&str>,
+    ) -> (Vec<Value>, HashMap<(String, String), link::LinkId>, bool) {
         let (mut rows, routed): (Vec<Value>, Vec<(link::LinkId, Value)>) = {
             let s = self.state.lock().unwrap();
             (
@@ -1143,7 +1151,8 @@ impl Runtime {
                 .or_insert(link_id);
             remote.push(row);
         }
-        rows.extend(self.native.list().await);
+        let (native, partial) = self.native.snapshot().await;
+        rows.extend(native);
         herdr::overlay(self, &mut rows).await;
         for ep in &self.cfg.endpoints {
             let id = format!("webhook/{}", ep.name);
@@ -1177,12 +1186,16 @@ impl Runtime {
             a["id"] == b["id"] && str_field(a, "machine_id") == str_field(b, "machine_id")
         });
         let routes = accepted_routes(&rows, &candidate_routes, &self.machine);
-        (rows, routes)
+        (rows, routes, partial)
     }
     pub async fn directory(&self) -> Vec<Value> {
-        let mut rows = self.directory_with_routes().await.0;
+        self.directory_listing().await.0
+    }
+    /// [`Self::directory`], and whether it is known not to be every session.
+    pub async fn directory_listing(&self) -> (Vec<Value>, bool) {
+        let (mut rows, _, partial) = self.directory_snapshot(None).await;
         relay_link::merge(self, &mut rows);
-        rows
+        (rows, partial)
     }
     /// The machines a command can name besides the owners of listed
     /// sessions: this one (`local`, and `label`, its device name in the mesh,

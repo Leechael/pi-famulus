@@ -366,6 +366,12 @@ impl Client {
         self.inner.data.generation.load(Ordering::Acquire)
     }
     pub fn list(&self) -> Vec<Value> {
+        self.snapshot().0
+    }
+
+    /// [`Client::list`], and whether it is known to be missing threads, both
+    /// as of one moment.
+    pub(super) fn snapshot(&self) -> (Vec<Value>, bool) {
         let cache = self.inner.data.cache.lock().unwrap();
         if cache.dirty
             || cache
@@ -374,13 +380,7 @@ impl Client {
         {
             self.inner.data.wake.notify_one();
         }
-        cache.rows.clone()
-    }
-
-    /// Whether [`Client::list`] is known to be missing threads.
-    pub(super) fn partial(&self) -> bool {
-        let cache = self.inner.data.cache.lock().unwrap();
-        cache.partial && !cache.rows.is_empty()
+        (cache.rows.clone(), cache.partial && !cache.rows.is_empty())
     }
     pub async fn send(
         &self,
@@ -1730,7 +1730,7 @@ mod tests {
         })
         .await;
         fixture.client.refresh().await.unwrap();
-        assert!(fixture.client.partial());
+        assert!(fixture.client.snapshot().1);
         assert_eq!(fixture.client.list().len(), LIST_PAGE_LIMIT);
     }
 

@@ -307,7 +307,7 @@ impl Port {
                 Ok(json!({}))
             }
             "list" => {
-                let mut rows = self.rt.directory().await;
+                let (mut rows, partial) = self.rt.directory_listing().await;
                 if req["all"] != true {
                     rows.retain(|r| r["all"] != true);
                 }
@@ -338,7 +338,7 @@ impl Port {
                     }
                     !full
                 });
-                let truncated = rows.len() < total || self.rt.native.partial();
+                let truncated = rows.len() < total || partial;
                 let mut reply = json!({"sessions":rows});
                 if truncated {
                     reply["truncated"] = json!(true);
