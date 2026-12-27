@@ -5,6 +5,7 @@
  * accessed structurally (RunRegistry query surface from appendix B) plus the
  * concrete SubagentRegistry.handle() lookup.
  */
+import { namesChild } from "../subagent/agent-records";
 import type { SubagentRegistry } from "../subagent/registry";
 import { FAMULUS_WAKE_CUSTOM_TYPE } from "../wake";
 
@@ -26,7 +27,7 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
     const registry = deps.getRegistry();
     if (!registry) return undefined;
     for (const run of registry.list()) {
-      const child = run.children.find((c) => c.childId === childId || c.name === childId);
+      const child = run.children.find((c) => namesChild(c, childId));
       if (child) return { run, child };
     }
     return undefined;

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { writeAgentChildRecord } from "../../src/subagent/agent-records";
-import { resetHostedFakes, startHostedExtension, textOf, writeSessionFile } from "./hosted-fakes";
+import { resetHostedFakes, startHostedExtension, textOf, until, writeSessionFile } from "./hosted-fakes";
 import "../../src/index";
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
@@ -75,6 +75,67 @@ describe("record lookup scope", () => {
       expect(ext.manager.inputs.filter((input) => input.text === "more" || input.op === "abort")).toEqual([]);
       expect(textOf(await ext.run({ action: "status", child_id: childId }))).toContain(childId);
       expect(textOf(await ext.run({ action: "get", child_id: "ch_0000a004" }))).toContain("result of ch_0000a004");
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("takes an id-shaped child_id as the recorded id, not as a live child's name", async () => {
+    seed("sess-shaped", "ch_12345678", "orig");
+    const ext = await startHostedExtension({ sessionId: "sess-shaped", cwd: home });
+    try {
+      const live = await ext.spawnChild("work", "ch_12345678");
+      for (const action of ["get", "status"]) {
+        const text = textOf(await ext.run({ action, child_id: "ch_12345678" }));
+        expect(text).toContain("orig");
+        expect(text).not.toContain(live);
+      }
+      await ext.run({ action: "steer", child_id: "ch_12345678", message: "more" });
+      await until(() => ext.manager.inputs.some((input) => input.text === "more"), "the message");
+      expect(ext.manager.inputs.filter((input) => input.text === "more").map((input) => input.childId)).toEqual(["ch_12345678"]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("reports an unknown id instead of redirecting to a child named like it", async () => {
+    const ext = await startHostedExtension({ sessionId: "sess-unknown-id", cwd: home });
+    try {
+      const live = await ext.spawnChild("work", "ch_0000beef");
+      for (const action of ["get", "status", "resume", "steer", "interrupt", "extend"]) {
+        await expect(ext.run({ action, child_id: "ch_0000beef", message: "more" })).rejects.toThrow(/unknown child/);
+      }
+      const runId = /run_[0-9a-f]{8}/.exec(textOf(await ext.run({ action: "status", child_id: live })))![0];
+      await expect(ext.run({ action: "steer", run_id: runId, child_id: "ch_0000beef", message: "more" })).rejects.toThrow(/no child "ch_0000beef"/);
+      const sent = await ext.pi.tool("agent_message").execute("call", { action: "send", to: "ch_0000beef", message: "more" }, undefined, undefined, ext.ctx);
+      expect(textOf(sent)).toContain(`Unknown child "ch_0000beef"`);
+      expect(ext.manager.inputs.filter((input) => input.text.includes("more") || input.op === "abort")).toEqual([]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("still finds a live child by its name", async () => {
+    const ext = await startHostedExtension({ sessionId: "sess-named", cwd: home });
+    try {
+      const childId = await ext.spawnChild("work", "helper");
+      expect(textOf(await ext.run({ action: "status", child_id: "helper" }))).toContain(childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("resolves a run_id that only the session's records hold", async () => {
+    seed("sess-run-on-disk", "ch_0000a005", "gone-run");
+    const ext = await startHostedExtension({ sessionId: "sess-run-on-disk", cwd: home });
+    try {
+      for (const action of ["get", "status"]) {
+        expect(textOf(await ext.run({ action, run_id: "run_ch_0000a005" }))).toContain("gone-run");
+      }
+      await expect(ext.run({ action: "get", run_id: "run_nowhere" })).rejects.toThrow(/unknown run_id/);
+      await ext.run({ action: "resume", run_id: "run_ch_0000a005", message: "more" });
+      await until(() => ext.manager.inputs.some((input) => input.text === "more"), "the message");
+      expect(ext.manager.inputs.find((input) => input.text === "more")!.childId).toBe("ch_0000a005");
     } finally {
       await ext.shutdown();
     }

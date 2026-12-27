@@ -116,6 +116,19 @@ export function hadConversation(record: AgentChildRecord): boolean {
   return record.had_turn === true || completedTurn(record);
 }
 
+/**
+ * Whether `child` is the one `value` means. A value shaped like the ids the
+ * registry issues (`ch_` and 8 hex digits) is an id and never matches a name,
+ * so a child that cannot be found by id is unknown rather than a namesake.
+ */
+export function namesChild(child: { childId: string; name?: string }, value: string): boolean {
+  return child.childId === value || (!isChildId(value) && child.name === value);
+}
+
+function isChildId(value: string): boolean {
+  return /^ch_[0-9a-f]{8}$/.test(value);
+}
+
 const HEAD_TAIL_CHARS = 2000;
 
 export function headOf(text: string): string {
@@ -359,7 +372,7 @@ export function findAgentChildRecord(
   const records = loadAgentChildRecords(home, { sessionId, includeTerminal: true });
   const byId = records.find((rec) => rec.child_id === childIdOrName);
   if (byId) return byId;
-  const named = records.filter((rec) => rec.name === childIdOrName);
+  const named = records.filter((rec) => namesChild({ childId: rec.child_id, name: rec.name }, childIdOrName));
   if (named.length > 1) {
     const ids = named.map((rec) => rec.child_id).sort().join(", ");
     throw new Error(`child name "${childIdOrName}" is ambiguous (${ids}); pass one of these child ids`);

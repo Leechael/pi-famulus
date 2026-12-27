@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { namesChild } from "../subagent/agent-records";
 import type { Comms } from "./types";
 
 export type ReplyCommandResolution =
@@ -18,7 +19,7 @@ export function resolveReplyCommand(
   }
 
   const [target, ...rest] = input.split(/\s+/);
-  const matched = pending.filter((item) => item.childId === target || item.name === target);
+  const matched = pending.filter((item) => namesChild(item, target));
   if (matched.length === 1) {
     const message = rest.join(" ").trim();
     return message

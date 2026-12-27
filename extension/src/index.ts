@@ -1031,6 +1031,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         const run = loadAgentChildRecords(home, { sessionId: rec.session_id, includeTerminal: true });
         return runRecordOf(rec.run_id, run.filter((other) => other.run_id === rec.run_id));
       },
+      readRunRecord: (runId) => {
+        const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
+        if (!sid) return undefined;
+        const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true }).filter((rec) => rec.run_id === runId);
+        return records.length ? runRecordOf(runId, records) : undefined;
+      },
       recoverChild: async (childId) => {
         const registry = subagentRegistry;
         if (!registry) return undefined;

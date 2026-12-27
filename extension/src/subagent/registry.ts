@@ -20,6 +20,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { realClock, type Clock } from "../clock";
+import { namesChild } from "./agent-records";
 import type {
   ChildHandle,
   ChildResult,
@@ -307,7 +308,7 @@ export class SubagentRegistry implements RunRegistry {
     if (!run) return undefined;
     const child =
       run.children.find((c) => c.childId === childIdOrName) ??
-      run.children.find((c) => c.name === childIdOrName);
+      run.children.find((c) => namesChild(c, childIdOrName));
     return child?.handle;
   }
 

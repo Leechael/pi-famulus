@@ -25,6 +25,7 @@ import { truncateToWidth } from "../tui/pi-tui-load";
 import { scrubTty } from "../tui/conversation-view";
 import type { WorkIndex } from "../work-index";
 import { fill, PROMPTS } from "../prompts.generated";
+import { namesChild } from "./agent-records";
 import { runChain, runTasks, validateChainSteps } from "./pool";
 import type { RunRecord, SubagentRegistry } from "./registry";
 import type { AgentDefinition, ChildHandle, ChildResult, ChildRunRequest } from "./types";
@@ -141,6 +142,8 @@ export interface SubagentToolDeps {
   recordedChildrenNamed?: (name: string) => string[];
   /** The disk record's view of a child this session no longer holds; no side effects. */
   readChildRecord?: (childId: string) => RunRecord | undefined;
+  /** The same for a run id. */
+  readRunRecord?: (runId: string) => RunRecord | undefined;
   /** Persist that a subagent-done wake still needs to reach the session file. */
   onTerminalWake?: (run: RunRecord) => void;
   /** Operator path when in-process inject retries are exhausted. */
@@ -560,6 +563,28 @@ export function createSubagentTool(
     return record;
   };
 
+  /**
+   * A run_id is an id over memory and the session's records together: a run, or
+   * a child of it, that has left the registry is read or recovered from disk.
+   */
+  const resolveRun = async (
+    registry: SubagentRegistry,
+    action: string,
+    runId: string,
+    childId: string | undefined,
+  ): Promise<RunRecord> => {
+    const held = registry.get(runId);
+    if (held && (!childId || held.children.some((c) => namesChild(c, childId)))) return held;
+    const live = action === "resume" || action === "steer";
+    const stored = live || action === "status" || action === "get" ? deps.readRunRecord?.(runId) : undefined;
+    if (!stored) return requireRun(registry, runId);
+    const target = childId
+      ? stored.children.find((c) => namesChild(c, childId))
+      : !held && stored.children.length === 1 ? stored.children[0] : undefined;
+    if (live && target && deps.recoverChild) return (await deps.recoverChild(target.childId)) ?? stored;
+    return held && !target ? held : stored;
+  };
+
   const runAction = async (params: SubagentParams): Promise<AgentToolResult<unknown>> => {
     const action = params.action!;
 
@@ -616,7 +641,7 @@ export function createSubagentTool(
     }
 
     let record = params.run_id
-      ? requireRun(registry, params.run_id)
+      ? await resolveRun(registry, action, params.run_id, params.child_id)
       : params.child_id
         ? resolveRunByChild(registry, params.child_id, deps.recordedChildrenNamed)
         : undefined;
@@ -672,15 +697,15 @@ export function createSubagentTool(
 
     if (action === "interrupt") {
       const targets = record.children.filter((c) => {
-        if (params.child_id && c.childId !== params.child_id && c.name !== params.child_id) return false;
+        if (params.child_id && !namesChild(c, params.child_id)) return false;
         return c.status === "running" || c.status === "pending";
       });
-      if (params.child_id && !record.children.some((c) => c.childId === params.child_id || c.name === params.child_id)) {
+      if (params.child_id && !record.children.some((c) => namesChild(c, params.child_id!))) {
         const known = record.children.map((c) => `${c.name} (${c.childId})`).join(", ");
         throw new Error(`no child "${params.child_id}" in run ${record.runId} (children: ${known})`);
       }
       const idle = record.children.filter((c) => {
-        if (params.child_id && c.childId !== params.child_id && c.name !== params.child_id) return false;
+        if (params.child_id && !namesChild(c, params.child_id)) return false;
         return c.status === "completed" || c.status === "failed" || c.status === "interrupted";
       });
       for (const child of targets) {
@@ -700,7 +725,7 @@ export function createSubagentTool(
     if (action === "steer") {
       if (!params.message) throw new Error("message is required for steer");
       const named = params.child_id
-        ? record.children.find((c) => c.childId === params.child_id || c.name === params.child_id)
+        ? record.children.find((c) => namesChild(c, params.child_id!))
         : record.children.length === 1 ? record.children[0] : undefined;
       if (named && named.status !== "running" && named.status !== "pending") {
         const { queuedBehind } = await registry.resumeChild(named.childId, params.message);
@@ -892,12 +917,13 @@ function resolveRunByChild(registry: SubagentRegistry, childIdOrName: string, re
   const runs = registry.list();
   const byId = runs.find((run) => run.children.some((c) => c.childId === childIdOrName));
   if (byId) return byId;
-  const held = runs.flatMap((run) => run.children).filter((c) => c.name === childIdOrName).map((c) => c.childId);
+  // An id the registry does not hold is looked up in the records by the caller.
+  const held = runs.flatMap((run) => run.children).filter((c) => namesChild(c, childIdOrName)).map((c) => c.childId);
   const ids = [...new Set([...held, ...(recordedNamed?.(childIdOrName) ?? [])])].sort();
   if (ids.length > 1) {
     throw new Error(`child name "${childIdOrName}" is ambiguous (${ids.join(", ")}); pass one of these child ids`);
   }
-  return runs.find((run) => run.children.some((c) => c.name === childIdOrName));
+  return runs.find((run) => run.children.some((c) => namesChild(c, childIdOrName)));
 }
 
 /** Resume result clause for a turn waiting for an admission slot ("" when it started at once). */
@@ -936,7 +962,7 @@ function resolveSingleTerminalChild(record: RunRecord, childIdOrName: string | u
   const matches = (c: RunRecord["children"][number]) =>
     c.status === "completed" || c.status === "failed" || c.status === "interrupted";
   if (childIdOrName) {
-    const child = record.children.find((c) => c.childId === childIdOrName || c.name === childIdOrName);
+    const child = record.children.find((c) => namesChild(c, childIdOrName));
     if (!child) {
       const known = record.children.map((c) => `${c.name} (${c.childId})`).join(", ");
       throw new Error(`no child "${childIdOrName}" in run ${record.runId} (children: ${known})`);

@@ -4,6 +4,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ManagerClient } from "../manager-client";
+import { namesChild } from "../subagent/agent-records";
 import type { SubagentRegistry } from "../subagent/registry";
 import { fitLines, loadPiTui } from "./pi-tui-load";
 
@@ -32,7 +33,7 @@ export function resolveAttachChildId(children: readonly AttachChild[], arg: stri
   if (!trimmed) return undefined;
   const byId = children.find((child) => child.childId === trimmed);
   if (byId) return byId.childId;
-  const named = children.filter((child) => child.name === trimmed);
+  const named = children.filter((child) => namesChild(child, trimmed));
   if (named.length === 0) return undefined;
   return named[named.length - 1]!.childId;
 }
