@@ -33,7 +33,7 @@ import { ChatCard, ChatText, formatTimestamp } from "./widgets";
 import { buildEnvelope, crossSessionPrompt, SEND_MESSAGE_DESCRIPTION, SEND_MESSAGE_JSON_SCHEMA, xmlAttr } from "./surface.ts";
 import { fuzzyFilter } from "./fuzzy";
 import type { AutocompleteItem, AutocompleteProvider } from "./mention";
-import { displayText, extractAgentMention, filterAgentItems, isExactSessionId, matchesSessionAddress, sessionAddress, submittedMentionContext, updatedLabel } from "./mention";
+import { displayText, extractAgentMention, filterAgentItems, matchesSessionAddress, parseSessionId, sessionAddress, submittedMentionContext, updatedLabel } from "./mention";
 
 export { IntercomError } from "./transport";
 export { buildEnvelope } from "./surface.ts";
@@ -766,7 +766,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
   // staleness is invisible next to the bridge's own snapshot cadence.
   const LIST_CACHE_TTL_MS = 2000;
   /** `truncated`: the daemon dropped rows, so absence from `rows` proves nothing. */
-  type Directory = { rows: SessionRow[]; truncated: boolean };
+  type Directory = { rows: SessionRow[]; truncated: boolean; unavailable?: boolean };
   let listCache: (Directory & { at: number; epoch: number }) | undefined;
 
   const directoryOf = (resp: IntercomFrame): Directory => ({ rows: resp.sessions || [], truncated: resp.truncated === true });
@@ -799,17 +799,21 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     return directory;
   }
 
-  function resolveTarget(to: string, { rows, truncated }: Directory): { id: string; name: string } | { error: string } {
+  function resolveTarget(to: string, { rows, truncated, unavailable }: Directory): { id: string; name: string } | { error: string } {
     const q = to.trim();
     if (!q) return { error: "'to' is required" };
+    // A session id is sent as written or not at all: matched against names,
+    // it would reach another session under an id the daemon cannot question.
+    const session = parseSessionId(q);
+    if (session) {
+      const listed = rows.filter((r) => r.id === session.id);
+      // A cut or missing list proves nothing; the daemon decides.
+      if (!listed.length && !truncated && !unavailable) return { error: `unknown session ${q}; list sessions again` };
+      return { id: q, name: (!session.machine && listed.length === 1 && listed[0].name) || q };
+    }
     const byID = rows.filter((r) => r.id === q);
     if (byID.length === 1) return { id: q, name: byID[0].name || q };
-    // Let the bridge resolve exact webhook IDs, including @machine, without
-    // collapsing qualifiers or fuzzy-matching to an unrelated directory row.
-    if (q.startsWith("webhook/")) return { id: q, name: q };
     if (truncated) {
-      // The row may have been cut; the daemon accepts or rejects a full id.
-      if (isExactSessionId(q)) return { id: q, name: q };
       // A name that looks unique here may be shared with a row that was cut.
       const candidates = rows.filter((r) => !isPlaintextTarget(r) && matchesSessionAddress(r, q)).map((r) => r.id);
       return {
@@ -1181,7 +1185,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         if (!toArg) return text("Error: 'to' is required.", true);
         const notifyWhenIdle = p.notify_when_idle === true;
         if (!message && !notifyWhenIdle) return text("Error: 'message' or notify_when_idle: true is required.", true);
-        const directory = await listSessions(true).catch(() => ({ rows: [], truncated: false }));
+        const directory = await listSessions(true).catch((): Directory => ({ rows: [], truncated: false, unavailable: true }));
         assertActive(toolEpoch);
         const res = resolveTarget(toArg, directory);
         if ("error" in res) return text(`Error: ${res.error}.`, true);

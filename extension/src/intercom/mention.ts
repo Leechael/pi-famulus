@@ -110,7 +110,10 @@ export function filterAgentItems(
   const items: AutocompleteItem[] = [];
   for (const row of matched) {
     const description = displayText([truncated ? "[incomplete list]" : "", row.harness, row.status, hostOf(row), updatedLabel(row, now), row.id].filter(Boolean).join(" "));
-    const value = mentionText(sessionAddress(row));
+    // A name shaped like another session's id would be read as that id.
+    const address = sessionAddress(row);
+    const posing = row.id !== undefined && parseSessionId(address) !== undefined && parseSessionId(address)!.id !== row.id;
+    const value = mentionText(posing ? row.id! : address);
     items.push({
       value,
       label: value,
@@ -121,14 +124,26 @@ export function filterAgentItems(
   return items;
 }
 
-/** `<harness>/<session id>`, the form of a directory row's id (the daemon's
- * `valid_intercom_id`). */
-const FULL_SESSION_ID = /^[a-z0-9]+\/[A-Za-z0-9._-]{1,128}$/;
+/** The daemon's `full_session_id` (manager/src/intercom/mod.rs): an id one of
+ * the harness adapters issues, or a relay endpoint's `webhook/<name>`
+ * (`relay::endpoint::valid_id`). Any other `a/b`, a branch say, is a name. */
+const HARNESS_SESSION_ID = /^(?:pi|claude|codex)\/[A-Za-z0-9._-]{1,128}$/;
 
-/** An id on its own or as `<id>@<machine>`, split the way the daemon's CLI does. */
-export function isExactSessionId(target: string): boolean {
+function isFullSessionId(id: string): boolean {
+  if (HARNESS_SESSION_ID.test(id)) return true;
+  if (!id.startsWith("webhook/")) return false;
+  const name = id.slice("webhook/".length);
+  return name !== "" && Buffer.byteLength(name) <= 128 && !/[@/\p{Cc}]/u.test(name);
+}
+
+/** A session id on its own or as `<id>@<machine>`, split at the last `@` the
+ * way the daemon's `split_id_label` does. Undefined: the target is a name. */
+export function parseSessionId(target: string): { id: string; machine?: string } | undefined {
   const at = target.lastIndexOf("@");
-  return FULL_SESSION_ID.test(at > 0 && at < target.length - 1 ? target.slice(0, at) : target);
+  const qualified = at > 0 && at < target.length - 1;
+  const id = qualified ? target.slice(0, at) : target;
+  if (!isFullSessionId(id)) return undefined;
+  return qualified ? { id, machine: target.slice(at + 1) } : { id };
 }
 
 /** Match complete human addresses, not an ambiguous split at the last @. */
@@ -184,18 +199,26 @@ export function submittedMentionContext(text: string, rows: SessionRow[], selfId
   const mentions = [];
   let remaining = 16_384;
   for (const [name, unquoted] of names) {
-    const find = (address: string) => rows.filter((row) => row.id && row.id !== selfId && !isPlaintextTarget(row) && matchesSessionAddress(row, address));
+    const find = (address: string) => {
+      const session = parseSessionId(address);
+      return rows.filter((row) => row.id && row.id !== selfId && !isPlaintextTarget(row) &&
+        (session
+          ? row.id === session.id && (session.machine === undefined || row.machine_id === session.machine)
+          : matchesSessionAddress(row, address)));
+    };
     let matches = find(name);
     // A sentence-ending dot is punctuation unless it belongs to a real label.
     if (!matches.length && unquoted && name.endsWith(".")) matches = find(name.replace(/\.+$/, ""));
     // A cut directory cannot prove a name unique; only an exact id resolves.
-    const exact = truncated && isExactSessionId(name) && name !== selfId;
+    const session = parseSessionId(name);
+    const exact = truncated && session !== undefined && session.id !== selfId;
     if (!matches.length && !exact) continue;
     const entry = !truncated
       ? {
           mention: `@${name}`,
           total: matches.length,
-          candidates: matches.slice(0, 3).map((row) => ({ id: row.id, name: sessionAddress(row) })),
+          // A qualified id keeps its machine: the bare id may be on several.
+          candidates: matches.slice(0, 3).map((row) => ({ id: session?.machine ? name : row.id, name: sessionAddress(row) })),
         }
       : { mention: `@${name}`, ...(exact ? { id: name } : { unresolved: true }) };
     const length = displayText(JSON.stringify(entry)).length;

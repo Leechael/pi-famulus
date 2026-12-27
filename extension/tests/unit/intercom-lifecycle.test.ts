@@ -42,7 +42,7 @@ function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStat
 
   const pi = createFakePi();
   const { ctx, state } = createFakeCtx(dir, "primary");
-  const fake = createFakeManager({ sessionId: state.sessionId, reply: options.reply });
+  const fake = createFakeManager({ sessionId: state.sessionId, reply: options.reply, peers: ["claude/peer"] });
   if (!autoUp) fake.setUp(false);
   const registrations = fake.registrations;
   let messaging: MessagingStatus = options.messaging ?? { state: "active", name: "primary", connected_peers: 1 };

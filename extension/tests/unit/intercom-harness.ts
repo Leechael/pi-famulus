@@ -100,6 +100,8 @@ export function createFakeManager(options: {
   /** The hello session id of the initial connection (what famulus's first
    * ManagerClient hellos with); later connections come from switchTo. */
   sessionId?: string;
+  /** Other sessions the directory lists: a session id is sent only if listed. */
+  peers?: string[];
 } = {}): FakeManager {
   const requests: Record<string, any>[] = [];
   const registrations: Record<string, any>[] = [];
@@ -139,13 +141,15 @@ export function createFakeManager(options: {
     resetHandlers: new Set(),
   });
 
-  const rows = () =>
-    connections
+  const rows = () => [
+    ...connections
       .filter((c) => c.up && c.bound)
       .map((c) => {
         const registration = registrations.filter((r: any) => `pi/${r.id}` === c.bound).at(-1);
         return { id: c.bound, name: registration?.name ?? "", harness: "pi", status: registration?.status ?? "idle", cwd: registration?.cwd ?? "" };
-      });
+      }),
+    ...(options.peers ?? []).map((id) => ({ id, name: "", harness: id.split("/")[0], status: "idle", cwd: "" })),
+  ];
 
   const defaultReply = (conn: FakeConnection, req: Record<string, any>): Record<string, unknown> => {
     switch (req.op) {

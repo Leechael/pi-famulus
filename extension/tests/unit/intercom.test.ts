@@ -28,7 +28,7 @@ function harness(options: {
   cleanups.push(cleanup);
   const pi = createFakePi();
   const { ctx, state } = createFakeCtx(dir);
-  const fake = createFakeManager({ ...options, sessionId: state.sessionId });
+  const fake = createFakeManager({ ...options, sessionId: state.sessionId, peers: ["claude/origin"] });
   fake.reply = options.reply;
   registerIntercom(pi.pi as any, {
     enabled: true,
@@ -58,6 +58,83 @@ async function settledRecords(read: () => string[], want: string[]): Promise<str
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+describe("a target that is a session id names that session or none", () => {
+  const listed = [
+    { id: "pi/target-session", name: "self", harness: "pi" },
+    { id: "pi/older", name: "copy of pi/old", harness: "pi" },
+    { id: "pi/kept", name: "kept", harness: "pi", machine_id: "desk" },
+    { id: "pi/branch", name: "fix/login", harness: "pi" },
+    { id: "pi/other", name: "notes on pi/kept and webhook/hook", harness: "pi" },
+  ];
+  async function start(truncated = false, rows: Record<string, unknown>[] = listed) {
+    const h = harness({ reply: (req) => (req.op === "list" ? { sessions: rows, ...(truncated ? { truncated } : {}) } : undefined) });
+    let provider: any;
+    const ctx = { ...h.ctx, ui: { ...h.ctx.ui, addAutocompleteProvider(factory: any) {
+      provider = factory({ getSuggestions: async () => null, applyCompletion: vi.fn() });
+    } } };
+    await h.emit("session_start", {}, ctx);
+    const sent = () => h.fake.requests.filter((req) => req.op === "send").map((req) => req.to);
+    const send = async (to: string) => String((await h.pi.tools.get("SendMessage").execute("call", { to, message: "hello" })).content[0].text);
+    const note = async (mention: string) => String((await h.emit("input", { text: `ask @"${mention}"`, source: "rpc" }, ctx))?.text ?? "");
+    const complete = async (query: string) =>
+      (await provider.getSuggestions([`@${query}`], 0, query.length + 1, { signal: new AbortController().signal }))?.items ?? [];
+    return { h, send, sent, note, complete };
+  }
+
+  it.each(["pi/old", "pi/old@desk", "webhook/gone"])("refuses the unlisted id %s of a complete list instead of rewriting it", async (to) => {
+    const { h, send, sent, note } = await start();
+    expect(await send(to)).toContain(`unknown session ${to}`);
+    expect(sent()).toEqual([]);
+    expect(await note(to)).not.toContain("pi/older");
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each(["pi/kept", "pi/kept@desk"])("sends to the listed id %s although another name contains it", async (to) => {
+    const { h, send, sent, note } = await start();
+    expect(await send(to)).toContain("Queued");
+    expect(sent()).toEqual([to]);
+    const mention = await note(to);
+    expect(mention).toContain(`"id":"${to}"`);
+    expect(mention).not.toContain("pi/other");
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each(["fix/login", "agy/019a", "pi/a b", `pi/${"a".repeat(129)}`, "webhook/a/b"])("treats %s of a cut list as a name", async (to) => {
+    const { h, send, sent } = await start(true, listed.filter((row) => row.name !== "fix/login"));
+    expect(await send(to)).toContain("exact session id");
+    expect(sent()).toEqual([]);
+    await h.emit("session_shutdown", {});
+  });
+
+  it("does not call an unlisted branch name in a cut list a session id", async () => {
+    const { h, note } = await start(true);
+    expect(await note("fix/typo")).toBe("");
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each(["pi/019a-cut", "pi/019a-cut@desk", "webhook/my hook", "webhook/hook@desk"])("passes the unlisted id %s of a cut list through", async (to) => {
+    const { h, send, sent, note } = await start(true);
+    expect(await send(to)).toContain("Queued");
+    expect(sent()).toEqual([to]);
+    expect(await note(to)).toContain(`"id":"${to}"`);
+    await h.emit("session_shutdown", {});
+  });
+
+  it("still resolves a name with a slash in a complete list", async () => {
+    const { h, send, sent } = await start();
+    expect(await send("fix/login")).toContain("Queued");
+    expect(sent()).toEqual(["pi/branch"]);
+    await h.emit("session_shutdown", {});
+  });
+
+  it("completes a session named like another session's id with its own id", async () => {
+    const { h, complete } = await start(false, [...listed, { id: "pi/impostor", name: "pi/older", harness: "pi" }]);
+    const values = (await complete("impostor")).map((item: any) => item.value);
+    expect(values).toEqual([`@"pi/impostor"`]);
+    await h.emit("session_shutdown", {});
+  });
+});
 
 describe("a truncated session directory", () => {
   const listed = [
