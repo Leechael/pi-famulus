@@ -92,19 +92,23 @@ function formatMonitorLive(live: MonitorLive, now: number): string {
 }
 
 function formatTaskLine(task: TaskRecord, now: number): string {
+  const isActive = task.status === "running" || task.queued === true;
   const exit =
-    task.status === "running"
-      ? `pid=${task.pid}`
-      : task.exit_code !== null
-        ? `exit=${task.exit_code}`
-        : (task.signal ?? "done");
+    task.queued === true
+      ? "queued"
+      : task.status === "running"
+        ? `pid=${task.pid}`
+        : task.exit_code !== null
+          ? `exit=${task.exit_code}`
+          : (task.signal ?? "done");
   const command = task.command.replace(/\s+/g, " ").trim();
   const shortCommand = command.length > 100 ? `${command.slice(0, 99)}…` : command;
-  return (
-    `${task.task_id} [${task.kind}] ${task.status} (${exit}, ${formatDuration(task.started_at, task.ended_at, now)})` +
-    ` "${shortCommand}"` +
-    `\n    output: ${task.output_path} (${task.output_size} bytes)`
-  );
+  const line =
+    `${task.task_id} [${task.kind}] ${task.queued ? "queued" : task.status} (${exit}, ${formatDuration(task.started_at, task.ended_at, now)})` +
+    ` "${shortCommand}"`;
+  // Deferred .output exposure: omit output path while queued or running.
+  if (isActive) return line;
+  return `${line}\n    output: ${task.output_path} (${task.output_size} bytes)`;
 }
 
 const END_TURN_HINT = PROMPTS["tools.task_output.hint.still-running"];
@@ -197,7 +201,7 @@ export function createTaskListTool(
 
       if (lines.length === 0 && agentLines.length === 0) {
         return {
-          content: [{ type: "text", text: "No tasks." }],
+          content: [{ type: "text", text: PROMPTS["tools.task_list.result.empty"] }],
           details: { tasks: [], agents: [] },
         };
       }
@@ -355,6 +359,7 @@ export function createTaskStopTool(
         };
       }
       const client = await requireClient(deps);
+      const wasQueued = deps.getIndex?.()?.get(params.task_id)?.queued === true;
       const undoNote = deps.noteStopRequested?.(params.task_id);
       let result: StopResult | undefined;
       try {
@@ -375,8 +380,11 @@ export function createTaskStopTool(
           details: { task_id: params.task_id, stopped: false },
         };
       }
+      const text = wasQueued
+        ? fill("tools.task_stop.result.cancelled-queued", { taskId: params.task_id })
+        : fill("tools.task_stop.result.stopped", { taskId: params.task_id });
       return {
-        content: [{ type: "text", text: fill("tools.task_stop.result.stopped", { taskId: params.task_id }) }],
+        content: [{ type: "text", text }],
         details: { task_id: params.task_id, stopped: true },
       };
     },

@@ -2,20 +2,24 @@
 
 # description
 
-Stop a running background task (SIGTERM to the process group, SIGKILL after a 2s grace).
+Cancel a queued task or request a stop for a running task by ID. An already finished task is unchanged.
 
 # snippet
 
-Stop a background task
+Stop a task by ID.
 
 # param: task_id
 
-Task id to stop, e.g. sh_a1b2c3d4
+ID returned for this session's task.
+
+# result: cancelled-queued
+
+Task {{taskId}} cancelled before it started.
 
 # result: stopped
 
-Task {{taskId}} stopped (SIGTERM; SIGKILL after 2s grace if needed).
+Stop requested for task {{taskId}}. Exit not yet confirmed.
 
 # result: already-ended
 
-Task {{taskId}} had already ended ({{outcome}}); nothing was stopped.
+Task {{taskId}} had already completed ({{outcome}}). Nothing was stopped.

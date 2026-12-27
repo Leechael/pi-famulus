@@ -134,6 +134,8 @@ pub struct QueuedShell {
     pub origin: Option<Origin>,
     pub key: Option<String>,
     pub label: Option<String>,
+    pub shell: Option<ShellSpec>,
+    pub script_lease: Option<String>,
     pub out_path: PathBuf,
     pub queued_at_ms: u64,
 }
@@ -184,6 +186,9 @@ pub struct DaemonState {
     /// Recent `start` request keys ("<session>\0<key>", task id), oldest
     /// first: a retried start returns the task it already started.
     pub start_keys: std::collections::VecDeque<(String, String)>,
+    /// Revoked codemode script leases (session_id, lease_id) for atomic cancellation.
+    pub revoked_leases: HashSet<(String, String)>,
+    pub revoked_lease_order: std::collections::VecDeque<(String, String)>,
     /// Shells waiting for load to drop below maxLoad.
     pub load_queue: std::collections::VecDeque<QueuedShell>,
     /// Latest smoothed real host CPU busy cores from OS counters.
@@ -231,6 +236,8 @@ struct IntercomOp {
 
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
+/// Bound on remembered revoked script leases.
+const REVOKED_LEASES_MAX: usize = 2048;
 const LOAD_TICK: Duration = Duration::from_millis(500);
 
 impl DaemonState {
@@ -261,6 +268,8 @@ impl DaemonState {
             upgrade_pending: false,
             upgrade_ready: None,
             start_keys: std::collections::VecDeque::new(),
+            revoked_leases: HashSet::new(),
+            revoked_lease_order: std::collections::VecDeque::new(),
             load_queue: std::collections::VecDeque::new(),
             host_cpu_cores: None,
             load_notify: Arc::new(Notify::new()),
@@ -1811,6 +1820,8 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             origin,
             key,
             label,
+            shell,
+            script_lease,
             ..
         } => {
             let spec = StartSpec {
@@ -1822,8 +1833,18 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
                 origin,
                 key,
                 label,
+                shell,
+                script_lease,
             };
             respond(&tx, &id, handle_start(&state, conn_id, spec)).await
+        }
+        RequestKind::RevokeScriptLease { lease_id } => {
+            respond(
+                &tx,
+                &id,
+                handle_revoke_script_lease(&state, conn_id, &lease_id),
+            )
+            .await
         }
         RequestKind::MarkBackground { task_id } => {
             respond(&tx, &id, handle_mark_background(&state, conn_id, &task_id)).await
@@ -2383,6 +2404,8 @@ pub struct StartSpec {
     pub origin: Option<Origin>,
     pub key: Option<String>,
     pub label: Option<String>,
+    pub shell: Option<ShellSpec>,
+    pub script_lease: Option<String>,
 }
 
 /// A client label is display text: one line, no control or bidi formatting
@@ -2398,6 +2421,24 @@ fn clean_label(raw: &str) -> Option<String> {
     (!line.is_empty()).then(|| crate::events::clip_chars(&line, crate::events::COMMAND_CHARS))
 }
 
+fn is_lease_revoked(st: &DaemonState, session_id: &str, lease: Option<&str>) -> bool {
+    let Some(lease_id) = lease else { return false };
+    st.revoked_leases
+        .contains(&(session_id.to_string(), lease_id.to_string()))
+}
+
+fn record_revoked_lease(st: &mut DaemonState, session_id: &str, lease_id: &str) {
+    let key = (session_id.to_string(), lease_id.to_string());
+    if st.revoked_leases.insert(key.clone()) {
+        st.revoked_lease_order.push_back(key);
+        while st.revoked_lease_order.len() > REVOKED_LEASES_MAX {
+            if let Some(old) = st.revoked_lease_order.pop_front() {
+                st.revoked_leases.remove(&old);
+            }
+        }
+    }
+}
+
 fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk, ProtoError> {
     let StartSpec {
         kind,
@@ -2408,7 +2449,14 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
         origin,
         key,
         label,
+        shell,
+        script_lease,
     } = spec;
+    if let Some(ref s) = shell {
+        if s.path.trim().is_empty() {
+            return Err(ProtoError::new(E_BAD_REQUEST, "empty shell path"));
+        }
+    }
     let label = label.as_deref().and_then(clean_label);
     let (session_id, home) = {
         let st = state.lock().unwrap();
@@ -2429,6 +2477,9 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
                 ))
             }
         };
+        if is_lease_revoked(&st, &sid, script_lease.as_deref()) {
+            return Err(ProtoError::new(E_BAD_REQUEST, "script lease revoked"));
+        }
         (sid, st.home.clone())
     };
     // A resent start (same session, same key) gets the task it started.
@@ -2446,6 +2497,8 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
                 return Ok(StartOk {
                     task_id: tid,
                     pid: e.record.pid,
+                    queued: e.record.queued,
+                    nice: e.record.nice,
                 });
             }
         }
@@ -2481,6 +2534,8 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
         origin: origin.clone(),
         key: key.clone(),
         label: label.clone(),
+        shell,
+        script_lease,
         out_path: out_path.clone(),
         queued_at_ms: now_ms(),
     };
@@ -2489,7 +2544,12 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
             maybe_auto_renice(state);
             escalate_running_shells_nice(state);
             enqueue_shell(state, queued)?;
-            Ok(StartOk { task_id, pid: 0 })
+            Ok(StartOk {
+                task_id,
+                pid: 0,
+                queued: true,
+                nice: 0,
+            })
         }
         crate::load::Admit::Run { nice } => {
             maybe_auto_renice(state);
@@ -2637,11 +2697,16 @@ fn enqueue_shell(state: &Shared, q: QueuedShell) -> Result<(), ProtoError> {
         label: q.label.clone(),
         nice: 0,
         queued: true,
+        queue_ms: None,
+        script_lease: q.script_lease.clone(),
     };
     registry::persist_record(&home, &record)
         .map_err(|e| ProtoError::new(E_INTERNAL, format!("persist failed: {e}")))?;
     {
         let mut st = state.lock().unwrap();
+        if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
+            return Err(ProtoError::new(E_BAD_REQUEST, "script lease revoked"));
+        }
         crate::events::emit(
             &home,
             Some(&q.session_id),
@@ -2658,10 +2723,16 @@ fn enqueue_shell(state: &Shared, q: QueuedShell) -> Result<(), ProtoError> {
 }
 
 fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<StartOk, ProtoError> {
-    let home = state.lock().unwrap().home.clone();
+    let home = {
+        let st = state.lock().unwrap();
+        if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
+            return Err(ProtoError::new(E_BAD_REQUEST, "script lease revoked"));
+        }
+        st.home.clone()
+    };
     let (out_file, _) = task::open_output_files(&q.out_path)
         .map_err(|e| ProtoError::new(E_INTERNAL, format!("open output: {e}")))?;
-    let parts = task::spawn_process(&q.command, &q.cwd, &q.env)
+    let parts = task::spawn_process_with_shell(&q.command, &q.cwd, &q.env, q.shell.as_ref())
         .map_err(|e| ProtoError::new(E_INTERNAL, format!("spawn failed: {e}")))?;
     let pid = parts.pid;
     if nice != 0 {
@@ -2669,6 +2740,7 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     }
     let output = Arc::new(Mutex::new(task::OutputState::new(Some(out_file), 0)));
     let now = now_ms();
+    let queue_ms = Some(now.saturating_sub(q.queued_at_ms));
     let record = TaskRecord {
         task_id: q.task_id.clone(),
         session_id: q.session_id.clone(),
@@ -2698,6 +2770,8 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
         label: q.label.clone(),
         nice,
         queued: false,
+        queue_ms,
+        script_lease: q.script_lease.clone(),
     };
     if let Err(e) = registry::persist_record(&home, &record) {
         let _ = task::signal_group(pid, task::SIGKILL);
@@ -2707,6 +2781,31 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     }
     {
         let mut st = state.lock().unwrap();
+        if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
+            // Lease was revoked while spawning: kill the new process group immediately
+            // so late arrivals never escape revocation.
+            let _ = task::signal_group(pid, task::SIGKILL);
+            #[cfg(windows)]
+            crate::sys::drop_job(pid, parts.job_generation);
+            let mut killed = record;
+            killed.status = TaskStatus::Killed;
+            killed.ended_at = Some(now_ms());
+            killed.end_reason = Some("stopped:script-lease".into());
+            let _ = registry::persist_record(&home, &killed);
+            if let Some(existing) = st.registry.tasks.get_mut(&q.task_id) {
+                existing.record = killed;
+                existing.record.queued = false;
+                let _ = existing.status_tx.send(TaskStatus::Killed);
+            }
+            crate::events::emit(
+                &home,
+                Some(&q.session_id),
+                "task.exit",
+                Some(&q.task_id),
+                serde_json::json!({"status": "killed", "end_reason": "stopped:script-lease"}),
+            );
+            return Err(ProtoError::new(E_BAD_REQUEST, "script lease revoked"));
+        }
         crate::events::emit(
             &home,
             Some(&q.session_id),
@@ -2756,6 +2855,8 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     Ok(StartOk {
         task_id: q.task_id,
         pid,
+        queued: false,
+        nice,
     })
 }
 
@@ -2771,6 +2872,23 @@ fn drain_load_queue(state: &Shared) {
             }
         };
         let Some(q) = next else { return };
+        {
+            let mut st = state.lock().unwrap();
+            if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
+                let home = st.home.clone();
+                if let Some(e) = st.registry.tasks.get_mut(&q.task_id) {
+                    if e.record.queued {
+                        e.record.queued = false;
+                        e.record.status = TaskStatus::Killed;
+                        e.record.ended_at = Some(now_ms());
+                        e.record.end_reason = Some("stopped:script-lease".into());
+                        let _ = e.status_tx.send(TaskStatus::Killed);
+                        let _ = registry::persist_record(&home, &e.record);
+                    }
+                }
+                continue;
+            }
+        }
         match load_decision(state, q.kind, &q.command) {
             crate::load::Admit::Queue => {
                 let mut st = state.lock().unwrap();
@@ -3042,25 +3160,116 @@ async fn handle_wait(
                     done: true,
                     exit_code: e.record.exit_code,
                     queued: false,
+                    queue_ms: e.record.queue_ms,
                 });
             }
             e.status_tx.subscribe()
         };
         tokio::select! {
+            biased;
             _ = rx.changed() => {}
             _ = &mut deadline => {
-                let queued = {
+                enum DeadlineOutcome {
+                    Ready(WaitOk),
+                    AwaitTimeoutKill(tokio::sync::watch::Receiver<TaskStatus>),
+                }
+                let outcome = {
                     let st = state.lock().unwrap();
-                    st.registry
-                        .tasks
-                        .get(task_id)
-                        .is_some_and(|e| e.record.queued)
+                    match st.registry.tasks.get(task_id) {
+                        Some(e) if e.record.status.is_terminal() => DeadlineOutcome::Ready(WaitOk {
+                            done: true,
+                            exit_code: e.record.exit_code,
+                            queued: false,
+                            queue_ms: e.record.queue_ms,
+                        }),
+                        Some(e) if e.record.queued => DeadlineOutcome::Ready(WaitOk {
+                            done: false,
+                            exit_code: None,
+                            queued: true,
+                            queue_ms: Some(now_ms().saturating_sub(e.record.started_at)),
+                        }),
+                        Some(e)
+                            if e.timed_out
+                                || e.timeout_deadline_ms
+                                    .is_some_and(|d| d <= now_ms().saturating_add(50)) =>
+                        {
+                            DeadlineOutcome::AwaitTimeoutKill(e.status_tx.subscribe())
+                        }
+                        Some(e) => DeadlineOutcome::Ready(WaitOk {
+                            done: false,
+                            exit_code: None,
+                            queued: false,
+                            queue_ms: e.record.queue_ms,
+                        }),
+                        None => DeadlineOutcome::Ready(WaitOk {
+                            done: false,
+                            exit_code: None,
+                            queued: false,
+                            queue_ms: None,
+                        }),
+                    }
                 };
-                return Ok(WaitOk {
-                    done: false,
-                    exit_code: None,
-                    queued,
-                });
+                match outcome {
+                    DeadlineOutcome::Ready(ok) => return Ok(ok),
+                    DeadlineOutcome::AwaitTimeoutKill(mut kill_rx) => {
+                        // A hard timeout kill is already firing or within 50ms of
+                        // firing: wait briefly so we return done:true instead of a
+                        // false "continues in the background" receipt.
+                        let grace = tokio::time::sleep(Duration::from_millis(1_500));
+                        tokio::pin!(grace);
+                        loop {
+                            {
+                                let st = state.lock().unwrap();
+                                match st.registry.tasks.get(task_id) {
+                                    Some(e) if e.record.status.is_terminal() => {
+                                        return Ok(WaitOk {
+                                            done: true,
+                                            exit_code: e.record.exit_code,
+                                            queued: false,
+                                            queue_ms: e.record.queue_ms,
+                                        });
+                                    }
+                                    None => {
+                                        return Ok(WaitOk {
+                                            done: false,
+                                            exit_code: None,
+                                            queued: false,
+                                            queue_ms: None,
+                                        });
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = kill_rx.changed() => {}
+                                _ = &mut grace => {
+                                    let st = state.lock().unwrap();
+                                    return match st.registry.tasks.get(task_id) {
+                                        Some(e) if e.record.status.is_terminal() => Ok(WaitOk {
+                                            done: true,
+                                            exit_code: e.record.exit_code,
+                                            queued: false,
+                                            queue_ms: e.record.queue_ms,
+                                        }),
+                                        Some(e) => Ok(WaitOk {
+                                            done: false,
+                                            exit_code: None,
+                                            queued: e.record.queued,
+                                            queue_ms: e.record.queue_ms,
+                                        }),
+                                        None => Ok(WaitOk {
+                                            done: false,
+                                            exit_code: None,
+                                            queued: false,
+                                            queue_ms: None,
+                                        }),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3209,6 +3418,95 @@ fn handle_stop(
     spawn_kill_reaper(state, task_id, pid);
     Ok(StopOk {
         already_ended: None,
+    })
+}
+
+fn handle_revoke_script_lease(
+    state: &Shared,
+    conn_id: u64,
+    lease_id: &str,
+) -> Result<RevokeScriptLeaseOk, ProtoError> {
+    if lease_id.trim().is_empty() {
+        return Err(ProtoError::new(E_BAD_REQUEST, "empty lease_id"));
+    }
+    let (sid, home, queued_ids, victims) = {
+        let mut st = state.lock().unwrap();
+        let h = st
+            .conns
+            .get(&conn_id)
+            .ok_or_else(|| ProtoError::new(E_INTERNAL, "connection gone"))?;
+        let sid = match &h.session_id {
+            Some(s) => s.clone(),
+            None => {
+                return Err(ProtoError::new(
+                    E_SESSION_REQUIRED,
+                    "revoke_script_lease requires an extension session",
+                ))
+            }
+        };
+        let home = st.home.clone();
+        record_revoked_lease(&mut st, &sid, lease_id);
+
+        let queued_ids: Vec<String> = st
+            .load_queue
+            .iter()
+            .filter(|q| q.session_id == sid && q.script_lease.as_deref() == Some(lease_id))
+            .map(|q| q.task_id.clone())
+            .collect();
+        st.load_queue
+            .retain(|q| !(q.session_id == sid && q.script_lease.as_deref() == Some(lease_id)));
+
+        let now = now_ms();
+        for tid in &queued_ids {
+            if let Some(e) = st.registry.tasks.get_mut(tid) {
+                if e.record.queued {
+                    e.record.queued = false;
+                    e.record.status = TaskStatus::Killed;
+                    e.record.ended_at = Some(now);
+                    e.record.end_reason = Some("stopped:script-lease".into());
+                    let _ = e.status_tx.send(TaskStatus::Killed);
+                    let _ = registry::persist_record(&home, &e.record);
+                    crate::events::emit(
+                        &home,
+                        Some(&sid),
+                        "task.exit",
+                        Some(tid),
+                        serde_json::json!({"status": "killed", "end_reason": "stopped:script-lease"}),
+                    );
+                }
+            }
+        }
+
+        let mut victims: Vec<(String, u32)> = Vec::new();
+        for e in st.registry.tasks.values_mut() {
+            let owned =
+                e.record.session_id == sid && e.record.script_lease.as_deref() == Some(lease_id);
+            if !owned || !e.owns_live_group() || e.record.pid == 0 {
+                continue;
+            }
+            e.request_kill("stopped:script-lease");
+            victims.push((e.record.task_id.clone(), e.record.pid));
+        }
+        (sid, home, queued_ids, victims)
+    };
+    crate::events::emit(
+        &home,
+        Some(&sid),
+        "script_lease.revoked",
+        None,
+        serde_json::json!({
+            "lease_id": lease_id,
+            "cancelled_queued": queued_ids.len(),
+            "stopped_running": victims.len(),
+        }),
+    );
+    for (tid, pid) in &victims {
+        let _ = task::signal_group(*pid, task::SIGTERM);
+        spawn_kill_reaper(state, tid, *pid);
+    }
+    Ok(RevokeScriptLeaseOk {
+        cancelled_queued: queued_ids.len(),
+        stopped_running: victims.len(),
     })
 }
 
@@ -5526,6 +5824,8 @@ mod tests {
             label: None,
             nice: 0,
             queued,
+            queue_ms: None,
+            script_lease: None,
         }
     }
 
@@ -5704,6 +6004,8 @@ mod tests {
                 origin: None,
                 key: None,
                 label: None,
+                shell: None,
+                script_lease: None,
                 out_path,
                 queued_at_ms: now_ms(),
             };
@@ -5764,6 +6066,8 @@ mod tests {
                 origin: None,
                 key: None,
                 label: None,
+                shell: None,
+                script_lease: None,
                 out_path: home.join("out"),
                 queued_at_ms: 1,
             });
@@ -5813,6 +6117,8 @@ mod tests {
                 origin: None,
                 key: None,
                 label: None,
+                shell: None,
+                script_lease: None,
                 out_path: home.join("out"),
                 queued_at_ms: 1,
             });
@@ -6065,6 +6371,185 @@ mod tests {
         .unwrap();
         assert_eq!(ids_of(lookup), vec!["sh_old_fg"]);
 
+        writer.abort();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn revoke_script_lease_cancels_queued_and_rejects_late_start() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-lease-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let (tx, mut _rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx, writer.abort_handle());
+        let mut rec = sample_shell(&home, "sh_lease_q", 0, true);
+        rec.script_lease = Some("lease-1".into());
+        rec.started_at = now_ms().saturating_sub(250);
+        {
+            let mut st = state.lock().unwrap();
+            let output = std::sync::Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            st.registry
+                .tasks
+                .insert(rec.task_id.clone(), TaskEntry::bare(rec, output));
+            st.load_queue.push_back(QueuedShell {
+                task_id: "sh_lease_q".into(),
+                session_id: "sess".into(),
+                conn_id: 1,
+                kind: TaskKind::Shell,
+                command: "sleep 30".into(),
+                cwd: "/tmp".into(),
+                env: HashMap::new(),
+                timeout_ms: None,
+                origin: Some(Origin {
+                    via: "bash-fg".into(),
+                    child_id: None,
+                    run_id: None,
+                }),
+                key: None,
+                label: None,
+                shell: None,
+                script_lease: Some("lease-1".into()),
+                out_path: home.join("out"),
+                queued_at_ms: 1,
+            });
+        }
+
+        // Wait timeout while queued must report queued: true and queue_ms.
+        let waited = handle_wait(&state, 1, "sh_lease_q", 10).await.unwrap();
+        assert!(!waited.done);
+        assert!(waited.queued);
+        assert!(waited.queue_ms.unwrap_or(0) >= 200);
+
+        // Revoking the lease atomically cancels queued tasks.
+        let revoked = handle_revoke_script_lease(&state, 1, "lease-1").unwrap();
+        assert_eq!(revoked.cancelled_queued, 1);
+        assert_eq!(revoked.stopped_running, 0);
+        {
+            let st = state.lock().unwrap();
+            let e = &st.registry.tasks["sh_lease_q"];
+            assert_eq!(e.record.status, TaskStatus::Killed);
+            assert!(!e.record.queued);
+            assert_eq!(e.record.end_reason.as_deref(), Some("stopped:script-lease"));
+            assert!(st.load_queue.is_empty());
+        }
+
+        // A late start using the revoked lease is rejected before queueing/spawning.
+        let late = handle_start(
+            &state,
+            1,
+            StartSpec {
+                kind: TaskKind::Shell,
+                command: "echo should-not-run".into(),
+                cwd: Some(home.to_string_lossy().into_owned()),
+                env: HashMap::new(),
+                timeout_ms: None,
+                origin: None,
+                key: None,
+                label: None,
+                shell: None,
+                script_lease: Some("lease-1".into()),
+            },
+        );
+        assert!(late.is_err());
+        assert!(late.unwrap_err().message.contains("revoked"));
+        writer.abort();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn start_rejects_empty_shell_path() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-badshell-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let (tx, _rx) = mpsc::channel(8);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let writer = tokio::spawn(std::future::pending::<()>());
+            install_test_session(&state, tx, writer.abort_handle());
+            let res = handle_start(
+                &state,
+                1,
+                StartSpec {
+                    kind: TaskKind::Shell,
+                    command: "echo hi".into(),
+                    cwd: None,
+                    env: HashMap::new(),
+                    timeout_ms: None,
+                    origin: None,
+                    key: None,
+                    label: None,
+                    shell: Some(ShellSpec {
+                        path: "   ".into(),
+                        args: vec!["-c".into()],
+                        command_transport: None,
+                    }),
+                    script_lease: None,
+                },
+            );
+            assert!(res.is_err());
+            assert!(res.unwrap_err().message.contains("empty shell path"));
+            writer.abort();
+        });
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn wait_at_timeout_deadline_returns_done_true() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-wd1-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let (tx, _rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx, writer.abort_handle());
+
+        let started = handle_start(
+            &state,
+            1,
+            StartSpec {
+                kind: TaskKind::Shell,
+                command: "sleep 10".into(),
+                cwd: Some(home.to_string_lossy().into_owned()),
+                env: HashMap::new(),
+                timeout_ms: Some(150),
+                origin: None,
+                key: None,
+                label: None,
+                shell: None,
+                script_lease: None,
+            },
+        )
+        .unwrap();
+
+        let waited = handle_wait(&state, 1, &started.task_id, 150).await.unwrap();
+        assert!(
+            waited.done,
+            "wait matching timeout_ms must return done:true instead of false background handoff"
+        );
         writer.abort();
         let _ = std::fs::remove_dir_all(&home);
     }

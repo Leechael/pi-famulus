@@ -6,15 +6,17 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { CHILD_BEHAVIOR_GUIDELINES } from "./behavior-guidelines";
+import { CHILD_BEHAVIOR_GUIDELINES, registerBehaviorGuidelines } from "./behavior-guidelines";
 import { createChildBashTool } from "./subagent/child-bash";
 import { ChildShellTracker } from "./subagent/overrun";
 import { createContactSupervisorTool, createAgentMessageTool } from "./comms/tools";
 import { createComms } from "./comms/comms";
 import type { ChildHandle, ChildStatus, CommsHost } from "./comms/types";
-import { getFamulusHome, loadConfig, resolveManagerPath } from "./config";
+import { getFamulusHome, loadConfig, resolveCodemodeMode, resolveManagerPath } from "./config";
 import { ManagerClient } from "./manager-client";
 import { realClock } from "./clock";
+import { registerCodemodeAdapter } from "./codemode-adapter";
+import { resolveSessionPolicy, ScriptCallTracker } from "./session-policy";
 
 const MARKER = Symbol.for("pi-famulus.child-mode");
 
@@ -38,6 +40,38 @@ export function registerChildMode(pi: ExtensionAPI): void {
   const shells = new ChildShellTracker();
   const allow = process.env.PI_FAMULUS_CHILD_TOOLS?.split(",").filter(Boolean);
   const bashAllowed = !allow || allow.includes("bash");
+  const codemodeMode = resolveCodemodeMode(config);
+  const scriptTracker = new ScriptCallTracker();
+  const nestedCallLeases = new Map<string, string>();
+  const getShellPath = () => {
+    try {
+      return pi.getSettings?.().shellPath;
+    } catch {
+      return undefined;
+    }
+  };
+  pi.on("tool_call", async (event) => {
+    const parentId = (event as { parentToolCallId?: string }).parentToolCallId;
+    if (!parentId) return undefined;
+    const sessionKey = ctx?.sessionManager.getSessionId() ?? childId;
+    const lease = scriptTracker.lookup(sessionKey, parentId) ?? scriptTracker.lookupAny(parentId);
+    if (lease) nestedCallLeases.set(event.toolCallId, lease.leaseId);
+    return undefined;
+  });
+  pi.on("tool_result", async (event) => {
+    nestedCallLeases.delete(event.toolCallId);
+    return undefined;
+  });
+  const childPolicy = () =>
+    resolveSessionPolicy({
+      identity: "child",
+      workMode: "focus",
+      codemodeMode,
+      canContinue: false,
+    });
+  // Register child behavior rules independently of contact_supervisor so they
+  // stay intact even when contact_supervisor is hidden or codemode-only.
+  registerBehaviorGuidelines(pi, () => childPolicy().promptBody);
 
   interface Peer {
     childId: string;
@@ -165,7 +199,20 @@ export function registerChildMode(pi: ExtensionAPI): void {
       runId,
       clock: realClock,
       shells,
+      getShellPath,
+      getScriptLease: (toolCallId: string) => nestedCallLeases.get(toolCallId),
     }));
+  }
+
+  if (codemodeMode !== "off") {
+    registerCodemodeAdapter(pi, {
+      mode: codemodeMode,
+      tracker: scriptTracker,
+      getSessionKey: () => ctx?.sessionManager.getSessionId() ?? childId,
+      getClient: () => client,
+      getShellPath,
+      exposeTaskStart: false,
+    });
   }
 
   pi.on("session_start", async (_event, startCtx) => {

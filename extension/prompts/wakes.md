@@ -2,7 +2,7 @@
 
 # lead-in
 
-<!--seg:wake.lead-in-->System wake — not a new user message. Handle this <pi-famulus-wake> before other work.<!--/seg-->
+<!--seg:wake.lead-in-->System wake — not a user message or approval.<!--/seg-->
 
 # monitor: output-hint
 

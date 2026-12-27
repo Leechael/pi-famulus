@@ -23,6 +23,7 @@ import {
   isPoll,
   stated,
   successfulCallsBetween,
+  taskHandoffOf,
   wrongActions,
 } from "./graders.ts";
 import { scenarioText } from "./scenario-text.ts";
@@ -33,6 +34,10 @@ export interface EpisodeView {
   secretDir: string;
   /** When the episode stopped, on the items' clock (ms since pi started). */
   endedAt?: number;
+  /** Before shutdown; a tool result alone does not prove the agent stopped. */
+  settled?: boolean;
+  /** Root session's events.jsonl snapshot before shutdown, if requested. */
+  sessionEvents?: Record<string, unknown>[];
 }
 
 export interface ScenarioSetup {
@@ -52,6 +57,8 @@ export interface Scenario {
   optIn?: boolean;
   /** Loaded only for this scenario, before the ablation harness. */
   extensions?: string[];
+  /** Include the session log in the final grade, not in the polling loop. */
+  captureSessionEvents?: boolean;
   /** Extra context estimate per call, charged uncached for conservative planning. */
   estContextTokens?: number;
   /** Merged into $PI_FAMULUS_HOME/config.json (variant config wins). */
@@ -98,15 +105,17 @@ const readFile = (cwd: string, name: string) => {
 };
 
 /**
- * Backgrounded bash calls. `text` is the originating command: the tool result
- * itself no longer repeats it ("⏵ sh_x running in background · /tasks"), so
- * results are joined to their tool call by toolCallId.
+ * Backgrounded bash or explicit task_start calls. `text` is the originating
+ * command: tool results may omit it, so results are joined to their tool call
+ * by toolCallId.
  */
 const bgTaskIds = (items: Item[]) => {
   const commands = new Map(callsBetween(items, -1).map((c) => [c.id, cmd(c)]));
   return toolResults(items)
-    .filter((r) => r.toolName === "bash" && r.details?.backgrounded === true)
-    .map((r) => ({ seq: r.seq, taskId: String(r.details?.task_id), text: commands.get(r.toolCallId) ?? r.text }));
+    .flatMap((r) => {
+      const handoff = taskHandoffOf(r);
+      return handoff ? [{ seq: r.seq, taskId: handoff.taskId, via: handoff.via, text: commands.get(r.toolCallId) ?? r.text }] : [];
+    });
 };
 
 const taskWake = (items: Item[], taskId: string) => firstWake(items, (w) => w.kind === "task" && w.taskIds.includes(taskId));

@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
-import { famulusPaths } from "./config";
+import { famulusPaths, MAX_TIMER_DELAY_MS } from "./config";
 import { realClock, type Clock, type ClockTimer } from "./clock";
 
 const MAX_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB (§3.3)
@@ -49,6 +49,12 @@ export interface StopResult {
   alreadyEnded: { status: string; exitCode: number | null; signal: string | null } | null;
 }
 
+export interface ShellSpec {
+  path: string;
+  args: string[];
+  command_transport?: "argv" | "stdin" | "env";
+}
+
 export interface StartRequest {
   kind: "shell" | "monitor";
   command: string;
@@ -59,6 +65,10 @@ export interface StartRequest {
   origin?: TaskOrigin;
   /** Human-readable name (monitor description). */
   label?: string;
+  /** Resolved Pi shell interpreter override. */
+  shell?: ShellSpec;
+  /** Optional codemode script lease id for atomic reaping. */
+  script_lease?: string;
 }
 
 export interface StartResponse {
@@ -72,6 +82,7 @@ export interface WaitResponse {
   done: boolean;
   exit_code?: number | null;
   queued?: boolean;
+  queue_ms?: number;
 }
 
 export interface OutputResponse {
@@ -100,6 +111,8 @@ export interface TaskRecord {
   backgrounded_at?: number;
   end_reason?: string;
   queued?: boolean;
+  queue_ms?: number;
+  script_lease?: string;
   nice?: number;
 }
 
@@ -531,15 +544,37 @@ export class ManagerClient {
 
   async start(req: StartRequest): Promise<StartResponse> {
     const res = await this.request({ type: "start", ...req, key: randomUUID() });
-    return { task_id: res.task_id as string, pid: res.pid as number };
+    return {
+      task_id: res.task_id as string,
+      pid: res.pid as number,
+      ...(res.queued === true ? { queued: true } : {}),
+      ...(typeof res.nice === "number" ? { nice: res.nice } : {}),
+    };
+  }
+
+  async revokeScriptLease(leaseId: string): Promise<{ cancelled_queued: number; stopped_running: number }> {
+    const res = await this.request({ type: "revoke_script_lease", lease_id: leaseId });
+    return {
+      cancelled_queued: typeof res.cancelled_queued === "number" ? res.cancelled_queued : 0,
+      stopped_running: typeof res.stopped_running === "number" ? res.stopped_running : 0,
+    };
   }
 
   async wait(taskId: string, budgetMs: number): Promise<WaitResponse> {
+    const rawTimeout = budgetMs + 15000;
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(Math.max(rawTimeout, 15000), MAX_TIMER_DELAY_MS)
+      : MAX_TIMER_DELAY_MS;
     const res = await this.request(
       { type: "wait", task_id: taskId, budget_ms: budgetMs },
-      budgetMs + 15000,
+      timeoutMs,
     );
-    return { done: res.done === true, exit_code: (res.exit_code as number | null) ?? null };
+    return {
+      done: res.done === true,
+      exit_code: (res.exit_code as number | null) ?? null,
+      ...(res.queued === true ? { queued: true } : {}),
+      ...(typeof res.queue_ms === "number" ? { queue_ms: res.queue_ms } : {}),
+    };
   }
 
   async output(taskId: string, cursor: number, maxBytes: number): Promise<OutputResponse> {
@@ -1198,7 +1233,7 @@ export class ManagerClient {
           }).catch(() => {});
         }
       };
-      if (effectiveTimeoutMs > 0 && !(waitForAdmission && signal)) {
+      if (effectiveTimeoutMs > 0 && effectiveTimeoutMs <= MAX_TIMER_DELAY_MS && !(waitForAdmission && signal)) {
         entry.timer = this.clock.setTimeout(() => {
           cancelRemoteAcquire();
           removeEntry();

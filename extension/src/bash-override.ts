@@ -12,6 +12,7 @@
  * Result details stay compatible with BashToolDetails
  * ({ truncation?, fullOutputPath? }); extension fields are added alongside.
  */
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { BoundedOutput } from "./bounded-output";
 import { Type, type Static } from "typebox";
@@ -30,6 +31,9 @@ import { scrubTty } from "./tui/conversation-view";
 import type { WorkIndex } from "./work-index";
 import type { ManagerClient } from "./manager-client";
 import { fill, PROMPTS } from "./prompts.generated";
+import { resolveSessionShell, safeShellDialect } from "./shell-dialect";
+import type { ResolvedSessionPolicy } from "./session-policy";
+import { validateCodemodeBashArgs } from "./codemode-adapter";
 import {
   appendStatus,
   bareSleepError,
@@ -49,17 +53,20 @@ import {
 const MAX_LINES = SHELL_MAX_LINES;
 const MAX_BYTES = SHELL_MAX_BYTES;
 
-const bashParameters = Type.Object({
-  command: Type.String({ description: PROMPTS["tools.bash.param.command"] }),
-  timeout: Type.Optional(
-    Type.Number({ description: PROMPTS["tools.bash.param.timeout"] }),
-  ),
-  run_in_background: Type.Optional(
-    Type.Boolean({ description: PROMPTS["tools.bash.param.run_in_background"] }),
-  ),
-});
+const bashParameters = Type.Object(
+  {
+    command: Type.String({ description: PROMPTS["tools.bash.param.command"] }),
+    timeout: Type.Optional(
+      Type.Number({ description: PROMPTS["tools.bash.param.timeout"] }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
 type BashParams = { command: string; timeout?: number; run_in_background?: boolean };
+
+/** Wait slice when running in foreground / focus / codemode mode (no auto-background). */
+const FOREGROUND_WAIT_SLICE_MS = 60_000;
 
 /**
  * Mirrors the built-in bash outputSchema (pi ≥0.99) so codemode scripts calling
@@ -72,6 +79,7 @@ const bashOutputSchema = Type.Object({
   full_output_path: Type.Optional(Type.String()),
   exit_code: Type.Number(),
   wall_time_seconds: Type.Number(),
+  queued_seconds: Type.Optional(Type.Number()),
 });
 type BashToolOutput = Static<typeof bashOutputSchema>;
 
@@ -125,6 +133,14 @@ export interface BashOverrideDeps {
   clock?: Clock;
   /** Live background work, so a backgrounded row can show its final status. */
   getIndex?: () => WorkIndex | null;
+  /** Effective session policy (orchestrate vs focus, continuation capability). */
+  getPolicy?: () => Pick<ResolvedSessionPolicy, "autoBackgroundBash" | "hostCanWake">;
+  /** Resolve active shellPath from Pi session settings. */
+  getShellPath?: () => string | undefined;
+  /** Fixed shell dialect override for deterministic cross-OS rendering in tests. */
+  shellDialect?: string;
+  /** Returns active codemode script lease ID when this call originated inside a codemode script. */
+  getScriptLease?: (toolCallId: string) => string | undefined;
 }
 
 /** Same collapsed preview as pi's default tool-result view. */
@@ -134,8 +150,11 @@ function isActiveStatus(status: string | undefined): boolean {
   return status === undefined || status === "running" || status === "pending";
 }
 
-function rejectBareSleep(command: string): string | null {
-  return bareSleepError(command, "tools.bash.error.bare-sleep");
+function rejectBareSleep(command: string, foregroundOnly = false): string | null {
+  return bareSleepError(
+    command,
+    foregroundOnly ? "tools.bash.error.bare-sleep-foreground" : "tools.bash.error.bare-sleep",
+  );
 }
 
 function resolveTimeoutMs(timeoutSeconds: number | undefined): number | null {
@@ -164,14 +183,21 @@ async function executeLocal(
   signal: AbortSignal | undefined,
   ctx: ExtensionContext,
   clock: Clock,
+  customShellPath?: string,
 ): Promise<AgentToolResult<FamulusBashDetails | undefined>> {
   const timeoutMs = resolveTimeoutMs(params.timeout);
   const startedAtMs = clock.now();
-  // pi's own choice (Git Bash on Windows, /bin/bash on Unix): commands are
-  // written for pi's bash tool, not for whatever $SHELL is.
+  // Resolve Pi's configured shellPath (or Pi's default getShellConfig()).
   let shell: ReturnType<typeof getShellConfig>;
   try {
-    shell = getShellConfig();
+    const resolved = resolveSessionShell(customShellPath);
+    shell = {
+      shell: resolved.spec.path,
+      args: resolved.spec.args,
+      ...(resolved.spec.command_transport === "stdin" || resolved.spec.command_transport === "argv"
+        ? { commandTransport: resolved.spec.command_transport }
+        : {}),
+    };
   } catch (err) {
     throw new Error(`Failed to start shell: ${(err as Error).message}`);
   }
@@ -300,14 +326,117 @@ async function executeLocal(
 // Tool definition
 // ---------------------------------------------------------------------------
 
+const PARTIAL_TAIL_BYTES = 2048;
+const PARTIAL_MAX_LINES = 5;
+const PARTIAL_MAX_CHARS = 400;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+/**
+ * Read a safe, bounded tail snippet for the C1 auto-background receipt (D6).
+ * Never exposes `outputPath`. Distinguishes missing/empty, unreadable,
+ * whitespace-only, and truncated tails; scrubs TTY/control bytes.
+ */
+export function readPartialOutputSnippet(outputPath: string): string {
+  let size: number;
+  try {
+    size = statSync(outputPath).size;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return "No output captured yet.";
+    return "Captured output unavailable.";
+  }
+  if (size === 0) return "No output captured yet.";
+
+  let rawText: string;
+  let slicedStart = false;
+  let fd: number | undefined;
+  try {
+    fd = openSync(outputPath, "r");
+    const realSize = fstatSync(fd).size;
+    if (realSize === 0) return "No output captured yet.";
+    const start = Math.max(0, realSize - PARTIAL_TAIL_BYTES);
+    slicedStart = start > 0;
+    const len = realSize - start;
+    const buf = Buffer.alloc(len);
+    let off = 0;
+    while (off < len) {
+      const n = readSync(fd, buf, off, len - off, start + off);
+      if (n <= 0) break;
+      off += n;
+    }
+    const raw = buf.subarray(0, off);
+    let text = raw.toString("utf8");
+    if (slicedStart) {
+      text = text.replace(/^\uFFFD+/, "");
+    }
+    rawText = text;
+  } catch {
+    return "Captured output unavailable.";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const cleaned = scrubTty(rawText)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(CONTROL_CHARS_RE, "");
+
+  if (cleaned.trim().length === 0) {
+    return "Output captured so far: (whitespace only).";
+  }
+
+  const withoutTrailingBlank = cleaned.replace(/\n+$/, "");
+  const allLines = withoutTrailingBlank.split("\n");
+  const keptLines = allLines.slice(-PARTIAL_MAX_LINES);
+  let snippet = keptLines.join("\n");
+  const charTruncated = snippet.length > PARTIAL_MAX_CHARS;
+  if (charTruncated) {
+    let start = snippet.length - PARTIAL_MAX_CHARS;
+    // Avoid starting on a trailing UTF-16 low surrogate.
+    if (start > 0 && snippet.charCodeAt(start) >= 0xdc00 && snippet.charCodeAt(start) <= 0xdfff) {
+      start++;
+    }
+    snippet = snippet.slice(start);
+  }
+  const truncated = slicedStart || allLines.length > PARTIAL_MAX_LINES || charTruncated;
+  const header = truncated ? "Output captured so far (truncated tail):" : "Output captured so far:";
+  return `${header}\n${snippet}`;
+}
+
+export function describeBashTool(
+  deps: Pick<BashOverrideDeps, "config" | "getPolicy" | "getShellPath" | "shellDialect">,
+): { description: string; promptSnippet: string } {
+  const policy = deps.getPolicy?.() ?? { autoBackgroundBash: true, hostCanWake: true };
+  const dialect = deps.shellDialect ?? safeShellDialect(deps.getShellPath?.());
+  const foregroundBudgetLabel = `${Math.round((deps.config?.foregroundBudgetMs ?? 20_000) / 1000)}s`;
+  return {
+    description: policy.autoBackgroundBash
+      ? fill("tools.bash.description", { shell: dialect, foregroundBudget: foregroundBudgetLabel })
+      : fill("tools.bash.description.foreground", { shell: dialect }),
+    promptSnippet: policy.autoBackgroundBash
+      ? PROMPTS["tools.bash.snippet"]
+      : PROMPTS["tools.bash.snippet.foreground"],
+  };
+}
+
 export function createBashOverride(
   deps: BashOverrideDeps,
 ): ToolDefinition<typeof bashParameters, FamulusBashDetails | undefined> {
+  const policyNow = () =>
+    deps.getPolicy?.() ?? { autoBackgroundBash: true, hostCanWake: true };
+  const { description, promptSnippet } = describeBashTool(deps);
+
   return {
     name: "bash",
     label: "Bash",
-    description: fill("tools.bash.description", { maxLines: MAX_LINES, maxKb: MAX_BYTES / 1024 }),
-    promptSnippet: PROMPTS["tools.bash.snippet"],
+    description,
+    promptSnippet,
     promptGuidelines: [...PROMPTS["tools.bash.rules"]],
     parameters: bashParameters,
     outputSchema: bashOutputSchema,
@@ -345,21 +474,41 @@ export function createBashOverride(
       }
       return toolComponent(out) as never;
     },
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       const input = params as BashParams;
+      const policy = policyNow();
+      const scriptLease = deps.getScriptLease?.(toolCallId);
+      const isScriptCall = scriptLease !== undefined;
+      if (isScriptCall) {
+        // Strict check inside Codemode scripts: reject run_in_background & unknown fields.
+        validateCodemodeBashArgs(params, { exposeTaskStart: policy.hostCanWake });
+      }
+      const timeoutMs = resolveTimeoutMs(input.timeout);
+      // D1: When the caller explicitly requests a hard timeout at or before the
+      // foreground budget, wait for terminal completion instead of returning a
+      // false "continues in the background" receipt while the daemon kills it.
+      const autoBg =
+        !isScriptCall &&
+        policy.autoBackgroundBash &&
+        (timeoutMs === null || timeoutMs > deps.config.foregroundBudgetMs);
+      const allowExplicitLegacyBg = !isScriptCall && policy.hostCanWake && input.run_in_background === true;
 
-      const sleepError = rejectBareSleep(input.command);
+      const sleepError = rejectBareSleep(input.command, isScriptCall || !policy.hostCanWake);
       if (sleepError) throw new Error(sleepError);
+
+      const shellPath = deps.getShellPath?.();
+      // Validate explicit shellPath up front (never silently fall back to /bin/sh).
+      const resolvedShell = resolveSessionShell(shellPath);
 
       const client = deps.getClient();
       const managed = client !== null && (await client.ensureAvailable());
       if (!managed || client === null) {
         // Degraded mode: run locally like the built-in bash tool.
-        return executeLocal(input, signal, ctx, deps.clock ?? realClock);
+        return executeLocal(input, signal, ctx, deps.clock ?? realClock, shellPath);
       }
 
-      const timeoutMs = resolveTimeoutMs(input.timeout);
-      const startedAtMs = (deps.clock ?? realClock).now();
+      const clock = deps.clock ?? realClock;
+      const startedAtMs = clock.now();
       let start;
       try {
         start = await client.start({
@@ -367,86 +516,165 @@ export function createBashOverride(
           command: input.command,
           cwd: ctx.cwd,
           env: fullEnv(ctx, deps),
-          run_in_background: input.run_in_background === true,
+          run_in_background: allowExplicitLegacyBg,
           timeout_ms: timeoutMs,
-          origin: { via: input.run_in_background === true ? "bash-bg" : "bash-fg" },
+          origin: { via: allowExplicitLegacyBg ? "bash-bg" : "bash-fg" },
+          shell: resolvedShell.spec,
+          ...(scriptLease ? { script_lease: scriptLease } : {}),
         });
-      } catch {
+      } catch (err) {
+        if (isScriptCall) {
+          throw new Error(
+            `Failed to start shell in manager: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         // Manager request failed mid-session; degrade to local execution.
-        return executeLocal(input, signal, ctx, deps.clock ?? realClock);
+        return executeLocal(input, signal, ctx, clock, shellPath);
       }
-      deps.trackTask(start.task_id, { kind: "shell", command: input.command, cwd: ctx.cwd, queued: start.pid === 0, nice: start.nice });
+      const startQueued = start.queued === true || start.pid === 0;
+      deps.trackTask(start.task_id, { kind: "shell", command: input.command, cwd: ctx.cwd, queued: startQueued, nice: start.nice });
       const outputPath = taskOutputPath(deps.home, deps.sessionId(), start.task_id);
 
-      if (input.run_in_background === true) {
+      if (allowExplicitLegacyBg) {
         deps.markNotifyOnExit(start.task_id);
         return {
           content: [
             {
               type: "text",
-              text: formatBackgroundNotice(start.task_id, input.command, outputPath, {
-                queued: start.pid === 0,
-              }),
+              text: startQueued
+                ? fill("tools.task_start.result.queued", { taskId: start.task_id })
+                : fill("tools.task_start.result.running", { taskId: start.task_id }),
             },
           ],
           details: { fullOutputPath: outputPath, backgrounded: true, task_id: start.task_id },
         };
       }
 
-      if (start.pid === 0) {
+      if (startQueued && !isScriptCall) {
         onUpdate?.({
-          content: [{ type: "text", text: `Task ${start.task_id} is queued(load) — waiting for load to drop…` }],
+          content: [{ type: "text", text: `Task ${start.task_id} is queued for capacity.` }],
           details: { fullOutputPath: outputPath, task_id: start.task_id },
         });
       }
 
-      // Foreground: wait up to the budget, then move to background.
-      let waitResult;
-      try {
-        waitResult = await withAbort(waitForShell(client, start.task_id, deps.config.foregroundBudgetMs), signal, () => {
-          client.stop(start.task_id, "tool").catch(() => {});
-        });
-      } catch (err) {
-        if ((err as Error).message === "aborted") {
-          throw new Error("Command aborted (background task stopped)");
+      // Foreground execution:
+      // - Direct orchestrate parent: wait up to foregroundBudgetMs (queue + run), then background.
+      // - Focus mode / Child / Non-continuing / Codemode script: NEVER auto-background.
+      let waitResult: { done: boolean; exit_code?: number | null; queued?: boolean; queue_ms?: number };
+      let queueMs = 0;
+      if (autoBg) {
+        try {
+          waitResult = await withAbort(waitForShell(client, start.task_id, deps.config.foregroundBudgetMs), signal, () => {
+            client.stop(start.task_id, "tool").catch(() => {});
+          });
+        } catch (err) {
+          if ((err as Error).message === "aborted") {
+            throw new Error("Command aborted (background task stopped)");
+          }
+          // Lost contact with the manager while waiting; omit outputPath while active.
+          deps.markNotifyOnExit(start.task_id);
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  `Lost contact with pi-famulus while waiting for task ${start.task_id}. ` +
+                  "The command may still be running. Use task_list/task_output to check on it once the manager is back.",
+              },
+            ],
+            details: { fullOutputPath: outputPath, backgrounded: true, task_id: start.task_id },
+          };
         }
-        // Lost contact with the manager while waiting; the task may still run.
-        deps.markNotifyOnExit(start.task_id);
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                `Lost contact with pi-famulus while waiting for task ${start.task_id}. ` +
-                `The command may still be running. Output: ${outputPath}. ` +
-                "Use task_list/task_output to check on it once the manager is back.",
-            },
-          ],
-          details: { fullOutputPath: outputPath, backgrounded: true, task_id: start.task_id },
-        };
-      }
 
-      if (!waitResult.done) {
-        const stillQueued = waitResult.queued === true;
-        deps.trackTask(start.task_id, {
-          kind: "shell",
-          command: input.command,
-          cwd: ctx.cwd,
-          queued: stillQueued,
-          nice: start.nice,
-        });
-        deps.markNotifyOnExit(start.task_id);
-        return {
-          content: [
-            {
-              type: "text",
-              text: formatBackgroundNotice(start.task_id, input.command, outputPath, {
-                queued: stillQueued,
-              }),
-            },
-          ],
-          details: { fullOutputPath: outputPath, backgrounded: true, task_id: start.task_id },
-        };
+        if (!waitResult.done) {
+          // D1: recheck status once before emitting a background receipt so an
+          // exit or timeout kill landing right at the budget deadline resolves inline.
+          let settledProbe: { status: string; exit_code: number | null } | null = null;
+          try {
+            const p = await client.output(start.task_id, 0, 1);
+            if (p.status !== "running") {
+              settledProbe = { status: p.status, exit_code: p.exit_code };
+            }
+          } catch {
+            // Proceed with background receipt if the probe itself fails.
+          }
+          if (settledProbe) {
+            waitResult = {
+              done: true,
+              exit_code: settledProbe.exit_code,
+              queued: false,
+              queue_ms: waitResult.queue_ms,
+            };
+          } else {
+            const stillQueued = waitResult.queued === true;
+            const elapsedMs = Math.max(0, clock.now() - startedAtMs);
+            deps.trackTask(start.task_id, {
+              kind: "shell",
+              command: input.command,
+              cwd: ctx.cwd,
+              queued: stillQueued,
+              nice: start.nice,
+            });
+            deps.markNotifyOnExit(start.task_id);
+            const outputSoFar = stillQueued ? undefined : readPartialOutputSnippet(outputPath);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: formatBackgroundNotice(start.task_id, input.command, outputPath, {
+                    queued: stillQueued,
+                    elapsedMs,
+                    ...(outputSoFar !== undefined ? { outputSoFar } : {}),
+                  }),
+                },
+              ],
+              details: { fullOutputPath: outputPath, backgrounded: true, task_id: start.task_id },
+            };
+          }
+        }
+        queueMs = waitResult.queue_ms ?? 0;
+      } else {
+        // Non-auto-backgrounding wait: timeout counts strictly from execution start (leaving queue).
+        let startedRunning = !startQueued;
+        let runDeadline = startedRunning && timeoutMs !== null ? clock.now() + timeoutMs : null;
+        for (;;) {
+          const slice =
+            runDeadline === null
+              ? FOREGROUND_WAIT_SLICE_MS
+              : Math.min(FOREGROUND_WAIT_SLICE_MS, Math.max(1, runDeadline - clock.now()));
+          try {
+            waitResult = await withAbort(waitForShell(client, start.task_id, slice), signal, () => {
+              client.stop(start.task_id, "tool").catch(() => {});
+            });
+          } catch (err) {
+            if ((err as Error).message === "aborted") {
+              throw new Error("Command aborted (task stopped)");
+            }
+            throw new Error(
+              `Lost contact with pi-famulus while waiting for task ${start.task_id}: ${(err as Error).message}`,
+            );
+          }
+          if (waitResult.done) {
+            queueMs = waitResult.queue_ms ?? queueMs;
+            break;
+          }
+          if (waitResult.queue_ms !== undefined) queueMs = waitResult.queue_ms;
+          if (!startedRunning && !waitResult.queued) {
+            startedRunning = true;
+            if (timeoutMs !== null) runDeadline = clock.now() + timeoutMs;
+          }
+          if (runDeadline !== null && clock.now() >= runDeadline) {
+            await client.stop(start.task_id, "timeout").catch(() => {});
+            const collected = await collectOutput(client, start.task_id).catch(() => null);
+            const text = collected ? formatFinishedOutput(collected, outputPath).text : "";
+            const queueSeconds = Math.round(queueMs / 100) / 10;
+            const status = fill("tools.bash.result.timed-out", {
+              timeout: input.timeout ?? 0,
+              queueSeconds,
+            });
+            throw new Error(appendStatus(text, status));
+          }
+        }
       }
 
       const collected = await collectOutput(client, start.task_id);
@@ -458,23 +686,26 @@ export function createBashOverride(
         throw new Error(appendStatus(text, await killedStatus(client, start.task_id, input.timeout)));
       }
       if (exitCode === null) {
-        // Completed but the exit code was unobservable: no honest
-        // structured shape (exit_code is required, and a sentinel like -1
-        // would misclassify success as failure), so omit structuredContent
-        // and let codemode scripts fall back to the text content.
+        if (isScriptCall) {
+          throw new Error(appendStatus(text, "Command terminated without an observable exit code"));
+        }
         return { content: [{ type: "text", text }], details };
       }
       const { output: structuredText, truncated: structuredTruncated } = structuredOutput(collected.text);
+      const queuedSeconds = queueMs > 0 ? Math.round(queueMs / 100) / 10 : undefined;
       const structuredContent: BashToolOutput = {
         output: structuredText,
         truncated: structuredTruncated || collected.windowed,
         full_output_path: outputPath,
         exit_code: exitCode,
-        wall_time_seconds: wallSeconds(startedAtMs, (deps.clock ?? realClock).now()),
+        wall_time_seconds: wallSeconds(startedAtMs, clock.now()),
+        ...(queuedSeconds !== undefined ? { queued_seconds: queuedSeconds } : {}),
       };
       if (exitCode !== 0) {
         // Mirror the built-in bash tool: non-zero exits resolve to an isError
         // result carrying structuredContent instead of rejecting.
+        // In Codemode, outputSchema + structuredContent means await tools.bash(...)
+        // resolves normally with { exit_code: <non-zero>, ... }.
         return {
           content: [{ type: "text", text: appendStatus(text, await exitedStatus(client, start.task_id, exitCode)) }],
           details,

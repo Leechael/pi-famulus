@@ -48,9 +48,16 @@ export function waitShape(command: string): WaitShape | null {
   return null;
 }
 
+export interface WaitGuardContext {
+  hostCanWake?: boolean;
+  autoBackgroundBash?: boolean;
+  isScriptCall?: boolean;
+}
+
 export interface WaitGuardOptions {
   enabled: boolean;
   onBlock?: (info: { kind: WaitShape["kind"]; what: string }) => void;
+  getContext?: (event: { toolCallId: string; parentToolCallId?: string }) => WaitGuardContext;
 }
 
 export function installWaitGuard(pi: Pick<ExtensionAPI, "on">, opts: WaitGuardOptions): void {
@@ -62,7 +69,22 @@ export function installWaitGuard(pi: Pick<ExtensionAPI, "on">, opts: WaitGuardOp
     const shape = waitShape(command);
     if (!shape) return;
     opts.onBlock?.({ kind: shape.kind, what: shape.what });
-    const reason = fill(shape.kind === "wait" ? "guards.error.wait-sleep" : "guards.error.wait-detach", { what: shape.what });
+    const ctx = opts.getContext?.({
+      toolCallId: event.toolCallId,
+      parentToolCallId: (event as { parentToolCallId?: string }).parentToolCallId,
+    });
+    const foregroundOnly = ctx?.isScriptCall === true || ctx?.hostCanWake === false;
+    const promptId =
+      shape.kind === "wait"
+        ? foregroundOnly
+          ? "guards.error.wait-sleep-foreground"
+          : "guards.error.wait-sleep"
+        : foregroundOnly
+          ? "guards.error.wait-detach-foreground"
+          : ctx?.autoBackgroundBash === false
+            ? "guards.error.wait-detach-focus"
+            : "guards.error.wait-detach";
+    const reason = fill(promptId, { what: shape.what });
     return { block: true, reason };
   });
 }

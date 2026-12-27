@@ -9,6 +9,10 @@ import { homedir } from "node:os";
 import { delimiter, join, win32 } from "node:path";
 import { describeNativeLookup, resolveNativeManagerPath } from "./native-manager.js";
 
+export interface FamulusCodemodeConfig {
+  mode?: "off" | "on" | "only";
+}
+
 export interface FamulusConfig {
   /** Foreground budget for bash before auto-backgrounding (ms). */
   foregroundBudgetMs: number;
@@ -17,6 +21,10 @@ export interface FamulusConfig {
   /** Explicit path to the pi-famulus binary, or null for auto-resolution. */
   managerPath: string | null;
   logLevel: "debug" | "info" | "warn" | "error";
+  /** Session work mode preference: "orchestrate" (default) or "focus". */
+  workMode?: "orchestrate" | "focus";
+  /** Codemode integration mode: "off" (default), "on", or "only". */
+  codemode?: FamulusCodemodeConfig;
   /** End a run that keeps making only no-op/status calls (src/idle-turn-guard.ts). */
   idleTurnGuard?: boolean;
   /** Block bash that waits (`sleep N`, sleep loops) or detaches (`&`, nohup); src/wait-guard.ts. */
@@ -138,6 +146,8 @@ export const DEFAULT_CONFIG: FamulusConfig = {
   subagentBudgetMs: 45000,
   managerPath: null,
   logLevel: "info",
+  workMode: "orchestrate",
+  codemode: { mode: "off" },
   idleTurnGuard: true,
   waitGuard: true,
   pollGuard: true,
@@ -233,6 +243,15 @@ export function loadConfig(home: string = getFamulusHome()): FamulusConfig {
     obj.logLevel === "error"
   ) {
     config.logLevel = obj.logLevel;
+  }
+  if (obj.workMode === "orchestrate" || obj.workMode === "focus") {
+    config.workMode = obj.workMode;
+  }
+  if (typeof obj.codemode === "object" && obj.codemode !== null) {
+    const cm = obj.codemode as Record<string, unknown>;
+    if (cm.mode === "off" || cm.mode === "on" || cm.mode === "only") {
+      config.codemode = { mode: cm.mode };
+    }
   }
   if (typeof obj.session === "object" && obj.session !== null) {
     const section = obj.session as Record<string, unknown>;
@@ -350,4 +369,28 @@ export function shouldDetachOnShutdown(
   if (flag === "1" || flag === "true") return true;
   if (flag === "0" || flag === "false") return false;
   return config.session?.detachOnShutdown === true;
+}
+
+/** Resolve configured Codemode mode (env PI_FAMULUS_CODEMODE > config.codemode.mode > "off"). */
+export function resolveCodemodeMode(
+  config: FamulusConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): "off" | "on" | "only" {
+  const flag = env.PI_FAMULUS_CODEMODE;
+  if (flag === "off" || flag === "on" || flag === "only") return flag;
+  if (config.codemode?.mode === "off" || config.codemode?.mode === "on" || config.codemode?.mode === "only") {
+    return config.codemode.mode;
+  }
+  return "off";
+}
+
+/** Resolve configured work mode (env PI_FAMULUS_WORK_MODE > config.workMode > "orchestrate"). */
+export function resolveWorkMode(
+  config: FamulusConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): "orchestrate" | "focus" {
+  const flag = env.PI_FAMULUS_WORK_MODE;
+  if (flag === "orchestrate" || flag === "focus") return flag;
+  if (config.workMode === "orchestrate" || config.workMode === "focus") return config.workMode;
+  return "orchestrate";
 }

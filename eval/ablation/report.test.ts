@@ -23,15 +23,15 @@ const many = (variant: string, scenario: string, passes: number, n: number) =>
 it("flags a 20pp drop as load-bearing, a flat segment as slop, and alarms on a load-bearing control", () => {
   const report = buildReport([
     ...many("baseline", "bg-end-turn", 9, 10),
-    ...many("guidelines.end-turn-after-bg", "bg-end-turn", 5, 10), // -40pp
-    ...many("rules.bash-no-poll", "bg-end-turn", 9, 10), // 0pp
-    ...many("rules.pi-env", "bg-end-turn", 6, 10), // control, -30pp
+    ...many("guidelines.role-orchestrate", "bg-end-turn", 5, 10), // -40pp
+    ...many("rules.monitor-use", "bg-end-turn", 9, 10), // 0pp
+    ...many("rules.task-id-bash", "bg-end-turn", 6, 10), // control, -30pp
   ]);
   const verdicts = report.slice(report.indexOf("## Segment verdicts")).split("\n");
   const verdict = (id: string) => verdicts.find((l) => l.startsWith(`| ${id}`)) ?? "";
-  assert.match(verdict("guidelines.end-turn-after-bg"), /\| load-bearing \| -40pp/);
-  assert.match(verdict("rules.bash-no-poll"), /\| slop \|/);
-  assert.match(verdict("rules.pi-env"), /control came out load-bearing/);
+  assert.match(verdict("guidelines.role-orchestrate"), /\| load-bearing \| -40pp/);
+  assert.match(verdict("rules.monitor-use"), /\| slop \|/);
+  assert.match(verdict("rules.task-id-bash"), /control came out load-bearing/);
   assert.match(verdict("wake.lead-in"), /\| untested \|/);
   assert.match(report, /50% \(5\/10\) \[24–76\] Δ-40pp \*\*▼\*\*/);
 });

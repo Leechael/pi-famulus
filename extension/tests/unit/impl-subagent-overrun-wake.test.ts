@@ -209,15 +209,13 @@ describe("subagent-overrun wake under an opt-in hard ceiling (review P2, PR #34)
 });
 
 describe("behavior guidelines on the overrun wake", () => {
-  it("say the subagent was not stopped, name the three actions, and the no-action outcome", () => {
+  it("directs inspection and names the three actions", () => {
     const bullet = BEHAVIOR_GUIDELINES.split("\n").find((l) => l.includes('kind="subagent-overrun"'));
     expect(bullet).toBeDefined();
-    expect(bullet).toContain("is not stopped");
-    expect(bullet).toContain("if it is waiting on a foreground shell");
-    expect(bullet).toContain('subagent({action:"extend", run_id, child_id, timeout_ms})');
-    expect(bullet).toContain("agent_message to steer it");
-    expect(bullet).toContain('subagent({action:"interrupt", run_id, child_id})');
-    expect(bullet).toContain("If you do none of these it keeps running and the reminder comes again.");
+    expect(bullet).toContain("inspect the overdue child");
+    expect(bullet).toContain("extend");
+    expect(bullet).toContain("steer");
+    expect(bullet).toContain("interrupt");
     expect(bullet!.toLowerCase()).not.toContain("keep working");
   });
 });

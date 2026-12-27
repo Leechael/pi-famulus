@@ -1,8 +1,27 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { it } from "node:test";
+import { hasRunningWork } from "./sandbox.ts";
+
+it("regression: episodes can settle on an empty manager list, regardless of human-readable wording", { skip: process.platform === "win32" }, (t) => {
+  const home = mkdtempSync("/tmp/list-test-");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const manager = join(home, "manager");
+  const sb = { famulusHome: home, env: { PI_FAMULUS_MANAGER_PATH: manager } };
+  writeFileSync(manager, `#!/bin/sh
+if [ "$3 $4" = "ls --json" ]; then
+  cat "$2/rows"
+else
+  echo "nothing running (--all adds finished work)"
+fi
+`, { mode: 0o700 });
+  for (const rows of [[], [{ kind: "shell" }], [{ kind: "agent" }]]) {
+    writeFileSync(join(home, "rows"), JSON.stringify(rows));
+    assert.equal(hasRunningWork(sb), rows.length > 0);
+  }
+});
 
 it("a sandbox in a long TMPDIR exposes a usable socket at its full configured path", {
   skip: process.platform !== "linux" && process.platform !== "darwin",

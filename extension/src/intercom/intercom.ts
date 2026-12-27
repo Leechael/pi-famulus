@@ -167,6 +167,8 @@ export interface IntercomDeps {
   extensionDirs?: string[];
   /** Dynamically evaluated per turn: require local confirmation for consequential peer requests. */
   getPeerApproval?: () => boolean;
+  /** Report active session work_mode and background capability on registration. */
+  getSessionPolicy?: () => { workMode: "orchestrate" | "focus"; backgroundCapable: boolean };
 }
 
 /**
@@ -251,16 +253,20 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     manualCompactionRefresh = undefined;
   }
 
-  const sessionRecord = (status: string) => ({
-    id: sessionId,
-    caps: ["read_receipts", "idle_state_v1"],
-    name: sessionName,
-    cwd,
-    status,
-    pid: process.pid,
-    updated_at: lastActiveMs(lastCtx) || undefined,
-    herdr_pane_id: process.env.HERDR_PANE_ID || undefined,
-  });
+  const sessionRecord = (status: string) => {
+    const policy = deps.getSessionPolicy?.();
+    return {
+      id: sessionId,
+      caps: ["read_receipts", "idle_state_v1"],
+      name: sessionName,
+      cwd,
+      status,
+      pid: process.pid,
+      updated_at: lastActiveMs(lastCtx) || undefined,
+      herdr_pane_id: process.env.HERDR_PANE_ID || undefined,
+      ...(policy ? { work_mode: policy.workMode, background_capable: policy.backgroundCapable } : {}),
+    };
+  };
 
   const notify = (m: string, level: "info" | "warning" | "error" = "info") => {
     try {
@@ -1046,6 +1052,10 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
       // Directory failure never eats the user's input or guesses a target.
     }
   });
+  const INTERCOM_SECTION = "pi-famulus-intercom";
+  const intercomSectionText = () =>
+    crossSessionPrompt({ peerApproval: deps.getPeerApproval?.() === true });
+
   pi.on("before_agent_start", async (event, ctx) => {
     if (!useContext(ctx)) return;
     clearManualCompactionRefresh();
@@ -1055,7 +1065,35 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const promptEpoch = epoch;
     await register("busy").catch(() => {});
     if (stopped || epoch !== promptEpoch || !useContext(ctx)) return;
-    return { systemPrompt: `${event.systemPrompt}\n\n${crossSessionPrompt({ peerApproval: deps.getPeerApproval?.() === true })}` };
+    if (event.systemPromptOptions) {
+      if (!event.systemPromptOptions.sections) event.systemPromptOptions.sections = {};
+      event.systemPromptOptions.sections[INTERCOM_SECTION] = intercomSectionText();
+      return;
+    }
+    return { systemPrompt: `${event.systemPrompt}\n\n${intercomSectionText()}` };
+  });
+
+  pi.on("context_with_system", (event) => {
+    if (!registered || !transport.isUp()) return undefined;
+    const expected = `<${INTERCOM_SECTION}>\n${intercomSectionText()}\n</${INTERCOM_SECTION}>`;
+    let current: string | null | undefined;
+    for (const message of event.messages) {
+      if (message.role === "system" && message.sections && INTERCOM_SECTION in message.sections) {
+        current = message.sections[INTERCOM_SECTION];
+      }
+    }
+    if (current === expected) return undefined;
+    return {
+      messages: [
+        ...event.messages,
+        {
+          role: "system" as const,
+          content: "",
+          sections: { [INTERCOM_SECTION]: expected },
+          timestamp: Date.now(),
+        },
+      ],
+    };
   });
 
   pi.registerMessageRenderer?.(CROSS_SESSION_MESSAGE_TYPE, (message: any, _options: any, theme: any) => {

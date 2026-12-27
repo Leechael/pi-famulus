@@ -7,10 +7,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -419,35 +419,79 @@ pub struct ProcessParts {
 /// stdout and stderr come back as platform tee sources; [`start_tee`] reads
 /// them. On Unix, keeping them as descriptors lets the daemon park readers
 /// and carry pipes across an in-place upgrade.
-pub fn spawn_process(command: &str, cwd: &str, env: &HashMap<String, String>) -> io::Result<ProcessParts> {
+pub fn spawn_process(
+    command: &str,
+    cwd: &str,
+    env: &HashMap<String, String>,
+) -> io::Result<ProcessParts> {
+    spawn_process_with_shell(command, cwd, env, None)
+}
+
+pub fn spawn_process_with_shell(
+    command: &str,
+    cwd: &str,
+    env: &HashMap<String, String>,
+    shell: Option<&crate::proto::ShellSpec>,
+) -> io::Result<ProcessParts> {
     #[cfg(unix)]
     {
-        spawn_process_unix(command, cwd, env)
+        spawn_process_unix(command, cwd, env, shell)
     }
     #[cfg(windows)]
     {
-        spawn_process_windows(command, cwd, env)
+        spawn_process_windows(command, cwd, env, shell)
     }
 }
 
+fn push_runner_args(
+    cmd: &mut tokio::process::Command,
+    command: &str,
+    shell: Option<&crate::proto::ShellSpec>,
+) -> io::Result<()> {
+    cmd.arg("__run");
+    if let Some(spec) = shell {
+        let encoded = serde_json::to_string(spec).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid shell spec: {e}"),
+            )
+        })?;
+        cmd.arg("--shell-spec").arg(encoded);
+    }
+    cmd.arg(command);
+    Ok(())
+}
+
 #[cfg(unix)]
-fn spawn_process_unix(command: &str, cwd: &str, env: &HashMap<String, String>) -> io::Result<ProcessParts> {
+fn spawn_process_unix(
+    command: &str,
+    cwd: &str,
+    env: &HashMap<String, String>,
+    shell: Option<&crate::proto::ShellSpec>,
+) -> io::Result<ProcessParts> {
     let lifeline = lifeline()?;
     let (status_read, status_write) = crate::sys::pipe_cloexec()?;
     let status_write = crate::sys::dup_cloexec_high(&status_write)?;
     let runner = runner_exe()?;
     let mut cmd = crate::sys::command_tokio(&runner);
-    cmd.arg("__run").arg(command);
+    push_runner_args(&mut cmd, command, shell)?;
     cmd.current_dir(cwd);
     // §3.3: env is the complete environment; the client builds it.
     cmd.env_clear().envs(env);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    crate::sys::apply_runner_setup_tokio(&mut cmd, lifeline.read.as_raw_fd(), status_write.as_raw_fd());
+    crate::sys::apply_runner_setup_tokio(
+        &mut cmd,
+        lifeline.read.as_raw_fd(),
+        status_write.as_raw_fd(),
+    );
 
     let mut child = cmd.spawn().map_err(|e| {
-        io::Error::new(e.kind(), format!("cannot spawn runner {}: {e}", runner.display()))
+        io::Error::new(
+            e.kind(),
+            format!("cannot spawn runner {}: {e}", runner.display()),
+        )
     })?;
     drop(status_write); // the runner has its copy at fd 4
     let status = pipe::Receiver::from_owned_fd(status_read)?;
@@ -462,11 +506,23 @@ fn spawn_process_unix(command: &str, cwd: &str, env: &HashMap<String, String>) -
         .ok_or_else(|| io::Error::other("child stderr pipe missing"))?
         .into_owned_fd()?;
     let pid = child.id().unwrap_or(0);
-    Ok(ProcessParts { child, status, pid, stdout, stderr, job_generation: 0 })
+    Ok(ProcessParts {
+        child,
+        status,
+        pid,
+        stdout,
+        stderr,
+        job_generation: 0,
+    })
 }
 
 #[cfg(windows)]
-fn spawn_process_windows(command: &str, cwd: &str, env: &HashMap<String, String>) -> io::Result<ProcessParts> {
+fn spawn_process_windows(
+    command: &str,
+    cwd: &str,
+    env: &HashMap<String, String>,
+    shell: Option<&crate::proto::ShellSpec>,
+) -> io::Result<ProcessParts> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
     use tokio::io::AsyncWriteExt;
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
@@ -486,7 +542,7 @@ fn spawn_process_windows(command: &str, cwd: &str, env: &HashMap<String, String>
 
     let runner = runner_exe()?;
     let mut cmd = crate::sys::command_tokio(&runner);
-    cmd.arg("__run").arg(command);
+    push_runner_args(&mut cmd, command, shell)?;
     cmd.current_dir(cwd);
     cmd.env_clear().envs(env);
     cmd.stdin(Stdio::piped());
@@ -495,7 +551,10 @@ fn spawn_process_windows(command: &str, cwd: &str, env: &HashMap<String, String>
     crate::sys::apply_runner_setup_tokio(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
-        io::Error::new(e.kind(), format!("cannot spawn runner {}: {e}", runner.display()))
+        io::Error::new(
+            e.kind(),
+            format!("cannot spawn runner {}: {e}", runner.display()),
+        )
     })?;
     let pid = child.id().unwrap_or(0);
     let process = child
@@ -562,8 +621,14 @@ fn spawn_process_windows(command: &str, cwd: &str, env: &HashMap<String, String>
 
 /// Open (append) the merged output file and its `.stderr` sibling.
 pub fn open_output_files(output_path: &Path) -> io::Result<(File, File)> {
-    let out = OpenOptions::new().create(true).append(true).open(output_path)?;
-    let err = OpenOptions::new().create(true).append(true).open(stderr_path_for(output_path))?;
+    let out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(output_path)?;
+    let err = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(stderr_path_for(output_path))?;
     Ok((out, err))
 }
 
@@ -675,7 +740,14 @@ pub fn spawn(
     let output = Arc::new(Mutex::new(OutputState::new(Some(out_file), 0)));
     let (tx, rx) = mpsc::channel(CHUNK_CHANNEL_CAP);
     let (_park_tx, park) = tokio::sync::watch::channel(false);
-    let tee = start_tee(Some(parts.stdout), Some(parts.stderr), output.clone(), Some(err_file), tx, park)?;
+    let tee = start_tee(
+        Some(parts.stdout),
+        Some(parts.stderr),
+        output.clone(),
+        Some(err_file),
+        tx,
+        park,
+    )?;
     let tee_remaining = Arc::new(AtomicUsize::new(2));
     for h in [tee.stdout, tee.stderr] {
         let t = tee_remaining.clone();
@@ -712,7 +784,10 @@ fn test_pump_stall() -> Option<(u64, std::time::Duration)> {
     }
     let v = std::env::var("PI_FAMULUS_TEST_PUMP_STALL").ok()?;
     let (bytes, ms) = v.split_once(':')?;
-    Some((bytes.parse().ok()?, std::time::Duration::from_millis(ms.parse().ok()?)))
+    Some((
+        bytes.parse().ok()?,
+        std::time::Duration::from_millis(ms.parse().ok()?),
+    ))
 }
 
 #[cfg(unix)]
@@ -751,7 +826,14 @@ async fn pump_unix(
             let _ = f.write_all(&chunk);
         }
         let next_cursor = out.lock().unwrap().append(&chunk);
-        if tx.send(OutputChunk { bytes: chunk, next_cursor }).await.is_err() {
+        if tx
+            .send(OutputChunk {
+                bytes: chunk,
+                next_cursor,
+            })
+            .await
+            .is_err()
+        {
             return None;
         }
     }
@@ -790,7 +872,14 @@ async fn pump_async(
             let _ = f.write_all(&chunk);
         }
         let next_cursor = out.lock().unwrap().append(&chunk);
-        if tx.send(OutputChunk { bytes: chunk, next_cursor }).await.is_err() {
+        if tx
+            .send(OutputChunk {
+                bytes: chunk,
+                next_cursor,
+            })
+            .await
+            .is_err()
+        {
             return false;
         }
     }
@@ -901,7 +990,10 @@ mod tests {
         let mut tracker = LiveCpuTracker::default();
         let at = std::time::Instant::now();
         let first = tracker.update("sh_1", at, 100, 20);
-        assert_eq!((first.user_ms, first.system_ms, first.percent), (100, 20, None));
+        assert_eq!(
+            (first.user_ms, first.system_ms, first.percent),
+            (100, 20, None)
+        );
 
         let second = tracker.update("sh_1", at + Duration::from_secs(5), 300, 40);
         assert_eq!((second.user_ms, second.system_ms), (300, 40));
@@ -910,12 +1002,20 @@ mod tests {
         // A lower visible-process aggregate preserves the total but resets
         // the interval baseline instead of hiding subsequent CPU forever.
         let third = tracker.update("sh_1", at + Duration::from_secs(10), 50, 10);
-        assert_eq!((third.user_ms, third.system_ms, third.percent), (300, 40, None));
+        assert_eq!(
+            (third.user_ms, third.system_ms, third.percent),
+            (300, 40, None)
+        );
         let fourth = tracker.update("sh_1", at + Duration::from_secs(15), 70, 20);
         assert_eq!((fourth.user_ms, fourth.system_ms), (300, 40));
         assert_eq!(fourth.percent, Some(0.6));
         tracker.retain(&HashSet::new());
-        assert_eq!(tracker.update("sh_1", at + Duration::from_secs(20), 1, 2).percent, None);
+        assert_eq!(
+            tracker
+                .update("sh_1", at + Duration::from_secs(20), 1, 2)
+                .percent,
+            None
+        );
     }
 
     #[test]
@@ -1090,9 +1190,7 @@ mod tests {
     /// Draining after `wait` alone deadlocks once the channel fills (pump stops
     /// reading → child blocks on write → wait never finishes).
     #[cfg_attr(windows, allow(dead_code))]
-    async fn wait_and_drain(
-        t: &mut SpawnedTask,
-    ) -> (std::process::ExitStatus, Vec<u8>) {
+    async fn wait_and_drain(t: &mut SpawnedTask) -> (std::process::ExitStatus, Vec<u8>) {
         let mut chunks = std::mem::replace(
             &mut t.chunks,
             mpsc::channel(1).1, // placeholder; unused after take
@@ -1136,14 +1234,22 @@ mod tests {
         let _ = &dir;
 
         let (status, collected) = wait_and_drain(&mut t).await;
-        assert_eq!(status.code(), Some(0), "runner signal: {:?}", status.signal());
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "runner signal: {:?}",
+            status.signal()
+        );
         wait_tee_idle(&t.tee_remaining).await;
 
         let text = String::from_utf8_lossy(&collected);
         assert!(text.contains("out-line"), "stdout captured: {text:?}");
         assert!(text.contains("err-line"), "stderr merged: {text:?}");
         // Child leads its own process group/session (setsid, §3.4).
-        assert!(text.contains(&format!("pgid={}\n", t.pid)), "own process group: {text:?}");
+        assert!(
+            text.contains(&format!("pgid={}\n", t.pid)),
+            "own process group: {text:?}"
+        );
 
         let st = t.output.lock().unwrap();
         assert_eq!(st.total_size, collected.len() as u64);
@@ -1156,7 +1262,9 @@ mod tests {
         let err_disk = std::fs::read(stderr_path_for(&out_path)).unwrap();
         assert_eq!(String::from_utf8_lossy(&err_disk), "err-line\n");
         // stdout must not leak into the stderr file.
-        assert!(!err_disk.windows(b"out-line".len()).any(|w| w == b"out-line"));
+        assert!(!err_disk
+            .windows(b"out-line".len())
+            .any(|w| w == b"out-line"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1195,35 +1303,59 @@ mod tests {
         let ready = tokio::time::timeout(Duration::from_secs(5), async {
             let mut bytes = Vec::new();
             while !bytes.contains(&b'\n') {
-                let c = t.chunks.recv().await.expect("shell exited before reporting its tree");
+                let c = t
+                    .chunks
+                    .recv()
+                    .await
+                    .expect("shell exited before reporting its tree");
                 bytes.extend_from_slice(&c.bytes);
             }
             String::from_utf8(bytes).unwrap()
         })
         .await
         .expect("shell must report its existing descendants before group kill");
-        let descendants: Vec<u32> = ready.split_whitespace().map(|p| p.parse().unwrap()).collect();
+        let descendants: Vec<u32> = ready
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
         assert_eq!(descendants.len(), 3, "shell and two children: {ready:?}");
-        assert_ne!(descendants[1], descendants[2], "distinct children: {ready:?}");
+        assert_ne!(
+            descendants[1], descendants[2],
+            "distinct children: {ready:?}"
+        );
         let members = crate::sys::group_members(t.pid).unwrap();
         for pid in &descendants {
             assert_ne!(*pid, t.pid, "descendant must not be the runner");
             assert!(pid_alive(*pid), "descendant {pid} must exist before kill");
-            assert!(members.contains(pid), "descendant {pid} not in group {}: {members:?}", t.pid);
+            assert!(
+                members.contains(pid),
+                "descendant {pid} not in group {}: {members:?}",
+                t.pid
+            );
         }
         assert!(pid_alive(t.pid));
         signal_group(t.pid, SIGKILL).unwrap();
         let (status, _) = wait_and_drain(&mut t).await;
         assert_eq!(status.signal(), Some(SIGKILL));
         // Reparented zombies may await init's reap; none may still run.
-        let pids = descendants.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let pids = descendants
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let ps = crate::sys::command_std("ps")
             .args(["-p", &pids, "-o", "stat="])
             .output()
             .unwrap();
-        assert!(ps.status.success() || ps.status.code() == Some(1), "ps failed: {ps:?}");
+        assert!(
+            ps.status.success() || ps.status.code() == Some(1),
+            "ps failed: {ps:?}"
+        );
         let states = String::from_utf8(ps.stdout).unwrap();
-        assert!(states.lines().all(|s| s.trim_start().starts_with('Z')), "surviving descendants: {states:?}");
+        assert!(
+            states.lines().all(|s| s.trim_start().starts_with('Z')),
+            "surviving descendants: {states:?}"
+        );
         // Signalling a dead group is a no-op: ESRCH is success. On macOS a
         // group whose last member (the reparented grandchild) is still an
         // unreaped zombie answers EPERM instead, which a stress run caught.
@@ -1266,7 +1398,10 @@ mod tests {
         let r = reported(&mut t).await;
         assert_eq!(r.code, Some(0), "{cmd}");
         let u = r.usage.expect("usage reported");
-        assert!(u.cpu_user_us >= BURN_FLOOR_US, "grandchild CPU missing: {u:?} for {cmd}");
+        assert!(
+            u.cpu_user_us >= BURN_FLOOR_US,
+            "grandchild CPU missing: {u:?} for {cmd}"
+        );
         assert!(u.max_rss_kb > 0, "{u:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1281,12 +1416,24 @@ mod tests {
     async fn runner_usage_across_exec_is_platform_dependent() {
         let dir = unique_dir("cpuexec");
         let env = HashMap::new();
-        let mut t = spawn(&format!("{BURN}; exec true"), "/", &env, &dir.join("t.output")).unwrap();
+        let mut t = spawn(
+            &format!("{BURN}; exec true"),
+            "/",
+            &env,
+            &dir.join("t.output"),
+        )
+        .unwrap();
         let u = reported(&mut t).await.usage.expect("usage reported");
         if cfg!(target_os = "macos") {
-            assert!(u.cpu_user_us < BURN_FLOOR_US, "macOS kept CPU across exec: {u:?}");
+            assert!(
+                u.cpu_user_us < BURN_FLOOR_US,
+                "macOS kept CPU across exec: {u:?}"
+            );
         } else {
-            assert!(u.cpu_user_us >= BURN_FLOOR_US, "CPU lost across exec: {u:?}");
+            assert!(
+                u.cpu_user_us >= BURN_FLOOR_US,
+                "CPU lost across exec: {u:?}"
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1298,7 +1445,13 @@ mod tests {
     async fn runner_usage_excludes_unwaited_background_work() {
         let dir = unique_dir("cpubg");
         let env = HashMap::new();
-        let mut t = spawn(&format!("{BURN} & exit 0"), "/", &env, &dir.join("t.output")).unwrap();
+        let mut t = spawn(
+            &format!("{BURN} & exit 0"),
+            "/",
+            &env,
+            &dir.join("t.output"),
+        )
+        .unwrap();
         let pid = t.pid;
         let mut chunks = std::mem::replace(&mut t.chunks, mpsc::channel(1).1);
         tokio::spawn(async move { drain_chunks(&mut chunks).await });
@@ -1314,7 +1467,10 @@ mod tests {
         let _ = t.child.wait().await;
         assert!(r.linger, "the burn should still run: {r:?}");
         let u = r.usage.expect("usage reported");
-        assert!(u.cpu_user_us < BURN_FLOOR_US, "background work counted: {u:?}");
+        assert!(
+            u.cpu_user_us < BURN_FLOOR_US,
+            "background work counted: {u:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1456,12 +1612,12 @@ mod tests {
         let open = Arc::new(AtomicUsize::new(2));
         let (park_tx, park_rx) = tokio::sync::watch::channel(false);
         let (tx, mut rx) = mpsc::channel(8);
-        tokio::spawn(async move {
-            while rx.recv().await.is_some() {}
-        });
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
         let (mut stderr_w, stderr_r) = tokio::net::unix::pipe::pipe().unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut stderr_w, b"err-before\n").await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stderr_w, b"err-before\n")
+            .await
+            .unwrap();
         let output_e = output.clone();
         let open_e = open.clone();
         let tx_e = tx.clone();
@@ -1473,15 +1629,24 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let on_disk = std::fs::read(&out_path).unwrap_or_default();
-            if on_disk.windows(b"err-before\n".len()).any(|w| w == b"err-before\n") {
+            if on_disk
+                .windows(b"err-before\n".len())
+                .any(|w| w == b"err-before\n")
+            {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "stderr pump did not write");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stderr pump did not write"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         park_tx.send(true).unwrap();
         let parked = stderr_pump.await.unwrap();
-        assert!(parked.is_some(), "stderr pump should park with the write end still open");
+        assert!(
+            parked.is_some(),
+            "stderr pump should park with the write end still open"
+        );
         assert!(output.lock().unwrap().file.is_some());
 
         // Sibling reaches EOF after the park. Park is cleared so this pump
@@ -1489,7 +1654,9 @@ mod tests {
         let stdout_park = park_tx.subscribe();
         park_tx.send(false).unwrap();
         let (mut stdout_w, stdout_r) = tokio::net::unix::pipe::pipe().unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut stdout_w, b"out-before\n").await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stdout_w, b"out-before\n")
+            .await
+            .unwrap();
         drop(stdout_w);
         let parked_out = pump_unix(stdout_r, output.clone(), tx.clone(), None, stdout_park).await;
         assert!(parked_out.is_none(), "stdout should hit EOF");
@@ -1501,7 +1668,9 @@ mod tests {
 
         // Resume the parked pipe (what start_task_io does after a failed
         // upgrade) and write more. The writer was not reopened.
-        tokio::io::AsyncWriteExt::write_all(&mut stderr_w, b"err-after\n").await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stderr_w, b"err-after\n")
+            .await
+            .unwrap();
         drop(stderr_w);
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(parked.unwrap()).unwrap();
         let parked_again = pump_unix(reader, output.clone(), tx, None, park_tx.subscribe()).await;
@@ -1513,5 +1682,4 @@ mod tests {
         assert!(text.contains("err-after\n"), "{text:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
-
 }

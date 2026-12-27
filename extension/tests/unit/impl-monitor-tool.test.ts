@@ -45,7 +45,7 @@ describe("monitor tool result rendering", () => {
 // Eval batch 1: gpt-6-luna armed a plain `grep` on the log, which exited at
 // once, then stacked three monitors and filled the wait with reads.
 describe("monitor tool description", () => {
-  it("says the command must keep following its source", () => {
+  it("guides readiness/change watching and points exit-only work to task_start", () => {
     const registry = new MonitorRegistry({
       getClient: () => null,
       sessionEnv: () => ({}),
@@ -53,19 +53,16 @@ describe("monitor tool description", () => {
       trackTask: () => {},
     });
     const d = createMonitorTool(registry).description;
-    expect(d).toMatch(/keep running/);
-    expect(d).toMatch(/tail -n \+1 -F/);
-    expect(d).toMatch(/simply wait for the next notification/);
-    expect(d).toMatch(/Do not call wait_for to wait for monitor events/);
-    expect(createMonitorTool(registry).promptGuidelines).toContainEqual(expect.stringContaining("Do not call wait_for"));
+    expect(d).toMatch(/readiness or changes/i);
+    expect(d).toMatch(/Silence is not success/);
+    expect(d).toMatch(/wake_on/);
+    expect(d).toMatch(/task_start/);
+    expect(createMonitorTool(registry).promptGuidelines).toContainEqual(expect.stringContaining("Use monitor"));
   });
 });
 
-// Eval batch 4: gpt-6-luna and k3-256k armed a monitor, then checked on it
-// once with task_list before waiting. The first "don't check" they saw was
-// in that check's result; the monitor's own result said nothing.
 describe("monitor start result", () => {
-  it("says the event will wake the model and not to check on it", async () => {
+  it("reports started status concisely without claiming readiness", async () => {
     const registry = {
       start: async () => ({ taskId: "mon_1", timeoutMs: 60_000 }),
     } as unknown as MonitorRegistry;
@@ -77,15 +74,12 @@ describe("monitor start result", () => {
       {} as never,
     );
     const text = (res.content[0] as { text: string }).text;
-    expect(text).toMatch(/^Monitor started · task mon_1 · timeout 60s/);
-    expect(text).toMatch(/<pi-famulus-wake kind="monitor">/);
-    expect(text).toMatch(/no tool call/);
+    expect(text).toMatch(/^Monitor mon_1 started \(timeout 60s\)/);
+    expect(text).toMatch(/Matching events and termination will be reported/);
+    expect(text).toMatch(/Readiness has not been observed yet/);
   });
 
-  // Eval 2026-09-30c: with "do not check on it", models still called
-  // task_list or task_output once. Claude Code's start result says what will
-  // arrive and names the polls.
-  it("says what will arrive and names the polls", async () => {
+  it("says what will arrive without repeating system rules", async () => {
     const registry = {
       start: async () => ({ taskId: "mon_1", timeoutMs: 60_000 }),
     } as unknown as MonitorRegistry;
@@ -97,11 +91,8 @@ describe("monitor start result", () => {
       {} as never,
     );
     const text = (res.content[0] as { text: string }).text;
-    expect(text).toMatch(/when it exits or times out/);
-    expect(text).toMatch(/task_list, task_output/);
-    expect(text).toMatch(/simply wait for the next notification/);
-    expect(text).toMatch(/Do not call wait_for to wait for monitor events/);
-    expect(text).toMatch(/re-arming a monitor/);
+    expect(text).toMatch(/Matching events and termination will be reported/);
+    expect(text).toMatch(/Readiness has not been observed yet/);
   });
 
   it("keeps the transcript row to the first line", () => {
@@ -147,81 +138,38 @@ describe("monitor lifecycle guidance", () => {
     /Sampling windows must not overlap and must not leave gaps \(window = interval\), or keep a cursor\/last-seen state in the script and report only new items/;
   const stagger = /If you use timeouts for several monitors, stagger them/;
 
-  it("description carries lifecycle once and keeps required behavior", () => {
+  it("description carries concise §1.3 guidance", () => {
     const description = createMonitorTool(emptyRegistry()).description;
-    expect(description).toMatch(/A monitor runs until its command exits or you stop it with task_stop: it has no time limit unless you set one/);
-    expect(description).toMatch(/Set timeout_ms \(max 1 hour\) only when the user asked for a time-bounded watch/);
-    expect(description).toMatch(expiry);
-    expect(description).toMatch(/do not re-arm monitors/);
-    expect(description).toMatch(/Do not size a timeout to how long you expect to wait/);
-    expect(description).toMatch(/Never set timeout_ms with persistent:true/);
-    expect(description).not.toMatch(/default 5 minutes/);
-    expect(description).not.toMatch(/Use persistent:true when/);
-    expect(description).toMatch(/make it the command/);
-    expect(description).toMatch(/do not add end-of-watch lines/);
-    expect(description).toMatch(stagger);
-    expect(description).toMatch(/`journalctl -f` for a source you did not start/);
-    expect(description).toMatch(/edge-triggered/);
-    expect(description).toMatch(/normally zero output, one line only for a new problem signature/);
-    expect(description).toMatch(/one recovery line/);
-    expect(description).toMatch(sampling);
-    expect(description).toMatch(/do not print a heartbeat on every check/);
-    expect(description).toMatch(/without wake_on, do not print a heartbeat on every check/);
-    expect(description).toMatch(/Without wake_on, write edge-triggered commands: normally zero output/);
-    expect(description).toMatch(/set wake_on to the problem pattern: only matching lines wake you, and task_output keeps every line/);
-    expect(description).toMatch(/Use stall_after_ms instead of heartbeats/);
-    expect(description).toMatch(/keep running/);
+    expect(description).toMatch(/Watch for readiness or changes before exit/);
     expect(description).toMatch(/Silence is not success/);
-    expect(description).toMatch(/Do not poll/);
-    expect(description).toMatch(/simply wait for the next notification/);
-    expect(description).not.toMatch(/expiry is a silent event/);
-    expect(description).not.toMatch(/liveness belongs/);
-    expect(description).not.toMatch(/same instant/);
-    expect(description).not.toMatch(/self-heartbeats/);
+    expect(description).toMatch(/Only lines matching wake_on wake you/);
+    expect(description).toMatch(/For an exit result alone, use task_start/);
   });
 
-  it("rules only add the short lifetime hint", () => {
+  it("rules keep cross-tool guidance concise without duplicating description", () => {
     const guidelines = createMonitorTool(emptyRegistry()).promptGuidelines ?? [];
-    const rules = guidelines.join("\n");
-    expect(guidelines[3]).toBe("A monitor runs until its command exits or you stop it; when you no longer need it, stop it with task_stop. Set timeout_ms only when the user asked for a time limit.");
-    expect(guidelines.at(-1)).toBe("For a monitor that stays up, set wake_on to the problem pattern so only problems wake you, and stall_after_ms instead of heartbeats.");
-    expect(rules).toMatch(/Report from the <event> itself/);
-    expect(guidelines).toHaveLength(5);
-    expect(rules).toMatch(/Use the monitor tool to watch for conditions/);
-    expect(rules).toMatch(/<pi-famulus-wake kind="monitor">/);
-    expect(rules).not.toMatch(expiry);
-    expect(rules).not.toMatch(stagger);
-    expect(rules).not.toMatch(/edge-triggered/);
-    expect(rules).not.toMatch(sampling);
-    expect(rules).not.toMatch(/liveness belongs/);
-    expect(rules).not.toMatch(/expiry is a silent event/);
+    expect(guidelines).toHaveLength(1);
+    expect(guidelines[0]).toMatch(/Use monitor to watch for readiness or condition changes/);
   });
 
-  it("params carry timeout bounds and persistent long-monitoring only", () => {
+  it("params carry timeout bounds and persistent exclusivity", () => {
     const params = JSON.parse(JSON.stringify(createMonitorTool(emptyRegistry()).parameters)) as {
       properties: { timeout_ms: { description: string }; persistent: { description: string } };
     };
-    expect(params.properties.timeout_ms.description).toMatch(/Only when the user asked for a time-bounded watch/);
-    expect(params.properties.timeout_ms.description).toMatch(/1 hour/);
-    expect(params.properties.timeout_ms.description).toMatch(/persistent:false without it stops after 300000 ms/);
-    expect(params.properties.timeout_ms.description).toMatch(/runs until its command exits or you stop it/);
-    expect(params.properties.timeout_ms.description).not.toMatch(/silent event/);
-    expect(params.properties.timeout_ms.description).not.toMatch(/Expiry ends/);
-    expect(params.properties.persistent.description).toMatch(/Not needed: a monitor without timeout_ms already runs until its command exits/);
-    expect(params.properties.persistent.description).toMatch(/persistent:false applies the 5-minute default/);
+    expect(params.properties.timeout_ms.description).toMatch(/user-requested time limit/);
+    expect(params.properties.timeout_ms.description).toMatch(/min 1000, max 3600000/);
+    expect(params.properties.timeout_ms.description).toMatch(/persistent:false applies 300000ms/);
+    expect(params.properties.timeout_ms.description).toMatch(/Exclusive with persistent:true/);
     expect(params.properties.persistent.description).toMatch(/Exclusive with timeout_ms/);
-    expect(params.properties.timeout_ms.description).toMatch(/Exclusive with persistent/);
   });
 
   it("params describe wake_on and stall_after_ms", () => {
     const params = JSON.parse(JSON.stringify(createMonitorTool(emptyRegistry()).parameters)) as {
       properties: { wake_on: { description: string }; stall_after_ms: { description: string } };
     };
-    expect(params.properties.wake_on.description).toMatch(/only matching lines wake you/);
-    expect(params.properties.wake_on.description).toMatch(/every line is still recorded for task_output/);
-    expect(params.properties.wake_on.description).toMatch(/Strongly recommended for persistent monitors/);
+    expect(params.properties.wake_on.description).toMatch(/Only matching lines trigger events/);
+    expect(params.properties.wake_on.description).toMatch(/Other lines remain in the log/);
     expect(params.properties.stall_after_ms.description).toMatch(/min 10000, max 86400000/);
-    expect(params.properties.stall_after_ms.description).toMatch(/instead of heartbeat lines/);
   });
 
   it("docs\/tools.md carries full monitor lifecycle guidance and README points to it", () => {

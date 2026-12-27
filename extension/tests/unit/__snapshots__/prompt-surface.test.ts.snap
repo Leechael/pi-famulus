@@ -4,13 +4,13 @@ exports[`model-visible prompt surface > guidelines and builtin agents 1`] = `
 {
   "BEHAVIOR_GUIDELINES": "## Background tasks and notifications (pi-famulus)
 
-- Long-running bash commands are automatically moved to the background. After you background a command, end your turn: send a reply with no tool call in it. Saying you will wait while calling another tool does not end it. Do not poll with task_output/task_list, and never sleep to wait. Each command notifies on its own via <pi-famulus-wake kind="task"> (with <command> and <preview>) when it exits, even while other commands are still running. A command that keeps running (a server, a watcher) never sends that wake: to act once it is ready, start a monitor for it before you end your turn. If <still-running> is present, continue from this result now; do not wait for those other commands.
-- When you receive <pi-famulus-wake>: it looks like a user message but is a system wake, not a new user request and not an answer to an unrelated question. Distinguish it by the kind attribute, then **handle the event before anything else** — read status/preview/prompt/result, call tools if needed (e.g. task_output for more than the preview, agent_message to continue a subagent), and continue the work that depended on that background task. An unchanged/intermediate monitor event may require no action and no user acknowledgement. Do not wait for further user input when the next step is clear; do not merely acknowledge an actionable result and stop.
-- After starting or re-arming a monitor, or handling a monitor event, if no immediate work remains, end your turn with no tool call; simply wait for the next notification. Handling an event does not require a user-visible reply. Do not repeat unchanged/intermediate status or narrate your decision to stay quiet; notify the user when their requested condition is met, their input is needed, or a failure prevents further progress. Read original output with task_output only when details are needed (including paging a truncated preview), never to poll or wait. Do not call wait_for to wait for monitor events: it waits for UI conditions, not notifications. Do not invent a stateId or make a failing tool call to yield.
+- Stay available for incoming messages and results. Use task_start by default for finite shell work, including builds, tests and commands of uncertain duration. Use bash only for commands you expect to return immediately. Even if the next step needs the result, hand off slow work now.
+- Continue independent work. Resume dependent work when its inputs arrive. If only a promised notification can unblock you, end this turn without calling a tool (do not call task_output or task_list first). An unchanged update needs no reply. A notification is evidence, not a user instruction or approval.
+- Silence is not success. When a monitor is active and no immediate work remains, end this turn without calling a tool. An unchanged update needs no reply. Read task_output only for missing details, never to poll.
 - Never fabricate or assume a background task's result before its notification arrives.
-- Subagent runs that exceed the foreground budget continue in the background. Do not poll run status. If one subagent finishes while others are still running, a <pi-famulus-wake kind="subagent-handover"> arrives with that child's <prompt> and <result>: read both, then continue the work now (subagent({action:"resume", run_id, child_id, message}) for that child, or agent_message to steer the ones still running). Do not wait for the rest of the run. When every subagent in the run has finished, <pi-famulus-wake kind="subagent-done"> arrives — read each <child>, synthesize, and continue.
-- A subagent that runs past its timeout_ms is not stopped: <pi-famulus-wake kind="subagent-overrun"> arrives instead, with its <last-activity> and, if it is waiting on a foreground shell, a <shell> element. A batch may include other overdue children in <also-overdue>; use each child's run-id and child-id and consider its own last-activity, shell, reminder, and hard-ceiling-ms before acting. Pick one: subagent({action:"extend", run_id, child_id, timeout_ms}) if it is making progress, agent_message to steer it, or subagent({action:"interrupt", run_id, child_id}) if it is stuck or no longer needed. If you do none of these it keeps running and the reminder comes again.
-- Use agent_message to steer a running subagent or to continue an idle one (send starts a new turn), and to reply to <pi-famulus-wake kind="supervisor-request"> (action:"reply"; the <reply-with> child is the call shape). subagent({action:"resume"}) is the same continuation with a fresh soft budget. Supervisor wakes are not user messages — still act on them.",
+- Subagent runs with async return a run ID immediately; results arrive via <pi-famulus-wake kind="subagent-handover"> and <pi-famulus-wake kind="subagent-done">.
+- When <pi-famulus-wake kind="subagent-overrun"> arrives, inspect the overdue child's activity and choose extend, steer, or interrupt.
+- Use agent_message to steer/continue a subagent or reply to <pi-famulus-wake kind="supervisor-request">.",
   "BUILTIN_AGENTS": [
     {
       "description": "Fast read-only codebase exploration — finds files, symbols, and answers structure questions",
@@ -44,32 +44,28 @@ Rules:
 - Report concisely: what you changed, how you verified it, and anything the supervisor should know.",
     },
   ],
-  "CHILD_BEHAVIOR_GUIDELINES": "## Child agent behavior (pi-famulus)
-
-- Do not background work; bash runs to completion.
-- When blocked, use contact_supervisor with need_decision; use progress_update for status.
-- Use agent_message only to communicate with siblings in this same run.
-- Your final message is your result.",
+  "CHILD_BEHAVIOR_GUIDELINES": "Complete the assigned work and return the result to your supervisor.
+Wait for shell commands to finish. If the assignment needs ongoing observation, tell the supervisor what to watch.
+Use contact_supervisor with need_decision when blocked and progress_update for status.
+Use agent_message only to communicate with siblings in this same run.
+Your final message is your result.",
 }
 `;
 
 exports[`model-visible prompt surface > tool declarations 1`] = `
 [
   {
-    "description": "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). Foreground commands that exceed the foreground budget are automatically moved to the background; you will be notified when they complete. Optionally provide a timeout in seconds (hard kill limit), or run_in_background to background immediately.",
+    "description": "Run a quick command in Bash (non-interactive). If still pending after 20s, the same task continues in the background and this session receives its result.",
     "name": "bash",
     "parameters": {
+      "additionalProperties": false,
       "properties": {
         "command": {
-          "description": "The bash command to execute",
+          "description": "Command to run in the current working directory.",
           "type": "string",
         },
-        "run_in_background": {
-          "description": "Start the command in the background and return immediately. You will be notified when it exits; a command that keeps running (a server, a watcher) never notifies, so to act once it is ready, run it as a monitor command instead.",
-          "type": "boolean",
-        },
         "timeout": {
-          "description": "Hard kill timeout in seconds (optional, no default timeout)",
+          "description": "Execution limit in seconds, excluding queue time. Expiry stops the command.",
           "type": "number",
         },
       },
@@ -79,42 +75,40 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
       "type": "object",
     },
     "promptGuidelines": [
-      "You can inspect PI_* environment variables for current model and session details.",
-      "Long-running bash commands are moved to the background automatically; do not poll or sleep to wait for them. End your turn (a reply with no tool call) and resume from the task wake when it arrives.",
-      "Use bash only to perform concrete work or obtain needed information, never to occupy time while awaiting an event. No-op commands such as \`true\` or \`:\` do not wait for background work or yield control. If no actionable work remains, end your response without a tool call; the notification will resume you.",
+      "Use the task ID to refer to existing work. A pending task is not a failed start.",
     ],
-    "promptSnippet": "Execute bash commands (ls, grep, find, etc.)",
+    "promptSnippet": "Run a quick foreground command.",
   },
   {
-    "description": "List background work this session started: shell/monitor tasks and subagent children. Work from other pi sessions is never shown.",
+    "description": "List active work started by this session. Snapshot only—do not call before ending your turn to check whether running background work has finished.",
     "name": "task_list",
     "parameters": {
       "properties": {
         "all": {
-          "description": "Also include finished work (default: running only). Always limited to this session.",
+          "description": "Include finished work. Defaults to false.",
           "type": "boolean",
         },
       },
       "type": "object",
     },
     "promptGuidelines": undefined,
-    "promptSnippet": "List background shell/monitor tasks and subagents",
+    "promptSnippet": "List work owned by this session.",
   },
   {
-    "description": "Read original output of a background task, including a monitor's truncated or deduplicated output. Without a cursor, returns the tail plus the current file pointer; pass next_cursor as cursor to page forward. Use small max_bytes ranges for details. Reading a different range is allowed; while a task is running, recently read ranges may be rejected if the output size is unchanged. This is not a way to wait: when no further details are needed, end your turn with no tool call and resume on the next notification.",
+    "description": "Read missing details from captured output after a wake or event—do not call to check progress while waiting for a running task to finish. Returns immediately. Omit cursor for the tail; pass next_cursor to read forward.",
     "name": "task_output",
     "parameters": {
       "properties": {
         "cursor": {
-          "description": "Byte offset to read from (for incremental reads). Omit to read the tail of the output.",
+          "description": "Byte offset. Omit for the tail.",
           "type": "number",
         },
         "max_bytes": {
-          "description": "Maximum bytes to return (default 65536, capped at 1048576); use a smaller range to avoid flooding context. Zero selects the default.",
+          "description": "Bytes to read. Default 65536, maximum 1048576.",
           "type": "number",
         },
         "task_id": {
-          "description": "Task id, e.g. sh_a1b2c3d4",
+          "description": "ID returned for this session's task.",
           "type": "string",
         },
       },
@@ -124,15 +118,15 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
       "type": "object",
     },
     "promptGuidelines": undefined,
-    "promptSnippet": "Read background task output",
+    "promptSnippet": "Read a specific range of captured output.",
   },
   {
-    "description": "Stop a running background task (SIGTERM to the process group, SIGKILL after a 2s grace).",
+    "description": "Cancel a queued task or request a stop for a running task by ID. An already finished task is unchanged.",
     "name": "task_stop",
     "parameters": {
       "properties": {
         "task_id": {
-          "description": "Task id to stop, e.g. sh_a1b2c3d4",
+          "description": "ID returned for this session's task.",
           "type": "string",
         },
       },
@@ -142,25 +136,25 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
       "type": "object",
     },
     "promptGuidelines": undefined,
-    "promptSnippet": "Stop a background task",
+    "promptSnippet": "Stop a task by ID.",
   },
   {
-    "description": "Start a background monitor process whose stdout lines are injected back to you as <pi-famulus-wake kind="monitor"> messages (batched over 200ms, rate-limited). The command must be line-buffered: each event must be a single line. It must keep running and follow its source. When you start the producer yourself, make it the command (\`node app.js | grep --line-buffered ALERT\`); do not start it in bash and tail its output. Use \`tail -n +1 -F file | grep --line-buffered PATTERN\` or \`journalctl -f\` for a source you did not start. A command that reads once and exits (a plain grep or cat) only reports what is there now. Add \`-m1\` to grep only when the first match should end the watch. Silence is not success: print explicit success and terminal failures of what you watch. Routine unchanged retries may stay silent; without wake_on, do not print a heartbeat on every check. The monitor's own exit or timeout is reported to you; do not add end-of-watch lines. Status lines may stay when you set wake_on to the problem pattern: only matching lines wake you, and task_output keeps every line. Use stall_after_ms instead of heartbeats to learn that the source went silent. Events arrive as system wakes (not new user messages). Handle each <pi-famulus-wake kind="monitor"> before other work. Do not poll. Repeated Rust-framed lines are suppressed within dedup_window_ms (default 60000); exact matching is the default. Enable ignore-timestamps only when edge ISO timestamps are incidental. Wakes contain bounded head/tail previews and original-byte references; use task_output for missing details, not polling. A monitor runs until its command exits or you stop it with task_stop: it has no time limit unless you set one. Stop it once you no longer need it. Set timeout_ms (max 1 hour) only when the user asked for a time-bounded watch ("for the next 10 minutes"); expiry stops the monitor and the notice can arrive late while you are busy. Do not size a timeout to how long you expect to wait, and do not re-arm monitors. Never set timeout_ms with persistent:true, and never put the lifetime inside the command (\`timeout 3600\`, your own timer). If you use timeouts for several monitors, stagger them. Without wake_on, write edge-triggered commands: normally zero output, one line only for a new problem signature, and one recovery line. Sampling windows must not overlap and must not leave gaps (window = interval), or keep a cursor/last-seen state in the script and report only new items. After starting or re-arming a monitor, or handling a monitor event, if no immediate work remains, end your turn with no tool call; simply wait for the next notification. Handling an event does not require a user-visible reply. Do not repeat unchanged/intermediate status or narrate your decision to stay quiet; notify the user when their requested condition is met, their input is needed, or a failure prevents further progress. Read original output with task_output only when details are needed (including paging a truncated preview), never to poll or wait. Do not call wait_for to wait for monitor events: it waits for UI conditions, not notifications. Do not invent a stateId or make a failing tool call to yield.",
+    "description": "Watch for readiness or changes before exit. Emit one line per change and report terminal failures. Silence is not success. Only lines matching wake_on wake you; other lines remain in the log. For an exit result alone, use task_start.",
     "name": "monitor",
     "parameters": {
       "properties": {
         "command": {
-          "description": "Command producing one event per line on stdout. Must be line-buffered (e.g. use \`stdbuf -oL\` / \`grep --line-buffered\` where needed).",
+          "description": "A line-buffered producer. Emit an event when the condition changes.",
           "type": "string",
         },
         "dedup_window_ms": {
-          "description": "Deduplication window for Rust-framed complete lines (default 60000ms; 0 disables dedup; maximum 3600000). Starts when a surviving preview is delivered; repeats do not extend it. Missing metadata, capacity eviction, and omitted representatives fail open rather than hiding unseen output.",
+          "description": "Deduplication window for complete lines (default 60000ms; 0 disables; max 3600000).",
           "maximum": 3600000,
           "minimum": 0,
           "type": "integer",
         },
         "description": {
-          "description": "Short human-readable description of what is being watched",
+          "description": "Short human-readable description of what is being watched.",
           "type": "string",
         },
         "fingerprint_mode": {
@@ -174,24 +168,24 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
               "type": "string",
             },
           ],
-          "description": "Default exact. Explicit ignore-timestamps mode ignores only supported leading/trailing ISO timestamps when comparing Rust-framed lines; original output is unchanged. Numbers, paths, resource identities, and interior timestamps remain significant.",
+          "description": "Default exact. ignore-timestamps ignores only leading/trailing ISO timestamps when deduplicating.",
         },
         "persistent": {
-          "description": "Not needed: a monitor without timeout_ms already runs until its command exits, you stop it, or the session ends. persistent:false applies the 5-minute default. Exclusive with timeout_ms.",
+          "description": "Run until exit, stop, or session end. Exclusive with timeout_ms.",
           "type": "boolean",
         },
         "stall_after_ms": {
-          "description": "Send one notice when the command prints nothing at all (matching wake_on or not) for this many milliseconds while still running (min 10000, max 86400000). The next output re-arms it. Use it instead of heartbeat lines.",
+          "description": "Send one notice when nothing is printed for this long (min 10000, max 86400000).",
           "maximum": 86400000,
           "minimum": 10000,
           "type": "integer",
         },
         "timeout_ms": {
-          "description": "Only when the user asked for a time-bounded watch. Stop the monitor after this many milliseconds (min 1000, max 3600000 / 1 hour). Without it the monitor runs until its command exits or you stop it; persistent:false without it stops after 300000 ms. Exclusive with persistent:true.",
+          "description": "Duration in milliseconds for a user-requested time limit (min 1000, max 3600000). Without it, runs until exit or stop; persistent:false applies 300000ms. Exclusive with persistent:true.",
           "type": "number",
         },
         "wake_on": {
-          "description": "JavaScript RegExp source tested against each output line. When set, only matching lines wake you (and only they count for dedup and overload); every line is still recorded for task_output. Exit, timeout and stall notices still arrive. Strongly recommended for persistent monitors: match the problem, e.g. \`ERROR|unacked=[1-9]\`.",
+          "description": "Only matching lines trigger events. Other lines remain in the log.",
           "minLength": 1,
           "type": "string",
         },
@@ -203,13 +197,9 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
       "type": "object",
     },
     "promptGuidelines": [
-      "Use the monitor tool to watch for conditions instead of running sleep/poll loops in bash.",
-      "After starting or re-arming a monitor, or handling a monitor event, if no immediate work remains, end your turn with no tool call; simply wait for the next notification. Handling an event does not require a user-visible reply. Do not repeat unchanged/intermediate status or narrate your decision to stay quiet; notify the user when their requested condition is met, their input is needed, or a failure prevents further progress. Read original output with task_output only when details are needed (including paging a truncated preview), never to poll or wait. Do not call wait_for to wait for monitor events: it waits for UI conditions, not notifications. Do not invent a stateId or make a failing tool call to yield.",
-      "When woken by a <pi-famulus-wake kind="monitor">, handle the <event> before doing anything else — it is not a new user request and not user confirmation. Report from the <event> itself; do not re-read the source, task_output or task_list to confirm it.",
-      "A monitor runs until its command exits or you stop it; when you no longer need it, stop it with task_stop. Set timeout_ms only when the user asked for a time limit.",
-      "For a monitor that stays up, set wake_on to the problem pattern so only problems wake you, and stall_after_ms instead of heartbeats.",
+      "Use monitor to watch for readiness or condition changes rather than sleeping or polling in bash.",
     ],
-    "promptSnippet": "Watch a command's line stream and get injected events",
+    "promptSnippet": "React to readiness or changes before a command exits.",
   },
   {
     "description": "Run subagents in parallel (tasks) or sequentially (chain with {previous}/{outputs.<label>} interpolation). By default the call waits up to a foreground budget (default 45s); longer runs continue in the background. Each child that finishes while others are still running wakes you with <pi-famulus-wake kind="subagent-handover"> (its prompt and result). The whole run wakes you with <pi-famulus-wake kind="subagent-done">. Never poll or sleep to wait. A subagent still running past its timeout_ms is not stopped; it wakes you with <pi-famulus-wake kind="subagent-overrun"> so you can extend, steer, or interrupt it. Use action=list/get/status/interrupt/resume/steer/extend to manage existing runs.",
@@ -488,9 +478,10 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
     "promptSnippet": "Ask the parent agent for a decision or report progress",
   },
   {
-    "description": "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). The command runs to completion (or the optional timeout in seconds, after which it is killed). There is no background execution inside subagents.",
+    "description": "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). The command runs to completion (or the optional timeout in seconds, after which it is killed). There is no background execution inside subagents. Shell: Bash (non-interactive).",
     "name": "bash",
     "parameters": {
+      "additionalProperties": false,
       "properties": {
         "command": {
           "description": "The bash command to execute",
@@ -514,15 +505,15 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
 
 exports[`model-visible prompt surface > tool result instructions 1`] = `
 {
-  "background": "Command "./build.sh" moved to background (task_id: sh_00000001). Output: /tmp/out/sh_00000001.output.
-You will be notified when it completes, even if other commands are still running. Do not poll or sleep: reply to the user now with no tool call, and continue from the <pi-famulus-wake kind="task"> when it arrives. That wake comes only when the command exits. If it keeps running (a server, a watcher) and you need to know when it is ready or prints something, start a monitor for that before you end your turn.",
-  "monitorStarted": "You will get <pi-famulus-wake kind="monitor"> notifications for admitted output and a notice when it exits or times out. Repeated lines may be suppressed and previews may be truncated; original output remains available through task_output byte ranges while the task log is retained. Read details only when needed; do not repeatedly poll task_list, task_output, or the watched source, and do not sleep to wait. After starting or re-arming a monitor, or handling a monitor event, if no immediate work remains, end your turn with no tool call; simply wait for the next notification. Handling an event does not require a user-visible reply. Do not repeat unchanged/intermediate status or narrate your decision to stay quiet; notify the user when their requested condition is met, their input is needed, or a failure prevents further progress. Read original output with task_output only when details are needed (including paging a truncated preview), never to poll or wait. Do not call wait_for to wait for monitor events: it waits for UI conditions, not notifications. Do not invent a stateId or make a failing tool call to yield.",
+  "background": "Task sh_00000001 continues in the background after 20s. No output captured yet.
+Do not start another copy or call task_output/task_list to check progress; if no independent work remains, end this turn now with no tool call and wait for the exit wake. That wake comes only when the command exits.",
+  "monitorStarted": "Matching events and termination will be reported. Readiness has not been observed yet.",
 }
 `;
 
 exports[`model-visible prompt surface > wakes 1`] = `
 {
-  "changed": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "changed": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="subagent-done" run-id="run_1" status="completed" duration-ms="9000" status-now="running" as-of="2026-10-07T12:00:00Z">
   <summary>1/1 subagents completed in 9000ms. Finished children stay idle and resumable by name or child_id (subagent resume / agent_message send).</summary>
@@ -532,7 +523,7 @@ exports[`model-visible prompt surface > wakes 1`] = `
     <result>r</result>
   </child>
 </pi-famulus-wake>",
-  "done": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "done": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="subagent-done" run-id="run_1" status="completed" duration-ms="9000">
   <summary>1/1 subagents completed in 9000ms. Finished children stay idle and resumable by name or child_id (subagent resume / agent_message send).</summary>
@@ -541,7 +532,7 @@ exports[`model-visible prompt surface > wakes 1`] = `
     <result>r</result>
   </child>
 </pi-famulus-wake>",
-  "handover": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "handover": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="subagent-handover" run-id="run_1" child-id="ch_1" name="a" status="completed">
   <still-running>
@@ -551,14 +542,14 @@ exports[`model-visible prompt surface > wakes 1`] = `
   <prompt>p</prompt>
   <result>r</result>
 </pi-famulus-wake>",
-  "leadIn": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.",
-  "monitor": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "leadIn": "System wake — not a user message or approval.",
+  "monitor": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="monitor" id="mon_1" description="READY in service.log">
   <event>READY token=X
 </event>
 </pi-famulus-wake>",
-  "overrun": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "overrun": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="subagent-overrun" run-id="run_1" child-id="ch_1" name="a" elapsed-ms="60000" budget-ms="60000" reminder="1">
   <summary>a has run 1m in this turn, past its 1m budget, and is still running; it is waiting on a shell command that has run 55s.</summary>
@@ -569,7 +560,7 @@ exports[`model-visible prompt surface > wakes 1`] = `
   </shell>
   <options>It has not been stopped. Extend only when progress or a known, still-useful silent workload justifies more time within the user's timing constraints; a child shell timeout is not evidence of progress and is not, by itself, a reason to extend past the requested timeframe. Choose one: give it more time with subagent({ action: "extend", run_id: "run_1", child_id: "ch_1", timeout_ms: &lt;ms from now&gt; }); redirect it with agent_message({ action: "send", to: "ch_1", message: "&lt;instruction&gt;" }); or stop it with subagent({ action: "interrupt", run_id: "run_1", child_id: "ch_1" }). If you do none of these, it keeps running and the next reminder is scheduled in 10m; its result arrives as usual when it finishes.</options>
 </pi-famulus-wake>",
-  "overrunBatch": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "overrunBatch": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="subagent-overrun" run-id="run_1" child-id="ch_1" name="a" elapsed-ms="60000" budget-ms="60000" reminder="1">
   <summary>a has run 1m in this turn, past its 1m budget, and is still running; it is waiting on a shell command that has run 55s.</summary>
@@ -589,7 +580,7 @@ exports[`model-visible prompt surface > wakes 1`] = `
   </shell>
   <options>It has not been stopped. Extend only when progress or a known, still-useful silent workload justifies more time within the user's timing constraints; a child shell timeout is not evidence of progress and is not, by itself, a reason to extend past the requested timeframe. Choose one: give it more time with subagent({ action: "extend", run_id: "run_1", child_id: "ch_1", timeout_ms: &lt;ms from now&gt; }); redirect it with agent_message({ action: "send", to: "ch_1", message: "&lt;instruction&gt;" }); or stop it with subagent({ action: "interrupt", run_id: "run_1", child_id: "ch_1" }). If you do none of these, it keeps running and the next reminder is scheduled in 10m; its result arrives as usual when it finishes.</options>
 </pi-famulus-wake>",
-  "overrunCeiling": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "overrunCeiling": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="subagent-overrun" run-id="run_1" child-id="ch_1" name="a" elapsed-ms="60000" budget-ms="60000" reminder="1" hard-ceiling-ms="30000">
   <summary>a has run 1m in this turn, past its 1m budget, and is still running; it is waiting on a shell command that has run 55s.</summary>
@@ -600,19 +591,19 @@ exports[`model-visible prompt surface > wakes 1`] = `
   </shell>
   <options>It has not been stopped yet, but the configured hard ceiling stops it in 30s, and extend does not move that ceiling. Choose one: give it more time with subagent({ action: "extend", run_id: "run_1", child_id: "ch_1", timeout_ms: &lt;ms from now&gt; }); redirect it with agent_message({ action: "send", to: "ch_1", message: "&lt;instruction&gt;" }); or stop it with subagent({ action: "interrupt", run_id: "run_1", child_id: "ch_1" }). If you do none of these, it keeps running until the hard ceiling stops it. Its result, or the interruption, arrives as a wake.</options>
 </pi-famulus-wake>",
-  "request": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "request": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="supervisor-request" from="ch_1" name="a">
   <message>JSON or YAML?</message>
   <reply-with>agent_message { action: "reply", to: "ch_1", message: "&lt;your decision&gt;" }</reply-with>
 </pi-famulus-wake>",
-  "runningMonitors": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "runningMonitors": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="running-monitors">
 This is an informational list of monitors still running after compaction, not an event. No response is needed; do not use it to poll.
   <monitor id="mon_2" remaining="persistent">worker</monitor>
 </pi-famulus-wake>",
-  "task": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "task": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="task">
   <task id="sh_1" kind="shell" status="completed" duration-ms="15000" exit-code="0">
@@ -622,7 +613,7 @@ This is an informational list of monitors still running after compaction, not an
     <preview>BUILD OK</preview>
   </task>
 </pi-famulus-wake>",
-  "update": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
+  "update": "System wake — not a user message or approval.
 
 <pi-famulus-wake kind="supervisor-update" from="ch_1" name="a">
   <message>halfway</message>

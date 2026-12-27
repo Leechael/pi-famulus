@@ -85,7 +85,7 @@ describe("installPollGuard", () => {
 
   it("recognises the real backgrounded-bash result text as a start", async () => {
     const g = setup([{ id: "sh_1", status: "running" }]);
-    await g.started("bash", fill("tools.bash.result.backgrounded", { command: "node server.cjs", taskId: "sh_1", outputPath: "/tmp/o" }));
+    await g.started("bash", fill("tools.bash.result.backgrounded", { taskId: "sh_1", elapsed: "20s", outputSoFar: "No output captured yet." }));
     expect((await g.call("task_list"))?.block).toBe(true);
   });
 

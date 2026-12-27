@@ -57,7 +57,7 @@ describe("parent bash markNotifyOnExit", () => {
     const tool = createBashOverride(deps);
     await tool.execute(
       "tc",
-      { command: "make long-build", run_in_background: true },
+      { command: "make long-build", run_in_background: true } as never,
       undefined,
       undefined,
       ctx,
@@ -85,6 +85,9 @@ describe("parent bash markNotifyOnExit", () => {
   it("marks notify when the foreground budget expires (auto-background)", async () => {
     const client = fakeClient({
       wait: vi.fn(async () => ({ done: false })),
+      output: vi.fn(async () => ({
+        chunk: "", next_cursor: 0, status: "running", exit_code: null, total_size: 0,
+      })),
     });
     const deps = makeDeps(client);
     const tool = createBashOverride(deps);
@@ -92,10 +95,13 @@ describe("parent bash markNotifyOnExit", () => {
     expect(deps.markNotifyOnExit).toHaveBeenCalledWith("sh_parent01");
   });
 
-  it("emits a queued(load) progress update and notice when a foreground command is load-queued", async () => {
+  it("emits a queued progress update and notice when a foreground command is load-queued", async () => {
     const client = fakeClient({
-      start: vi.fn(async () => ({ task_id: "sh_parent01", pid: 0 })),
+      start: vi.fn(async () => ({ task_id: "sh_parent01", pid: 0, queued: true })),
       wait: vi.fn(async () => ({ done: false, queued: true })),
+      output: vi.fn(async () => ({
+        chunk: "", next_cursor: 0, status: "running", exit_code: null, total_size: 0,
+      })),
     });
     const deps = makeDeps(client);
     const onUpdate = vi.fn();
@@ -103,11 +109,11 @@ describe("parent bash markNotifyOnExit", () => {
     const result = await tool.execute("tc", { command: "cargo test" }, undefined, onUpdate, ctx);
     expect(onUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: [expect.objectContaining({ text: expect.stringContaining("queued(load)") })],
+        content: [expect.objectContaining({ text: expect.stringContaining("queued") })],
       }),
     );
     expect(result.content[0]).toMatchObject({
-      text: expect.stringContaining("queued(load)"),
+      text: expect.stringContaining("still queued"),
     });
     expect(deps.trackTask).toHaveBeenLastCalledWith(
       "sh_parent01",

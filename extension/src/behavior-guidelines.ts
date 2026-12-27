@@ -25,23 +25,38 @@ export interface GuidelinePromptOptions {
   sections?: Record<string, string>;
 }
 
+export type GuidelinesResolver = () => string;
+
 /** Mutate prompt sections in place. Does not replace the whole system prompt. */
-export function applyBehaviorGuidelines(options: GuidelinePromptOptions): void {
+export function applyBehaviorGuidelines(
+  options: GuidelinePromptOptions,
+  text: string = BEHAVIOR_GUIDELINES,
+): void {
   if (!options.sections) options.sections = {};
-  options.sections[BEHAVIOR_GUIDELINES_SECTION] = BEHAVIOR_GUIDELINES;
+  options.sections[BEHAVIOR_GUIDELINES_SECTION] = text;
 }
 
-/** Register parent behavior without relying on command-only context methods. */
-export function registerBehaviorGuidelines(pi: Pick<ExtensionAPI, "on">): void {
+/**
+ * Register system-prompt section using a single shared resolver for both
+ * `before_agent_start` and idempotent `context_with_system` repair (slash
+ * commands skip `before_agent_start` and call `context_with_system` directly).
+ */
+export function registerBehaviorGuidelines(
+  pi: Pick<ExtensionAPI, "on">,
+  resolve: GuidelinesResolver = () => BEHAVIOR_GUIDELINES,
+): void {
   pi.on("before_agent_start", (event) => {
-    applyBehaviorGuidelines(event.systemPromptOptions);
+    applyBehaviorGuidelines(event.systemPromptOptions, resolve());
   });
-  pi.on("context_with_system", (event) => restoreBehaviorGuidelines(event.messages));
+  pi.on("context_with_system", (event) => restoreBehaviorGuidelines(event.messages, resolve()));
 }
 
 /** Repair the model request, not the persisted transcript or other sections. */
-export function restoreBehaviorGuidelines(messages: ContextWithSystemEvent["messages"]) {
-  const expected = `<${BEHAVIOR_GUIDELINES_SECTION}>\n${BEHAVIOR_GUIDELINES}\n</${BEHAVIOR_GUIDELINES_SECTION}>`;
+export function restoreBehaviorGuidelines(
+  messages: ContextWithSystemEvent["messages"],
+  text: string = BEHAVIOR_GUIDELINES,
+) {
+  const expected = `<${BEHAVIOR_GUIDELINES_SECTION}>\n${text}\n</${BEHAVIOR_GUIDELINES_SECTION}>`;
   let current: string | null | undefined;
   for (const message of messages) {
     if (message.role === "system" && message.sections && BEHAVIOR_GUIDELINES_SECTION in message.sections) {
