@@ -881,6 +881,8 @@ pub async fn cmd_start(
             origin: None,
             key: None,
             label: None,
+            shell: None,
+            script_lease: None,
         })
         .await?;
     outln!("task_id={} pid={}", res.task_id, res.pid);

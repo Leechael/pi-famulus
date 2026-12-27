@@ -424,14 +424,42 @@ pub fn spawn_process(
     cwd: &str,
     env: &HashMap<String, String>,
 ) -> io::Result<ProcessParts> {
+    spawn_process_with_shell(command, cwd, env, None)
+}
+
+pub fn spawn_process_with_shell(
+    command: &str,
+    cwd: &str,
+    env: &HashMap<String, String>,
+    shell: Option<&crate::proto::ShellSpec>,
+) -> io::Result<ProcessParts> {
     #[cfg(unix)]
     {
-        spawn_process_unix(command, cwd, env)
+        spawn_process_unix(command, cwd, env, shell)
     }
     #[cfg(windows)]
     {
-        spawn_process_windows(command, cwd, env)
+        spawn_process_windows(command, cwd, env, shell)
     }
+}
+
+fn push_runner_args(
+    cmd: &mut tokio::process::Command,
+    command: &str,
+    shell: Option<&crate::proto::ShellSpec>,
+) -> io::Result<()> {
+    cmd.arg("__run");
+    if let Some(spec) = shell {
+        let encoded = serde_json::to_string(spec).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid shell spec: {e}"),
+            )
+        })?;
+        cmd.arg("--shell-spec").arg(encoded);
+    }
+    cmd.arg(command);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -439,13 +467,14 @@ fn spawn_process_unix(
     command: &str,
     cwd: &str,
     env: &HashMap<String, String>,
+    shell: Option<&crate::proto::ShellSpec>,
 ) -> io::Result<ProcessParts> {
     let lifeline = lifeline()?;
     let (status_read, status_write) = crate::sys::pipe_cloexec()?;
     let status_write = crate::sys::dup_cloexec_high(&status_write)?;
     let runner = runner_exe()?;
     let mut cmd = crate::sys::command_tokio(&runner);
-    cmd.arg("__run").arg(command);
+    push_runner_args(&mut cmd, command, shell)?;
     cmd.current_dir(cwd);
     // §3.3: env is the complete environment; the client builds it.
     cmd.env_clear().envs(env);
@@ -492,6 +521,7 @@ fn spawn_process_windows(
     command: &str,
     cwd: &str,
     env: &HashMap<String, String>,
+    shell: Option<&crate::proto::ShellSpec>,
 ) -> io::Result<ProcessParts> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
     use tokio::io::AsyncWriteExt;
@@ -512,7 +542,7 @@ fn spawn_process_windows(
 
     let runner = runner_exe()?;
     let mut cmd = crate::sys::command_tokio(&runner);
-    cmd.arg("__run").arg(command);
+    push_runner_args(&mut cmd, command, shell)?;
     cmd.current_dir(cwd);
     cmd.env_clear().envs(env);
     cmd.stdin(Stdio::piped());

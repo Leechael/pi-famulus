@@ -71,18 +71,44 @@ const GUARD_POLL_SLOW: Duration = Duration::from_secs(1);
 const GUARD_STABLE_FOR: Duration = Duration::from_secs(1);
 
 pub fn main(command: &OsStr) -> i32 {
+    main_with_shell(command, None)
+}
+
+/// Entry point for `pi-famulus __run [--shell-spec <json>] <command>`.
+/// Preserves full backwards compatibility with `pi-famulus __run <command>`.
+pub fn main_args(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("--shell-spec") {
+        let Some(raw_spec) = args.get(1) else {
+            eprintln!("pi-famulus: missing --shell-spec argument");
+            return 127;
+        };
+        let spec: crate::proto::ShellSpec = match serde_json::from_str(raw_spec) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("pi-famulus: invalid --shell-spec: {e}");
+                return 127;
+            }
+        };
+        let command = args.get(2).map(String::as_str).unwrap_or_default();
+        return main_with_shell(OsStr::new(command), Some(&spec));
+    }
+    let command = args.first().map(String::as_str).unwrap_or_default();
+    main_with_shell(OsStr::new(command), None)
+}
+
+fn main_with_shell(command: &OsStr, shell: Option<&crate::proto::ShellSpec>) -> i32 {
     #[cfg(unix)]
     {
-        unix_main(command)
+        unix_main(command, shell)
     }
     #[cfg(windows)]
     {
-        windows_main(command)
+        windows_main(command, shell)
     }
 }
 
 #[cfg(unix)]
-fn unix_main(command: &OsStr) -> i32 {
+fn unix_main(command: &OsStr, shell: Option<&crate::proto::ShellSpec>) -> i32 {
     // Neither descriptor may reach the command.
     let _ = sys::set_cloexec(RUNNER_LIFELINE_FD);
     let _ = sys::set_cloexec(RUNNER_STATUS_FD);
@@ -92,18 +118,43 @@ fn unix_main(command: &OsStr) -> i32 {
     let me = sys::getpid();
     std::thread::spawn(move || watch_lifeline(me));
 
-    // Same process group (the runner leads it); fds 0-2 are inherited.
-    let mut sh = sys::command_std("/bin/sh");
-    sh.arg("-c").arg(command);
+    // Same process group (the runner leads it); fds 0-2 are inherited unless stdin transport is used.
+    let (shell_path, via_stdin) = match shell {
+        Some(spec) => (
+            spec.path.as_str(),
+            spec.command_transport.as_deref() == Some("stdin"),
+        ),
+        None => ("/bin/sh", false),
+    };
+    let mut sh = sys::command_std(shell_path);
+    if let Some(spec) = shell {
+        for arg in &spec.args {
+            sh.arg(arg);
+        }
+    } else {
+        sh.arg("-c");
+    }
+    if via_stdin {
+        sh.stdin(std::process::Stdio::piped());
+    } else {
+        sh.arg(command);
+    }
     sys::unblock_in_child(&mut sh, libc::SIGTERM);
     let mut child = match sh.spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("pi-famulus: cannot run /bin/sh: {e}");
+            eprintln!("pi-famulus: cannot run {shell_path}: {e}");
             report("exit 127", alone(me));
             return 127;
         }
     };
+    if via_stdin {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            use std::os::unix::ffi::OsStrExt;
+            let _ = stdin.write_all(command.as_bytes());
+        }
+    }
     // A group SIGTERM (an early stop) that reached only us, before `sh`
     // existed, is pending here: pass it on now that `sh` is in the group.
     // If `sh` got it too, a second SIGTERM changes nothing.
@@ -179,7 +230,7 @@ fn parse_gate(text: &str) -> Option<Gate> {
 /// Windows: the task's Job Object stands in for the process group and its
 /// kill-on-close for the lifeline; the status pipe arrives through the gate.
 #[cfg(windows)]
-fn windows_main(command: &OsStr) -> i32 {
+fn windows_main(command: &OsStr, shell_override: Option<&crate::proto::ShellSpec>) -> i32 {
     use std::io::{Read, Write};
     use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
     use std::os::windows::process::CommandExt;
@@ -201,19 +252,34 @@ fn windows_main(command: &OsStr) -> i32 {
     };
 
     let me = sys::getpid();
-    let mut cmd = sys::command_std(&gate.shell.program);
-    match gate.shell.kind {
-        sys::ShellKind::Posix => {
-            cmd.arg("-c").arg(command);
+    let mut cmd = if let Some(spec) = shell_override {
+        let mut c = sys::command_std(&spec.path);
+        for arg in &spec.args {
+            c.arg(arg);
         }
-        sys::ShellKind::Cmd => {
-            let mut line = std::ffi::OsString::from("/d /s /c \"");
-            line.push(command);
-            line.push("\"");
-            cmd.raw_arg(line);
+        if spec.command_transport.as_deref() == Some("stdin") {
+            c.stdin(Stdio::piped());
+        } else {
+            c.arg(command);
+            c.stdin(Stdio::null());
         }
-    }
-    cmd.stdin(Stdio::null());
+        c
+    } else {
+        let mut c = sys::command_std(&gate.shell.program);
+        match gate.shell.kind {
+            sys::ShellKind::Posix => {
+                c.arg("-c").arg(command);
+            }
+            sys::ShellKind::Cmd => {
+                let mut line = std::ffi::OsString::from("/d /s /c \"");
+                line.push(command);
+                line.push("\"");
+                c.raw_arg(line);
+            }
+        }
+        c.stdin(Stdio::null());
+        c
+    };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -225,6 +291,11 @@ fn windows_main(command: &OsStr) -> i32 {
             return 127;
         }
     };
+    if shell_override.and_then(|s| s.command_transport.as_deref()) == Some("stdin") {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(command.to_string_lossy().as_bytes());
+        }
+    }
     let st = match child.wait() {
         Ok(s) => s,
         Err(_) => {

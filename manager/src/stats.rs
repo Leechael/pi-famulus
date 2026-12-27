@@ -657,6 +657,8 @@ mod tests {
             label: None,
             nice: 0,
             queued: false,
+            queue_ms: None,
+            script_lease: None,
         }
     }
 

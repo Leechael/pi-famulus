@@ -13,8 +13,8 @@ fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("__run") => {
-            let command = args.next().unwrap_or_default();
-            std::process::exit(runner::main(std::ffi::OsStr::new(&command)));
+            let rest: Vec<String> = args.collect();
+            std::process::exit(runner::main_args(&rest));
         }
         Some("__intercom_alias") => {
             std::process::exit(intercom::native::alias_main(args.collect()));

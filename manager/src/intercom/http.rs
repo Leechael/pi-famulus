@@ -920,6 +920,8 @@ pub(super) struct CreatedSession {
     pane_done: bool,
     /// A stop is under way; another stop does not dispatch again.
     stopping: bool,
+    /// Requested work mode (`orchestrate` or `focus`).
+    work_mode: String,
 }
 
 impl CreatedSession {
@@ -1013,7 +1015,15 @@ async fn created_status(rt: &Shared, rows: &[Value], index: usize) -> Value {
     let row = rows
         .iter()
         .find(|row| !c.id.is_empty() && c.registration(row, &rt.machine));
-    let mut result = json!({"name":c.name,"harness":"pi","host":"herdr","pane_id":c.pane});
+    let mut result = json!({"name":c.name,"harness":"pi","host":"herdr","pane_id":c.pane,"work_mode":c.work_mode});
+    if let Some(row) = row {
+        if let Some(wm) = row.get("work_mode").and_then(Value::as_str) {
+            result["work_mode"] = json!(wm);
+        }
+        if let Some(bg) = row.get("background_capable").and_then(Value::as_bool) {
+            result["background_capable"] = json!(bg);
+        }
+    }
     let state = if c.exited {
         "exited"
     } else {
@@ -1142,6 +1152,9 @@ async fn start_session(rt: &Shared, args: &Value) -> Result<Value, String> {
     let cwd = str_field(args, "cwd").to_string();
     let name = str_field(args, "name").to_string();
     let model = str_field(args, "model");
+    let work_mode = super::herdr::validate_work_mode(str_field(args, "work_mode"))?
+        .unwrap_or("orchestrate")
+        .to_string();
     super::herdr::relay_cwd(&cwd)
         .map_err(|_| format!("cwd {cwd:?} must be an existing absolute directory"))?;
     check_session_name(&name)?;
@@ -1164,11 +1177,12 @@ async fn start_session(rt: &Shared, args: &Value) -> Result<Value, String> {
     // away mid-start (the request future is dropped): otherwise herdr would
     // run an agent nothing can stop.
     let task_rt = rt.clone();
+    let task_work_mode = work_mode.clone();
     let index = tokio::spawn(async move {
         let created = Instant::now();
         let out = super::herdr::dispatch(
             &task_rt,
-            &json!({"op":"session_create","name":name,"cwd":cwd,"agent":"pi","args":agent_args}),
+            &json!({"op":"session_create","name":name,"cwd":cwd,"agent":"pi","args":agent_args,"work_mode":task_work_mode}),
         )
         .await?;
         let pane = str_field(&out, "pane_id").to_string();
@@ -1186,6 +1200,7 @@ async fn start_session(rt: &Shared, args: &Value) -> Result<Value, String> {
             exited: false,
             pane_done: false,
             stopping: false,
+            work_mode: task_work_mode,
         });
         Ok::<_, String>(state.created.len() - 1)
     })
@@ -1568,6 +1583,7 @@ fn tools() -> Vec<Value> {
             ("cwd", "existing absolute directory to run the agent in", true),
             ("name", "session name: starts with a lowercase letter, then lowercase letters, digits, '-' or '_'; 1-32 characters", true),
             ("model", "optional model name, passed as --model", false),
+            ("work_mode", "optional session work preference: \"orchestrate\" (default; keep agent available by handing off slow work) or \"focus\" (wait for foreground commands to finish; never auto-background them)", false),
         ]),
         (STOP_SESSION, "Experimental: stop a session that start_session created on this daemon, the way `session rm` does. Any other session is refused. Stopping an exited session succeeds. While herdr has not yet identified the session's agent in its pane, the stop waits up to 5s for it, then refuses without sending anything.", &[
             ("session", "session id, unique name, or the pane_id start_session returned", true),
@@ -1579,10 +1595,11 @@ fn tools() -> Vec<Value> {
             let mut properties = serde_json::Map::new();
             let mut required = Vec::new();
             for &(field, description, needed) in fields {
-                properties.insert(
-                    field.into(),
-                    json!({"type":"string","description":description}),
-                );
+                let mut prop = json!({"type":"string","description":description});
+                if name == START_SESSION && field == "work_mode" {
+                    prop["enum"] = json!(["orchestrate", "focus"]);
+                }
+                properties.insert(field.into(), prop);
                 if needed {
                     required.push(field);
                 }

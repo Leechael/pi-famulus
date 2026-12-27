@@ -144,6 +144,18 @@ impl TaskStatus {
     }
 }
 
+/// Shell interpreter override sent per `start` request so each session runs
+/// commands in its resolved Pi shell instead of a hardcoded `/bin/sh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellSpec {
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// "argv" (default) or "stdin".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_transport: Option<String>,
+}
+
 /// Who asked for a task (observability contract): how the extension ran it,
 /// and for shells run by a subagent, which child and run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +265,12 @@ pub struct TaskRecord {
     /// Waiting behind the daemon load scheduler (not yet spawned).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// Time spent waiting in the load queue before process start (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u64>,
+    /// Optional codemode script lease id owning this shell task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_lease: Option<String>,
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -347,6 +365,17 @@ pub enum RequestKind {
         /// Human-readable name (monitor `description`). Older clients omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// Optional shell interpreter override for this command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<ShellSpec>,
+        /// Optional codemode script lease id for atomic cancellation/reaping.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_lease: Option<String>,
+    },
+    /// Atomically revoke a codemode script lease: reject future starts for it,
+    /// cancel queued tasks, and terminate running process groups bound to it.
+    RevokeScriptLease {
+        lease_id: String,
     },
     /// Record that the extension moved a task to the background.
     MarkBackground {
@@ -652,6 +681,16 @@ pub struct HostedNotice {
 pub struct StartOk {
     pub task_id: String,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub nice: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeScriptLeaseOk {
+    pub cancelled_queued: usize,
+    pub stopped_running: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,6 +702,9 @@ pub struct WaitOk {
     /// True when the wait timed out while the shell is still load-queued.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// Time spent waiting in the load queue (ms), when queued or recorded at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1341,9 +1383,16 @@ mod tests {
                 origin,
                 key,
                 label,
+                shell,
+                script_lease,
             } => {
                 assert_eq!(key, None, "key is optional (older clients)");
                 assert_eq!(label, None, "label is optional (older clients)");
+                assert_eq!(shell, None, "shell is optional (older clients)");
+                assert_eq!(
+                    script_lease, None,
+                    "script_lease is optional (older clients)"
+                );
                 assert_eq!(kind, TaskKind::Shell);
                 assert_eq!(command, "ls -la");
                 assert_eq!(cwd.as_deref(), Some("/tmp"));
@@ -1387,6 +1436,7 @@ mod tests {
                 done: false,
                 exit_code: None,
                 queued: false,
+                queue_ms: None,
             },
         };
         let v: serde_json::Value = serde_json::from_slice(&encode(&resp)).unwrap();

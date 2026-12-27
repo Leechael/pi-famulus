@@ -427,7 +427,43 @@ fn agent_args(req: &Value) -> Vec<Value> {
 /// addressable as a peer, so wait for the agent's own registration. The wait
 /// stays under a relay call's 15s budget so a cross-machine add still answers;
 /// past it the pane id is returned, as before.
+pub(super) fn validate_work_mode(value: &str) -> Result<Option<&'static str>, String> {
+    match value {
+        "" => Ok(None),
+        "orchestrate" => Ok(Some("orchestrate")),
+        "focus" => Ok(Some("focus")),
+        other => Err(format!(
+            "work_mode {other:?} must be \"orchestrate\" or \"focus\""
+        )),
+    }
+}
+
+fn write_pane_work_mode(state_dir: &std::path::Path, pane: &str, mode: &str) -> Result<(), String> {
+    if !pane
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || pane.is_empty()
+    {
+        return Err(format!("invalid pane id {pane:?} for work_mode metadata"));
+    }
+    let dir = state_dir.join("work-modes");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create work-modes dir {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{pane}.json"));
+    let body = serde_json::to_vec(&json!({ "pane_id": pane, "work_mode": mode }))
+        .map_err(|e| format!("cannot encode work_mode metadata: {e}"))?;
+    let tmp = dir.join(format!(".{pane}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &body)
+        .map_err(|e| format!("cannot write work_mode metadata {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("cannot commit work_mode metadata {}: {e}", path.display()))?;
+    Ok(())
+}
+
 async fn start_agent(rt: &Runtime, req: &Value, pane: &str) -> Result<(String, String), String> {
+    if let Some(mode) = validate_work_mode(str_field(req, "work_mode"))? {
+        write_pane_work_mode(&rt.cfg.state_dir, pane, mode)?;
+    }
     quick(
         "agent.start",
         json!({"name":req["name"],"kind":req["agent"],"pane_id":pane,"args":agent_args(req)}),
@@ -1267,5 +1303,27 @@ mod tests {
         assert_eq!(rows, before, "a timed-out Herdr must leave rows untouched");
         held.abort();
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn work_mode_validation_and_metadata_file() {
+        assert_eq!(validate_work_mode("").unwrap(), None);
+        assert_eq!(
+            validate_work_mode("orchestrate").unwrap(),
+            Some("orchestrate")
+        );
+        assert_eq!(validate_work_mode("focus").unwrap(), Some("focus"));
+        assert!(validate_work_mode("worker").is_err());
+        assert!(validate_work_mode("invalid").is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-wm-{}", uuid::Uuid::new_v4().simple()));
+        write_pane_work_mode(&dir, "pane_42", "focus").unwrap();
+        let raw = std::fs::read_to_string(dir.join("work-modes").join("pane_42.json")).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["work_mode"], "focus");
+        assert_eq!(v["pane_id"], "pane_42");
+        assert!(write_pane_work_mode(&dir, "../escape", "focus").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
