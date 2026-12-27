@@ -346,7 +346,7 @@ class FrameDecoder {
 function encodeFrame(message: Record<string, unknown>): Buffer {
   const payload = Buffer.from(JSON.stringify(message), "utf8");
   if (payload.length > MAX_FRAME_BYTES) {
-    throw new Error(`pi-famulus outbound frame too large: ${payload.length} bytes`);
+    throw new Error(`pi-famulus outbound frame too large: ${payload.length} bytes exceeds the 4 MiB frame limit`);
   }
   const header = Buffer.alloc(4);
   header.writeUInt32BE(payload.length, 0);
@@ -1225,6 +1225,8 @@ export class ManagerClient {
         reject(new Error("subagent admission cancelled"));
         return;
       }
+      // Fail before registering: an entry that cannot be sent must never be pending.
+      encodeFrame({ v: 1, id: randomUUID(), ...msg });
       const entry: PendingRequest = {
         resolve,
         reject,
@@ -1289,15 +1291,25 @@ export class ManagerClient {
     if (!socket || this.state !== "connected") return;
     const id = entry.requestId ?? randomUUID();
     entry.requestId = id;
+    const frame = encodeFrame({ v: 1, id, ...entry.message });
     this.pending.set(id, entry);
-    socket.write(encodeFrame({ v: 1, id, ...entry.message }));
+    socket.write(frame);
   }
 
   private resendPending(): void {
     const entries = [...new Set([...this.pending.values(), ...this.queuedRequests])].filter((entry) => entry.retryable);
     this.pending.clear();
     this.queuedRequests.clear();
-    for (const entry of entries) this.sendPending(entry);
+    for (const entry of entries) {
+      try {
+        this.sendPending(entry);
+      } catch (err) {
+        if (entry.timer !== undefined) this.clock.clearTimeout(entry.timer);
+        if (entry.retryTimer !== undefined) this.clock.clearInterval(entry.retryTimer);
+        entry.removeAbortListener?.();
+        entry.reject(err as Error);
+      }
+    }
   }
 
   private onClose(): void {

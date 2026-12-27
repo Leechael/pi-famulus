@@ -509,6 +509,54 @@ describe("ManagerClient (integration, fake manager)", () => {
     expect(client.isAvailable()).toBe(true);
   }, 10000);
 
+  const OVERSIZED = "x".repeat(5 * 1024 * 1024);
+  const startOf = (command: string, env: Record<string, string> = {}) =>
+    client.start({ kind: "shell", command, cwd: "/tmp", env });
+  const pendingCount = () => (client as unknown as { pending: Map<string, unknown> }).pending.size;
+  const settledWithin = <T>(promise: Promise<T>, ms: number) =>
+    Promise.race([
+      promise.then((value) => ({ value }), (error: Error) => ({ error: error.message })),
+      new Promise<{ error: string }>((resolve) => setTimeout(() => resolve({ error: "still pending" }), ms)),
+    ]);
+
+  it("rejects a request over the frame limit without registering it", async () => {
+    await client.connect();
+    const outcome = await settledWithin(startOf(OVERSIZED), 1000);
+    expect(pendingCount()).toBe(0);
+    expect(outcome).toMatchObject({ error: expect.stringContaining("4 MiB frame limit") });
+    expect(fake.received.filter((m) => m.type === "start")).toHaveLength(0);
+  });
+
+  it("re-sends the other queued requests when one is over the frame limit", async () => {
+    await client.connect();
+    const restored = fake.refuseFor(300);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const oversized = settledWithin(startOf(OVERSIZED), 3000);
+    const start = settledWithin(startOf("echo ok"), 3000);
+    const list = settledWithin(client.list(true), 3000);
+    await restored;
+    await expect(start).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+    await expect(list).resolves.toEqual({ value: [] });
+    await expect(oversized).resolves.toMatchObject({ error: expect.stringContaining("4 MiB frame limit") });
+  }, 10000);
+
+  it("drops only the entry that cannot be encoded at re-send time", async () => {
+    await client.connect();
+    const restored = fake.refuseFor(300);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The queued message holds the caller's env object, so it can outgrow the limit while waiting.
+    const env: Record<string, string> = {};
+    const grown = settledWithin(startOf("echo grown", env), 3000);
+    env.BIG = OVERSIZED;
+    const start = settledWithin(startOf("echo ok"), 3000);
+    const list = settledWithin(client.list(true), 3000);
+    await restored;
+    await expect(start).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+    await expect(list).resolves.toEqual({ value: [] });
+    await expect(grown).resolves.toMatchObject({ error: expect.stringContaining("4 MiB frame limit") });
+    expect(pendingCount()).toBe(0);
+  }, 10000);
+
   it("retries a wait after a dropped connection and reconnects immediately", async () => {
     await client.connect();
     fake.dropNext("wait");
