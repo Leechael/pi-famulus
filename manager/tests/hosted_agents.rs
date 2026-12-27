@@ -557,6 +557,11 @@ fn a_spawn_for_another_run_of_a_known_child_is_refused_and_changes_nothing() {
     assert_eq!(reply["ok"], json!(true), "{reply}");
     let session = home.path.join("ch_00000c33.jsonl");
     fs::write(&session, "{}\n").unwrap();
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": "ch_00000c33", "op": "prompt",
+        "text": "hi", "source": "parent",
+    }));
+    replied(&home, "ch_00000c33");
     conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000c33"}));
     let record = || -> Value {
         serde_json::from_slice(&fs::read(home.path.join("agents/ch_00000c33.json")).unwrap())
@@ -586,4 +591,63 @@ fn a_spawn_for_another_run_of_a_known_child_is_refused_and_changes_nothing() {
     let (reply, _) = spawn_with(&home, &mut conn, "ch_00000c33", "run_one", &flags);
     assert_eq!(reply["ok"], json!(false), "{reply}");
     assert_eq!(started_with(&log).len(), 2);
+}
+
+/// Wait until the child's first turn has settled, as recorded.
+fn replied(home: &Home, child_id: &str) {
+    let record = home.path.join(format!("agents/{child_id}.json"));
+    let settled = poll_until(Duration::from_secs(5), || {
+        let v: Value = serde_json::from_slice(&fs::read(&record).ok()?).ok()?;
+        v["last_settle"].is_string().then_some(())
+    });
+    assert!(settled.is_some(), "the turn never settled");
+}
+
+/// pi writes its session file at the first reply. A child stopped before
+/// that has a recorded file which never existed, and nothing to lose.
+#[test]
+fn a_child_that_never_replied_is_launched_again() {
+    let home = Home::new("hosted-never");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-never");
+    let flags = ["--session-id", "ch_00000d44"];
+    let (reply, log) = spawn_with(&home, &mut conn, "ch_00000d44", "r", &flags);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000d44"}));
+
+    let (reply, _) = spawn_with(&home, &mut conn, "ch_00000d44", "r", &flags);
+
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log), [flags, flags]);
+    let lines = fs::read_to_string(home.path.join("manager.log")).unwrap();
+    assert!(lines.contains("ch_00000d44 never replied"), "{lines}");
+}
+
+#[test]
+fn a_child_that_replied_is_not_started_empty_after_a_restart() {
+    let home = Home::new("hosted-replied");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-replied");
+    let flags = ["--session-id", "ch_00000e55"];
+    let (reply, log) = spawn_with(&home, &mut conn, "ch_00000e55", "r", &flags);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": "ch_00000e55", "op": "prompt",
+        "text": "hi", "source": "parent",
+    }));
+    replied(&home, "ch_00000e55");
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000e55"}));
+    drop(conn);
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let _restarted = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-replied");
+
+    let (reply, _) = spawn_with(&home, &mut conn, "ch_00000e55", "r", &flags);
+
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert_eq!(started_with(&log).len(), 1);
 }

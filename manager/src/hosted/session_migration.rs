@@ -59,6 +59,15 @@ pub fn archive_dir(home: &Path) -> PathBuf {
     home.join("agents").join("sessions")
 }
 
+/// Whether [`session_argv`] can open the recorded `session_file`.
+pub(super) fn session_exists(cwd: &str, archive: &Path, session_file: &str) -> bool {
+    let path = Path::new(cwd).join(session_file);
+    path.exists()
+        || path
+            .file_name()
+            .is_some_and(|name| archive.join(name).exists())
+}
+
 /// One of pi's session flags in argv: where it sits and what it names.
 struct Flag {
     at: usize,

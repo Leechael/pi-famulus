@@ -78,6 +78,9 @@ struct Agent {
     /// An interactive pi has opened this session file. Outlives `driver`,
     /// which a restart resets; see [`claims`].
     claimed: bool,
+    /// A turn got a reply, so pi has written the session file: its absence
+    /// now is a loss. Never cleared (`last_settle` is, at every new turn).
+    had_turn: bool,
     /// The connections of the interactive pis that hold it now. `driver` is
     /// `external` while there is one.
     claimers: HashSet<u64>,
@@ -133,6 +136,9 @@ struct DiskAgent {
     idle_since: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     claimed: bool,
+    /// `None`: written by a daemon that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    had_turn: Option<bool>,
 }
 
 impl Hosted {
@@ -509,7 +515,7 @@ impl Hosted {
                 }
             }
             let record = record_of(&g, child_id);
-            if record.as_ref().is_some_and(|(run, _)| run != run_id) {
+            if record.as_ref().is_some_and(|r| r.run_id != run_id) {
                 return Err(ProtoError::new(
                     E_FORBIDDEN,
                     format!("child {child_id} belongs to another run"),
@@ -530,15 +536,25 @@ impl Hosted {
                 }
             }
             env.insert("PI_FAMULUS_HOME".into(), g.home.display().to_string());
+            let archive = session_migration::archive_dir(&g.home);
+            let mut recorded = record.as_ref().and_then(|r| r.session_file.as_deref());
+            // Without a reply there was no file and no conversation: launch.
+            if let (Some(file), Some(false)) = (recorded, record.as_ref().map(|r| r.had_turn)) {
+                if !session_migration::session_exists(&cwd, &archive, file) {
+                    crate::lifecycle::log_line(
+                        &g.home,
+                        &format!(
+                            "{child_id} never replied and has no session file; starting it anew"
+                        ),
+                    );
+                    recorded = None;
+                }
+            }
             // Only this process is started on the result; the stored argv
             // stays as sent.
-            let start_argv = session_migration::session_argv(
-                argv.clone(),
-                &cwd,
-                &session_migration::archive_dir(&g.home),
-                record.as_ref().and_then(|(_, file)| file.as_deref()),
-            )
-            .map_err(|e| ProtoError::new(E_BAD_REQUEST, e))?;
+            let start_argv =
+                session_migration::session_argv(argv.clone(), &cwd, &archive, recorded)
+                    .map_err(|e| ProtoError::new(E_BAD_REQUEST, e))?;
             let generation = g
                 .agents
                 .get(child_id)
@@ -1331,11 +1347,18 @@ impl Hosted {
                         } else {
                             agent.last_settle = Some("failed".into());
                         }
+                        agent.had_turn |= aborted == Some(false);
                         agent.idle_since = Some(now_ms());
                         persist_settle = true;
                         capped = over_cap_ids(&g);
                     }
                     "message_end" => {
+                        // pi creates the file at the first reply: record it
+                        // now, in case the turn never settles.
+                        if !agent.had_turn && value["message"]["role"] == "assistant" {
+                            agent.had_turn = true;
+                            persist_settle = true;
+                        }
                         if let Some(text) = assistant_text(&value) {
                             agent.last_text =
                                 proto::truncate_utf8_bytes(&text, proto::MAX_LAST_TEXT_BYTES);
@@ -1589,6 +1612,12 @@ impl Hosted {
             agent.driver = "parent".into();
             // Records claimed by an earlier daemon carry only the driver.
             agent.claimed = disk.claimed || disk.driver == "external";
+            // Older records only hint at it.
+            agent.had_turn = disk.had_turn.unwrap_or_else(|| {
+                agent.last_settle.is_some()
+                    || !agent.last_text.is_empty()
+                    || agent.cache_expires_at.is_some()
+            });
             agent.idle_since = Some(if idle_since > 0 { idle_since } else { now });
             // Only rewrite on disk when state actually changed (e.g. a crashed
             // daemon left residency == "warm"); avoids rewriting thousands of
@@ -1654,15 +1683,33 @@ fn evictable(a: &Agent, claims_durable: bool) -> bool {
     !a.protected_from_gc() && (claims_durable || !a.claimed)
 }
 
-/// The run and session file of the daemon's control record of `child_id`,
-/// loaded or not.
-fn record_of(g: &Inner, child_id: &str) -> Option<(String, Option<String>)> {
+/// What a spawn must know of the daemon's control record of a child.
+struct Recorded {
+    run_id: String,
+    session_file: Option<String>,
+    had_turn: bool,
+}
+
+/// The control record of `child_id`, loaded or not.
+fn record_of(g: &Inner, child_id: &str) -> Option<Recorded> {
     if let Some(a) = g.agents.get(child_id) {
-        return Some((a.run_id.clone(), a.session_file.clone()));
+        return Some(Recorded {
+            run_id: a.run_id.clone(),
+            session_file: a.session_file.clone(),
+            had_turn: a.had_turn,
+        });
     }
     let path = g.home.join("agents").join(format!("{child_id}.json"));
     let disk: DiskAgent = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    Some((disk.run_id, disk.session_file))
+    Some(Recorded {
+        had_turn: disk.had_turn.unwrap_or_else(|| {
+            disk.last_settle.is_some()
+                || !disk.last_text.is_empty()
+                || disk.cache_expires_at.is_some()
+        }),
+        run_id: disk.run_id,
+        session_file: disk.session_file,
+    })
 }
 
 /// The child whose record names `file`, however either spells it.
@@ -1776,6 +1823,7 @@ impl Agent {
             pi_version: None,
             idle_since: None,
             claimed: false,
+            had_turn: false,
             claimers: HashSet::new(),
             last_user_ms: None,
             user_spoke: false,
@@ -1887,6 +1935,7 @@ impl Agent {
             last_settle: self.last_settle.clone(),
             idle_since: self.idle_since,
             claimed: self.claimed,
+            had_turn: Some(self.had_turn),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
             let path = dir.join(format!("{}.json", self.child_id));
