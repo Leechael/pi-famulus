@@ -251,7 +251,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let osc7501: Osc7501StatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
   /** task_id -> metadata, for notifications and the original manager task start time. */
-  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number; ended?: boolean }>();
+  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number; endedAt?: number }>();
   /**
    * task_ids whose task_exited should wake the parent via <pi-famulus-wake kind="task">.
    * Parent bash only adds ids when it actually backgrounded the command.
@@ -270,7 +270,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   const workIndex = new WorkIndex({ clock });
   const patchExited = (taskId: string, event: ManagerEvent): void => {
     const meta = taskMeta.get(taskId);
-    if (meta) meta.ended = true;
+    if (meta) meta.endedAt = clock.now();
     workIndex.patch(taskId, {
       status: toExitStatus(event),
       queued: false,
@@ -1503,8 +1503,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         // Exit may share a socket read with wait done:false, before bash marks
         // the id. Stash and fire on the late mark. Sync waits never mark.
         if (exitGate.onExit(event.task_id, event, false) !== "notify") {
-          // Finished entries stay up to the cap for a late markNotifyOnExit.
-          pruneTaskMeta(taskMeta, notifyOnExit);
+          pruneTaskMeta(taskMeta, notifyOnExit, clock.now());
           return;
         }
         deliverExit(event.task_id, event);
