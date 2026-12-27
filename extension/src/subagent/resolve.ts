@@ -37,7 +37,7 @@ export function resolveTarget(
     const run = mergedRun(sources, runId);
     if (!run) return undefined;
     if (!value) return { run };
-    const childId = pick(value, run.children.map((c) => c.childId), () =>
+    const childId = pickChild(value, run.children.map((c) => c.childId), () =>
       run.children.filter((c) => c.name === value).map((c) => c.childId));
     if (!childId) {
       const known = run.children.map((c) => `${c.name} (${c.childId})`).join(", ");
@@ -49,7 +49,7 @@ export function resolveTarget(
   const held = sources.held();
   const children = held.flatMap((run) => run.children);
   // Matching no held child and no name, the value can only be a recorded id.
-  const childId = pick(value, children.map((c) => c.childId), () => [
+  const childId = pickChild(value, children.map((c) => c.childId), () => [
     ...children.filter((c) => c.name === value).map((c) => c.childId),
     ...(sources.recordedChildrenNamed?.(value) ?? []),
   ]) ?? value;
@@ -62,8 +62,11 @@ export function resolveTarget(
   return { run, childId };
 }
 
-/** An exact id beats any name, and an id is never taken for a name. */
-function pick(value: string, ids: readonly string[], named: () => string[]): string | undefined {
+/**
+ * The one of `ids` that `value` means: an exact id beats any name, and an id is
+ * never taken for a name. Throws for a name more than one child has.
+ */
+export function pickChild(value: string, ids: readonly string[], named: () => string[]): string | undefined {
   if (ids.includes(value)) return value;
   if (isChildId(value)) return undefined;
   const matches = [...new Set(named())].sort();

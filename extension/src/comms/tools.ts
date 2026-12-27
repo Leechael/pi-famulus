@@ -14,7 +14,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { CommsWithOrigin } from "./comms";
 import { assertSiblingAllowed } from "./routing";
 import { PROMPTS } from "../prompts.generated";
-import { namesChild } from "../subagent/agent-records";
+import { pickChild } from "../subagent/resolve";
 import type { ChildStatus, Comms, CommsHost, MailboxEntry } from "./types";
 
 export type AgentMessageSender =
@@ -141,16 +141,9 @@ interface ChildRef {
 /** Resolve a `to` argument that may be a child_id or a display name. */
 function resolveChildRef(host: CommsHost, ref: string): ChildRef | undefined {
   const all = host.listChildren();
-  const byId = all.find((c) => c.childId === ref);
-  if (byId) return byId;
-  const byName = all.filter((c) => namesChild(c, ref));
-  if (byName.length > 1) {
-    throw new Error(
-      `Ambiguous child name "${ref}" matches ${byName.map((c) => c.childId).join(", ")}; ` +
-        "use child_id.",
-    );
-  }
-  return byName[0];
+  const childId = pickChild(ref, all.map((c) => c.childId), () =>
+    all.filter((c) => c.name === ref).map((c) => c.childId));
+  return all.find((c) => c.childId === childId);
 }
 
 function knownChildrenText(host: CommsHost): string {
