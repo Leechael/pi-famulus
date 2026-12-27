@@ -251,9 +251,9 @@ fn target_row(rows: &[Value], token: &str, relay: bool) -> Result<Value, String>
         return Ok(row.clone());
     }
     let unknown = || format!("unknown idle target {token:?}");
-    // A caller-qualified ID (or a canonical ID received from a peer) must
-    // never pick a different session by name.
-    if target.requires_exact_id(relay) {
+    // A session id (as for a send), a caller-qualified ID or a canonical ID
+    // received from a peer must never pick a different session by name.
+    if target.requires_exact_id(relay) || full_session_id(token) {
         return Err(unknown());
     }
     let mut matches = rows.iter().filter(|row| str_field(row, "name") == token);
@@ -1585,5 +1585,36 @@ mod tests {
         ack["type"] = json!("idle_cancel");
         assert!(remote_ack(&ack, "id").is_err());
         assert!(remote_ack(&base, "another-id").is_err());
+    }
+
+    /// A session id has no `@`, so the machine label of a qualified one starts
+    /// at the first, for a send as for a subscription.
+    #[tokio::test]
+    async fn a_machine_label_with_an_at_sign_qualifies_an_id_alike_everywhere() {
+        let runtime = runtime();
+        let row = |machine: &str| json!({"id":"pi/aaa","machine_id":machine,"harness":"pi"});
+        {
+            let mut state = runtime.state.lock().unwrap();
+            state.links.insert_synthetic();
+            state
+                .links
+                .get_mut(link::LinkId::Synthetic)
+                .connection
+                .directory = vec![row("user@host"), row("host")];
+        }
+        let rows = runtime.directory_with_routes().await.0;
+        for (token, machine) in [("pi/aaa@user@host", "user@host"), ("pi/aaa@host", "host")] {
+            let subscribed = target_row(&rows, token, false).unwrap();
+            assert_eq!(subscribed["machine_id"], machine, "idle {token}");
+            let sent = runtime
+                .resolve(token)
+                .await
+                .unwrap_or_else(|e| panic!("send {token}: {e}"));
+            assert_eq!(
+                (str_field(&sent, "id"), str_field(&sent, "machine_id")),
+                ("pi/aaa", machine),
+                "send {token}"
+            );
+        }
     }
 }

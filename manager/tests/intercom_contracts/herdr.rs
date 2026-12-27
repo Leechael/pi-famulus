@@ -1453,3 +1453,40 @@ fn workspace_list_machine_ignores_case_and_a_trailing_dot_local() {
         );
     }
 }
+
+/// A session id names that session or nothing: a display name that reads like
+/// one never stands in for it.
+#[test]
+fn idle_subscription_to_an_id_never_falls_through_to_a_name() {
+    let mut fixture = Fixture::new();
+    fixture.start_clocked();
+    let mut watcher = fixture.plugin("watcher", "busy");
+    let mut namesake = fixture.plugin("ch_deadbeef", "busy");
+    let mut other = fixture.plugin("other", "busy");
+    for (plugin, id, name) in [
+        (&mut namesake, "ch_deadbeef", "pi/gone"),
+        (&mut other, "other", "build@desk"),
+    ] {
+        plugin.ok(json!({"op":"register","session":{
+            "id":id,"name":name,"cwd":"/fixture/project","pid":std::process::id(),
+            "status":"busy","caps":["read_receipts","idle_state_v1"],"updated_at":123456789
+        }}));
+    }
+
+    watcher.reject(
+        json!({"op":"subscribe_idle","to":"pi/gone"}),
+        "unknown idle target",
+    );
+    for (plugin, target, session) in [
+        (&mut namesake, "pi/ch_deadbeef", "pi/ch_deadbeef"),
+        (&mut other, "build@desk", "pi/other"),
+    ] {
+        let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":target}));
+        plugin.ok(json!({"op":"unregister"}));
+        // The exit notice goes out on the next maintenance tick.
+        fixture.let_pass(IDLE_SETTLED_MS);
+        let notice = watcher.event("idle_notice");
+        assert_eq!(notice["subscription_id"], subscribed["subscription_id"]);
+        assert_eq!(notice["from"], session, "{target}: {notice}");
+    }
+}
