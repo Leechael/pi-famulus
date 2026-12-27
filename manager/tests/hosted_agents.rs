@@ -389,6 +389,15 @@ fn a_claimed_child_is_spawnable_again_once_the_claimer_is_gone() {
     assert_eq!(refused["ok"], json!(false), "{refused}");
 
     drop(claimer);
+    // The child goes back to the parent it was taken from, which may address
+    // it again without spawning first.
+    let record = home.path.join("agents/ch_c1a1ed00.json");
+    let returned = poll_until(Duration::from_secs(5), || {
+        let v: Value = serde_json::from_slice(&fs::read(&record).ok()?).ok()?;
+        (v["parent_session"] == "sess-parent").then_some(())
+    });
+    assert!(returned.is_some(), "still the claimer's child");
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_c1a1ed00"}));
     let again = poll_until(Duration::from_secs(5), || {
         let reply = respawn(&mut parent);
         (reply["ok"] == json!(true)).then_some(reply)

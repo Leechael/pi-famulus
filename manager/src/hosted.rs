@@ -84,6 +84,8 @@ struct Agent {
     /// The connections of the interactive pis that hold it now. `driver` is
     /// `external` while there is one.
     claimers: HashSet<u64>,
+    /// The parent a claim took the child from, to give it back to.
+    claimed_from: Option<String>,
     last_user_ms: Option<u64>,
     user_spoke: bool,
     last_text: String,
@@ -139,6 +141,8 @@ struct DiskAgent {
     /// `None`: written by a daemon that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     had_turn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_from: Option<String>,
 }
 
 impl Hosted {
@@ -573,6 +577,7 @@ impl Hosted {
                 )
             });
             agent.parent_session = parent_session.to_string();
+            agent.claimed_from = None;
             agent.run_id = run_id.to_string();
             agent.name = name.to_string();
             agent.token = token;
@@ -803,13 +808,16 @@ impl Hosted {
                 if agent.child_conn == Some(conn_id) {
                     agent.child_conn = None;
                 }
-                // The claim on the file stays; the hold on the child ends.
-                if agent.claimers.remove(&conn_id)
-                    && agent.claimers.is_empty()
-                    && agent.driver == "external"
-                {
-                    agent.driver = "parent".into();
-                    agent.idle_since = Some(now_ms());
+                // The claim on the file stays; the hold on the child ends, and
+                // it is its parent's again.
+                if agent.claimers.remove(&conn_id) && agent.claimers.is_empty() {
+                    if let Some(parent) = agent.claimed_from.take() {
+                        agent.parent_session = parent;
+                    }
+                    if agent.driver == "external" {
+                        agent.driver = "parent".into();
+                        agent.idle_since = Some(now_ms());
+                    }
                     agent.persist(&home);
                     released.push(agent.child_id.clone());
                 }
@@ -1560,10 +1568,16 @@ impl Hosted {
         }
         let mut records: Vec<(u64, bool, DiskAgent)> = parsed
             .into_iter()
-            .filter_map(|(idle_since, disk)| {
-                let dirty = disk.residency != "parked"
+            .filter_map(|(idle_since, mut disk)| {
+                // No claimer survives a restart.
+                let returned = disk.claimed_from.take();
+                let dirty = returned.is_some()
+                    || disk.residency != "parked"
                     || disk.activity != "idle"
                     || disk.driver != "parent";
+                if let Some(parent) = returned {
+                    disk.parent_session = parent;
+                }
                 let expired = idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms;
                 (dirty || !expired).then_some((idle_since, dirty, disk))
             })
@@ -1749,6 +1763,9 @@ fn claim_locked(g: &mut Inner, conn_id: u64, session_id: &str, file: &str) -> Op
         .filter(|id| g.agents.get(id).is_some_and(|a| a.residency == "parked"))?;
     let home = g.home.clone();
     let agent = g.agents.get_mut(&id)?;
+    if agent.claimed_from.is_none() {
+        agent.claimed_from = Some(agent.parent_session.clone());
+    }
     agent.parent_session = session_id.to_string();
     agent.driver = "external".into();
     agent.claimed = true;
@@ -1844,6 +1861,7 @@ impl Agent {
             claimed: false,
             had_turn: false,
             claimers: HashSet::new(),
+            claimed_from: None,
             last_user_ms: None,
             user_spoke: false,
             last_text: String::new(),
@@ -1955,6 +1973,7 @@ impl Agent {
             idle_since: self.idle_since,
             claimed: self.claimed,
             had_turn: Some(self.had_turn),
+            claimed_from: self.claimed_from.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
             let path = dir.join(format!("{}.json", self.child_id));
@@ -2436,6 +2455,37 @@ mod tests {
         assert!(record["idle_since"].as_u64().unwrap() >= before);
         assert!(hosted.evict_parked_for_gc(day, 10, 10, before).is_empty());
         assert_eq!(hosted.evict_parked_for_gc(day, 10, 10, later), ["ch_a"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The claim ends with the daemon that saw it, too.
+    #[test]
+    fn a_restart_gives_a_claimed_child_back_to_its_parent() {
+        let (dir, hosted) = trim_home("claim-restart");
+        park_at(&hosted, "ch_a", "parent", now_ms());
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            g.agents.get_mut("ch_a").unwrap().session_file = Some("/s/a.jsonl".into());
+            g.by_file.insert("/s/a.jsonl".into(), "ch_a".into());
+        }
+        hosted.claim_owner(7, "first", Some("/s/a.jsonl")).unwrap();
+        hosted.claim_owner(8, "second", Some("/s/a.jsonl")).unwrap();
+        assert_eq!(
+            hosted.inner.lock().unwrap().agents["ch_a"].parent_session,
+            "second"
+        );
+        drop(hosted);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+
+        assert_eq!(
+            hosted.inner.lock().unwrap().agents["ch_a"].parent_session,
+            "parent"
+        );
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("agents/ch_a.json")).unwrap()).unwrap();
+        assert_eq!(record["parent_session"], "parent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
