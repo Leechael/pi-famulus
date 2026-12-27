@@ -691,6 +691,9 @@ pub struct HostedNotice {
     /// How the last turn ended: completed, aborted, or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_settle: Option<String>,
+    /// A reply was received at some point, so there is a conversation to lose.
+    #[serde(default)]
+    pub had_turn: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1152,6 +1155,9 @@ pub enum EventKind {
         cache_lifetime_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pi_version: Option<String>,
+        /// A reply was received at some point, so there is a conversation to lose.
+        #[serde(default)]
+        had_turn: bool,
     },
     /// A hosted child is asking its parent (or an attached UI).
     /// The wire name stays `agent_comms`: the parent extension matches that,

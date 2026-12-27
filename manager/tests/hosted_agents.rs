@@ -32,6 +32,16 @@ for raw in sys.stdin:
             "isStreaming": False,
             "messageCount": 0,
         })
+    elif kind == "prompt" and msg.get("message") == "tool-only-abort":
+        reply({"disposition": "started"})
+        emit({"type": "agent_start"})
+        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "bash", "arguments": {}}]}})
+        emit({"type": "agent_end"})
+        emit({"type": "agent_settled", "aborted": True})
+    elif kind == "prompt" and msg.get("message") == "no-reply-abort":
+        reply({"disposition": "started"})
+        emit({"type": "agent_start"})
+        emit({"type": "agent_settled", "aborted": True})
     elif kind == "prompt":
         reply({"disposition": "started"})
         emit({"type": "agent_start"})
@@ -1150,4 +1160,54 @@ fn the_session_file_field_outranks_argv() {
         started_with(&log),
         [["--mode", "rpc", "--session", &a, "--name", "n"]]
     );
+}
+
+/// A turn can get a reply that leaves no text and ends aborted: only
+/// `had_turn` then says there is a conversation to lose.
+#[test]
+fn every_state_report_says_whether_the_child_ever_replied() {
+    let home = Home::new("hosted-had-turn");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-turn");
+    for (child, prompt, replied) in [
+        ("ch_0c1a8000", "tool-only-abort", true),
+        ("ch_0c1a8001", "no-reply-abort", false),
+    ] {
+        let spawned = spawn_fake(&home, &mut parent, child);
+        parent.request_ok(json!({
+            "type": "agent_input", "child_id": child, "op": "prompt",
+            "text": prompt, "source": "parent",
+        }));
+        let found = poll_until(Duration::from_secs(5), || {
+            let found = parent.request(json!({"type": "hosted_lookup", "session_id": child}));
+            (found["hosted"]["last_settle"] == "aborted").then_some(found)
+        })
+        .expect("the turn never settled");
+        assert_eq!(found["hosted"]["had_turn"], json!(replied), "{found}");
+        assert_eq!(found["hosted"]["last_text"], Value::Null, "{found}");
+        assert_eq!(spawned["had_turn"], json!(false), "{spawned}");
+
+        // The reply to a spawn of the warm child, and the state event.
+        let again = spawn_fake(&home, &mut parent, child);
+        assert_eq!(again["had_turn"], json!(replied), "{again}");
+        parent.request_ok(json!({"type": "agent_park", "child_id": child}));
+        let parked = parent
+            .wait_event(Duration::from_secs(5), |event| {
+                event["event"] == "agent_state"
+                    && event["child_id"] == child
+                    && event["residency"] == "parked"
+            })
+            .expect("no state event for the park");
+        assert_eq!(parked["had_turn"], json!(replied), "{parked}");
+
+        let file = spawned["session_file"].as_str().unwrap();
+        let mut reader = home.connect();
+        let hello = reader.request_ok(json!({
+            "type": "hello", "client_kind": "extension", "session_id": child,
+            "pi_pid": std::process::id(), "session_file": file,
+            "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+        }));
+        assert_eq!(hello["hosted"]["had_turn"], json!(replied), "{hello}");
+    }
 }

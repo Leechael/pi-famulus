@@ -2019,6 +2019,7 @@ impl Agent {
             pi_version: self.pi_version.clone(),
             last_text: (!self.last_text.is_empty()).then(|| self.last_text.clone()),
             last_settle: self.last_settle.clone(),
+            had_turn: self.had_turn,
         }
     }
 
@@ -2038,6 +2039,7 @@ impl Agent {
             "name": self.name,
             "last_text": self.last_text,
             "last_settle": self.last_settle,
+            "had_turn": self.had_turn,
         })
     }
 
@@ -2053,6 +2055,7 @@ impl Agent {
             session_id: self.pi_session_id.clone(),
             cache_lifetime_ms: self.cache_lifetime_ms,
             pi_version: self.pi_version.clone(),
+            had_turn: self.had_turn,
         }
     }
 
