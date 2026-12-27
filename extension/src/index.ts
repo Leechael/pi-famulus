@@ -1158,7 +1158,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             startedAt: rec.started_at,
             prompt: rec.prompt_head,
             live: true,
-            turn,
+            // The new handle counts from zero; the record has the rest.
+            prior: priorStateOf(rec),
           });
           try {
             await registry.attachLiveChild({
