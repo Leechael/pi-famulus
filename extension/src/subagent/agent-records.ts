@@ -62,6 +62,9 @@ export interface AgentChildRecord {
   session_file?: string;
   /** Some turn of this child returned a result; never cleared once true. */
   completed_turn?: boolean;
+  /** The child has answered (text or a tool call), whether or not the turn
+   * ended; never cleared once true. */
+  had_turn?: boolean;
   /** A resume found no session file. */
   conversation_gone?: boolean;
   /** Process that last wrote this record; absent from older extensions. */
@@ -104,8 +107,13 @@ export function agentEndReason(
  * Whether the child ever returned a result. A record without the flag is from
  * an older extension, where a later turn is taken to follow a conversation.
  */
-export function hasCompletedTurn(record: AgentChildRecord): boolean {
+function completedTurn(record: AgentChildRecord): boolean {
   return record.completed_turn ?? (record.status === "completed" || (record.turn ?? 1) > 1);
+}
+
+/** Whether there is a conversation that a blank restart would lose. */
+export function hadConversation(record: AgentChildRecord): boolean {
+  return record.had_turn === true || completedTurn(record);
 }
 
 const HEAD_TAIL_CHARS = 2000;
@@ -139,7 +147,8 @@ export function writeAgentChildRecord(home: string, record: AgentChildRecord, { 
   next = { ...next, completed_turn: record.completed_turn === true || record.status === "completed" };
   try {
     const prev = parseRecord(readFileSync(path, "utf8"));
-    if (prev && hasCompletedTurn(prev)) next = { ...next, completed_turn: true };
+    if (prev && completedTurn(prev)) next = { ...next, completed_turn: true };
+    if (prev?.had_turn) next = { ...next, had_turn: true };
     if (record.wake_due !== false && prev?.wake_due === true) next = { ...next, wake_due: true };
     if (record.session_file === undefined && prev?.session_file) next = { ...next, session_file: prev.session_file };
     if (!owned && prev) next = { ...next, writer_pid: prev.writer_pid };
@@ -201,6 +210,17 @@ export function updateAgentChildTokens(
     tokens_cache_read: tokens.cacheRead,
     tokens_cache_write: tokens.cacheWrite,
   });
+}
+
+/** The child's first output was observed. Nothing else in the record changes. */
+export function noteAgentConversation(home: string, sessionId: string, childId: string): void {
+  let record: AgentChildRecord | null;
+  try {
+    record = parseRecord(readFileSync(agentRecordPath(home, sessionId, childId), "utf8"));
+  } catch {
+    return;
+  }
+  if (record && record.had_turn !== true) writeAgentChildRecord(home, { ...record, had_turn: true });
 }
 
 /**

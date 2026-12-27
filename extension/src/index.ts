@@ -52,7 +52,8 @@ import {
   loadAgentChildRecords,
   findAgentChildRecord,
   agentRecordPath,
-  hasCompletedTurn,
+  hadConversation,
+  noteAgentConversation,
   tailOf,
   updateAgentChildMetrics,
   writeAgentChildRecord,
@@ -1126,6 +1127,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         }
         const found = await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
         if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
+        // Output produced while no parent was watching.
+        if (found?.last_text) noteAgentConversation(home, rec.session_id, rec.child_id);
         const activity = typeof found?.activity === "string" ? found.activity : "";
         const running = Boolean(found && (activity === "running" || activity === "starting"));
         const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
@@ -1644,9 +1647,16 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       getProjectTrusted: () => ctx?.isProjectTrusted() ?? false,
       getClient: () => client,
       getHome: () => home,
-      hasCompletedTurn: (childId) => {
+      hadConversation: (childId) => {
         const rec = findAgentChildRecord(home, childId, sessionId);
-        return rec ? hasCompletedTurn(rec) : true;
+        return rec ? hadConversation(rec) : true;
+      },
+      noteConversation: (childId) => {
+        try {
+          noteAgentConversation(home, sessionId, childId);
+        } catch (err) {
+          recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { session_id: sessionId });
+        }
       },
       extensionEntry: fileURLToPath(import.meta.url),
       piCommand: subagentConfig.piCommand,

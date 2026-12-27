@@ -3,7 +3,7 @@
  * The runner's timers stay; only the session lives in another process.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -26,7 +26,9 @@ export interface HostedSessionDeps extends PiRuntimeDeps {
    * Whether the child ever returned a result, so a session file must exist.
    * Assumed so when absent.
    */
-  hasCompletedTurn?: (childId: string) => boolean;
+  hadConversation?: (childId: string) => boolean;
+  /** The child answered; called at most once per session. */
+  noteConversation?: (childId: string) => void;
   /** This extension's entry file, passed to the child with -e. */
   extensionEntry: string;
   piCommand?: string | null;
@@ -160,6 +162,15 @@ export function childSessionExists(home: string, childId: string, lookup: Sessio
     .some((dir) => sessionFileIn(dir, childId) !== undefined);
 }
 
+/** pi re-initialises an empty file, so it holds no conversation. */
+function hasContent(path: string): boolean {
+  try {
+    return statSync(path).size > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The file an existing child reopens: archive first, then where it was before.
  * A known file name is the only one accepted; without it the id has to be
@@ -169,11 +180,12 @@ function resumeFile(home: string, childId: string, known: string | undefined, lo
   const dirs: SessionDir[] = [{ dir: archiveDir(home), ownCwd: false }, ...legacySessionDirs(lookup)];
   if (known) {
     const name = basename(known);
-    return [join(dirs[0]!.dir, name), known, ...dirs.slice(1).map((entry) => join(entry.dir, name))].find((path) => existsSync(path));
+    return [join(dirs[0]!.dir, name), known, ...dirs.slice(1).map((entry) => join(entry.dir, name))].find(hasContent);
   }
   const cwd = realCwd(lookup.cwd);
   for (const { dir, ownCwd } of dirs) {
     const found = sessionFileIn(dir, childId, (file) => {
+      if (!hasContent(file)) return false;
       if (ownCwd) return true;
       const recorded = sessionCwdOf(file);
       return recorded !== undefined && realCwd(recorded) === cwd;
@@ -252,9 +264,9 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
           // A process the daemon still runs needs watching, not starting.
           await client.agentWatch(req.childId);
           return hosted;
-        } else if (deps.hasCompletedTurn?.(req.childId) ?? true) {
+        } else if (deps.hadConversation?.(req.childId) ?? true) {
           // pi creates the file only once a conversation starts, so a child
-          // without a completed turn keeps the launch arguments.
+          // that never answered keeps the launch arguments.
           throw new ConversationGoneError(req.childId);
         }
       }
@@ -285,6 +297,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : undefined,
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
+      onConversation: () => deps.noteConversation?.(req.childId),
     });
     return session;
   };
@@ -314,6 +327,8 @@ class HostedRpcSession implements ChildSessionAdapter {
   /** Re-creating an evicted child failed; cleared when a later attempt works. */
   private lost = false;
   private gone = false;
+  private answered = false;
+  private readonly onConversation: () => void;
   /** Counts hosting reports, so a slow reply cannot overwrite a newer one. */
   private stateReports = 0;
   private recreating: Promise<void> | null = null;
@@ -322,8 +337,9 @@ class HostedRpcSession implements ChildSessionAdapter {
     private readonly client: ManagerClient,
     private readonly childId: string,
     private readonly spawn: (lastFile?: string) => Promise<Record<string, unknown>>,
-    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string },
+    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; onConversation: () => void },
   ) {
+    this.onConversation = init.onConversation;
     this.warning = init.warning;
     this.resolvedModel = init.resolvedModel;
     this.effectiveThinkingLevel = init.effectiveThinkingLevel;
@@ -640,6 +656,13 @@ class HostedRpcSession implements ChildSessionAdapter {
         turn.settled = true;
         this.maybeFinishTurn(turn);
       }
+    }
+    // Whoever drove the run, an answer is a conversation to lose.
+    const answer = type === "message_end" && record.message?.role === "assistant" &&
+      (record.message.content ?? []).some((part) => part.type === "toolCall" || Boolean(part.text));
+    if (!this.answered && (answer || type === "tool_execution_start")) {
+      this.answered = true;
+      this.onConversation();
     }
     // Content bookkeeping belongs only to work the parent is supervising: a
     // late record from a drained generation must not rewrite this turn.

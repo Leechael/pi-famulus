@@ -9,7 +9,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { ManagerError } from "../../src/manager-client";
 import { agentRecordPath, writeAgentChildRecord } from "../../src/subagent/agent-records";
-import { resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
+import { hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
 import "../../src/index";
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
@@ -242,6 +242,118 @@ describe("re-creating a child that completed a turn and lost its file", () => {
     try {
       await expect(ext.run({ action: "resume", child_id: "ch_0000f002", message: "more" })).rejects.toThrow(/conversation is gone/);
       expect(ext.manager.spawns).toEqual([]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});
+
+/** The child answers with a tool call; its turn never settles. */
+async function callTool(ext: Extension, childId: string): Promise<void> {
+  ext.manager.rpc(childId, { type: "agent_start" });
+  ext.manager.rpc(childId, {
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "ls" } }] },
+  });
+}
+
+/** A resume of `childId` is refused as conversation-gone and starts nothing. */
+async function expectGone(ext: Extension, sessionId: string, childId: string): Promise<void> {
+  await expect(ext.run({ action: "resume", child_id: childId, message: "more" })).rejects.toThrow(/conversation is gone/);
+  expect(ext.manager.spawns).toEqual([]);
+  expect(recordOf(sessionId, childId).conversation_gone).toBe(true);
+}
+
+describe("a child that answered before its first turn ended", () => {
+  it("is not started blank after the daemon dropped it", async () => {
+    const sid = "sess-answered-evicted";
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      await callTool(ext, childId);
+      await interrupt(ext, sid, childId);
+      dropSessionFiles(childId);
+      ext.manager.spawns.length = 0;
+      evictOnce(ext);
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await until(() => recordOf(sid, childId).status === "failed", "the refused turn");
+      expect(recordOf(sid, childId).error).toMatch(/conversation is gone/);
+      expect(ext.manager.spawns).toEqual([]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("is not started blank after a restart", async () => {
+    const sid = "sess-answered-restart";
+    let ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      await callTool(ext, childId);
+      await interrupt(ext, sid, childId);
+      dropSessionFiles(childId);
+      ext = await restart(ext, sid);
+      await expectGone(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("is known to have answered from the daemon's last text, unobserved here", async () => {
+    const sid = "sess-answered-away";
+    const childId = "ch_0000f003";
+    writeAgentChildRecord(home, {
+      v: 1, kind: "agent", child_id: childId, run_id: "run_away", session_id: sid, name: "away", agent: "worker",
+      status: "running", started_at: Date.now() - 2000, prompt_head: "work",
+    });
+    hostedFakeState().lookups.set(childId, { residency: "parked", activity: "idle", last_settle: "aborted", last_text: "partial" });
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home, reason: "resume" });
+    try {
+      await until(() => recordOf(sid, childId).status !== "running", "the adoption");
+      hostedFakeState().lookups.clear();
+      await expectGone(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("launches again when the only reply carried no output", async () => {
+    const sid = "sess-empty-reply";
+    let ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      ext.manager.rpc(childId, { type: "agent_start" });
+      ext.manager.rpc(childId, { type: "message_end", message: { role: "assistant", content: [], stopReason: "aborted" } });
+      await interrupt(ext, sid, childId);
+      dropSessionFiles(childId);
+      ext = await restart(ext, sid);
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await expectRelaunch(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});
+
+describe("a session file with nothing in it", () => {
+  const emptySessionFiles = (childId: string) => {
+    const dir = join(home, "agents", "sessions");
+    for (const name of readdirSync(dir).filter((file) => file.endsWith(`_${childId}.jsonl`))) writeFileSync(join(dir, name), "");
+  };
+
+  it("is not the conversation of a child that completed a turn", async () => {
+    const sid = "sess-empty-file";
+    let ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      // The record names the file, so it is looked up by name.
+      const file = join(home, "agents", "sessions", `reported_${childId}.jsonl`);
+      writeFileSync(file, "{}\n");
+      ext.manager.emit({ event: "agent_state", child_id: childId, residency: "warm", activity: "running", driver: "parent", session_file: file });
+      await complete(ext, sid, childId);
+      emptySessionFiles(childId);
+      ext = await restart(ext, sid);
+      await expectGone(ext, sid, childId);
     } finally {
       await ext.shutdown();
     }
