@@ -28,8 +28,9 @@ import { fill, PROMPTS } from "../prompts.generated";
 import { isSelfContained, runChain, runTasks, validateChainSteps } from "./pool";
 import type { RunRecord, SubagentRegistry } from "./registry";
 import { resolveTarget } from "./resolve";
-import { buildPrompt, resumePrompt, type UnstartedChild } from "./unstarted";
-import { ConversationGoneError, type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest } from "./types";
+import { reviveChild } from "./restart";
+import { buildPrompt, type UnstartedChild } from "./unstarted";
+import { type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest } from "./types";
 
 
 /** Overall result text cap (§4.6: truncateTail 512 lines / 48KB). */
@@ -635,30 +636,20 @@ export function createSubagentTool(
     let record = found.run;
     const named = found.childId;
 
-    /** `message` as `childId` must receive it; see resumePrompt. */
-    const outgoing = (childId: string, message: string): Promise<string> => {
-      const child = record.children.find((c) => c.childId === childId)!;
-      return resumePrompt(
-        { heldTask: (id) => registry.taskOf(id), unstartedChild: deps.unstartedChild, resolveAgent },
-        child,
-        message,
-      );
-    };
-    // Composed before recovery: attaching may create the child's session file,
-    // and a child whose task is lost must not be started at all.
     let prompt: string | undefined;
 
     // Only an action that needs a live child may start one, and only that one.
     if (action === "resume" || action === "steer") {
-      const target = record.children.find((c) => c.childId === (named ?? soleTarget(action, record)));
-      const queued = target?.status === "pending" && registry.get(record.runId)?.children.some((c) => c.childId === target.childId);
-      const restart = target !== undefined && !queued && !registry.live(target.childId);
-      if (restart && target.conversationGone) throw new ConversationGoneError(target.childId);
-      const ended = target !== undefined && target.status !== "running" && target.status !== "pending";
-      if (params.message && (restart || ended)) prompt = await outgoing(target!.childId, params.message);
-      if (restart) {
-        await deps.recoverChild?.(target.childId);
-        record = resolveTarget(sources, { runId: record.runId })?.run ?? record;
+      const childId = named ?? soleTarget(action, record);
+      if (childId !== undefined && record.children.some((c) => c.childId === childId)) {
+        const revived = await reviveChild(
+          { registry, recoverChild: deps.recoverChild, unstartedChild: deps.unstartedChild, resolveAgent },
+          record,
+          childId,
+          params.message,
+        );
+        prompt = revived.prompt;
+        if (revived.restarted) record = resolveTarget(sources, { runId: record.runId })?.run ?? record;
       }
     }
 

@@ -42,6 +42,8 @@ export interface CommsHost {
     childId: string,
   ): { handle: ChildHandle; runId: string; name: string; status: ChildStatus } | undefined;
   listChildren(): { childId: string; runId: string; name: string; status: ChildStatus }[];
+  /** A child only the records still hold, by id or name; `getChild` answers for it by id. */
+  findRecorded?(ref: string): { childId: string; runId: string; name: string; status: ChildStatus } | undefined;
   sameRun(childIdA: string, childIdB: string): boolean;
   notifySupervisor(wake: { content: string; details: FamulusWake }): void;
   /** Continue an idle child. Absent on test hosts that still reject send-to-finished. `queuedBehind` is null when a slot was free. */

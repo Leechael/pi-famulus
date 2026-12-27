@@ -73,7 +73,9 @@ import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { childSessionExists, createHostedSessionFn, resolveResume } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
-import { resumePrompt, type UnstartedChild } from "./subagent/unstarted";
+import { pickChild, resolveTarget } from "./subagent/resolve";
+import { reviveChild } from "./subagent/restart";
+import type { UnstartedChild } from "./subagent/unstarted";
 import { HerdrStatusReporter } from "./herdr-status";
 import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
@@ -1000,18 +1002,87 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const task = wholePrompt(rec.prompt_head);
     return task === undefined ? {} : { task };
   };
+  const recordSources = {
+    recordedChildrenNamed: (name: string) => {
+      const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
+      if (!sid) return [];
+      const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true });
+      if (records.some((rec) => rec.child_id === name)) return [];
+      return records.filter((rec) => rec.name === name).map((rec) => rec.child_id);
+    },
+    readChildRecord: (childId: string) => {
+      const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
+      if (!rec) return undefined;
+      const run = loadAgentChildRecords(home, { sessionId: rec.session_id, includeTerminal: true });
+      return runRecordOf(rec.run_id, run.filter((other) => other.run_id === rec.run_id));
+    },
+    readRunRecord: (runId: string) => {
+      const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
+      if (!sid) return undefined;
+      const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true }).filter((rec) => rec.run_id === runId);
+      return records.length ? runRecordOf(runId, records) : undefined;
+    },
+  };
+  const recoverChild = async (childId: string) => {
+    const registry = subagentRegistry;
+    if (!registry) return undefined;
+    const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
+    if (!rec) return undefined;
+    if (registry.live(rec.child_id)) {
+      return registry.get(rec.run_id);
+    }
+    const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
+      ? rec.work_kind as AgentWorkKind
+      : undefined;
+    const loader = agentLoader;
+    const agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
+    registry.adoptExisting({
+      runId: rec.run_id,
+      childId: rec.child_id,
+      name: rec.name,
+      agent: rec.agent,
+      workKind,
+      startedAt: rec.started_at,
+      prompt: rec.prompt_head,
+      prior: priorStateOf(rec),
+    });
+    await registry.attachChild({
+      childId: rec.child_id,
+      runId: rec.run_id,
+      name: rec.name,
+      prompt: rec.prompt_head ?? "",
+      agent,
+      timeoutMs: subagentConfig.timeoutMs,
+      depth: 1,
+      resume: { sessionFile: rec.session_file },
+      ...(workKind ? { workKind } : {}),
+    });
+    return registry.get(rec.run_id);
+  };
   const commsHost = createRegistryCommsHost({
     getRegistry: () => subagentRegistry,
     getNotifyCenter: () => notifyCenter,
     onResumeAccepted: (childId) => watchResume(childId),
-    resumePrompt: async (childId, message) => {
-      const child = subagentRegistry?.list().flatMap((run) => run.children).find((c) => c.childId === childId);
-      if (!child) return message;
-      return resumePrompt(
-        { heldTask: (id) => subagentRegistry?.taskOf(id), unstartedChild, resolveAgent: resolveChildAgent },
-        child,
+    revive: async (childId, message) => {
+      const registry = subagentRegistry;
+      if (!registry) return message;
+      const found = resolveTarget({ held: () => registry.list(), ...recordSources }, { childId });
+      if (!found) return message;
+      const revived = await reviveChild(
+        { registry, recoverChild, unstartedChild, resolveAgent: resolveChildAgent },
+        found.run,
+        childId,
         message,
       );
+      return revived.prompt ?? message;
+    },
+    recordedChild: (ref) => {
+      // The record read matches a name too, so only an id it holds counts as one.
+      const isId = recordSources.readChildRecord(ref)?.children.some((c) => c.childId === ref);
+      const childId = pickChild(ref, isId ? [ref] : [], () => recordSources.recordedChildrenNamed(ref));
+      const run = childId === undefined ? undefined : recordSources.readChildRecord(childId);
+      const child = run?.children.find((c) => c.childId === childId);
+      return run && child && { childId: child.childId, runId: run.runId, name: child.name, status: child.status };
     },
   });
   const comms: CommsWithOrigin = createComms(commsHost, {
@@ -1060,61 +1131,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       },
       resolveAgent: resolveChildAgent,
       unstartedChild,
-      recordedChildrenNamed: (name) => {
-        const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
-        if (!sid) return [];
-        const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true });
-        if (records.some((rec) => rec.child_id === name)) return [];
-        return records.filter((rec) => rec.name === name).map((rec) => rec.child_id);
-      },
-      readChildRecord: (childId) => {
-        const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
-        if (!rec) return undefined;
-        const run = loadAgentChildRecords(home, { sessionId: rec.session_id, includeTerminal: true });
-        return runRecordOf(rec.run_id, run.filter((other) => other.run_id === rec.run_id));
-      },
-      readRunRecord: (runId) => {
-        const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
-        if (!sid) return undefined;
-        const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true }).filter((rec) => rec.run_id === runId);
-        return records.length ? runRecordOf(runId, records) : undefined;
-      },
-      recoverChild: async (childId) => {
-        const registry = subagentRegistry;
-        if (!registry) return undefined;
-        const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
-        if (!rec) return undefined;
-        if (registry.live(rec.child_id)) {
-          return registry.get(rec.run_id);
-        }
-        const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
-          ? rec.work_kind as AgentWorkKind
-          : undefined;
-        const loader = agentLoader;
-        const agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
-        registry.adoptExisting({
-          runId: rec.run_id,
-          childId: rec.child_id,
-          name: rec.name,
-          agent: rec.agent,
-          workKind,
-          startedAt: rec.started_at,
-          prompt: rec.prompt_head,
-          prior: priorStateOf(rec),
-        });
-        await registry.attachChild({
-          childId: rec.child_id,
-          runId: rec.run_id,
-          name: rec.name,
-          prompt: rec.prompt_head ?? "",
-          agent,
-          timeoutMs: subagentConfig.timeoutMs,
-          depth: 1,
-          resume: { sessionFile: rec.session_file },
-          ...(workKind ? { workKind } : {}),
-        });
-        return registry.get(rec.run_id);
-      },
+      ...recordSources,
+      recoverChild,
       listModels: () => {
         const current = ctx?.model;
         return modelCandidates({

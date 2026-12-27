@@ -9,7 +9,7 @@ import { namesChild } from "../subagent/agent-records";
 import type { SubagentRegistry } from "../subagent/registry";
 import { FAMULUS_WAKE_CUSTOM_TYPE } from "../wake";
 
-import type { CommsHost } from "./types";
+import type { ChildHandle, ChildStatus, CommsHost } from "./types";
 
 export interface RegistryHostDeps {
   getRegistry: () => SubagentRegistry | null;
@@ -19,8 +19,30 @@ export interface RegistryHostDeps {
   } | null;
   /** The subagent tool registers this so a send-to-idle turn wakes the parent. */
   onResumeAccepted?: (childId: string) => void;
-  /** What a finished child must receive for `message`; throws to refuse. */
-  resumePrompt?: (childId: string, message: string) => Promise<string>;
+  /**
+   * Readies a finished child for `message`, re-creating it if it has no live
+   * session, and returns what it must receive; throws to refuse.
+   */
+  revive?: (childId: string, message: string) => Promise<string>;
+  /** A child the records hold, by id or name. Read-only. */
+  recordedChild?: (ref: string) => { childId: string; runId: string; name: string; status: ChildStatus } | undefined;
+}
+
+/** Stands in for the handle of a child with no session here; a send revives it first. */
+function detachedHandle(childId: string): ChildHandle {
+  const refuse = async (): Promise<never> => {
+    throw new Error(`subagent ${childId} has no live session`);
+  };
+  return {
+    childId,
+    result: new Promise(() => {}),
+    steer: refuse,
+    followUp: refuse,
+    resume: refuse,
+    interrupt: refuse,
+    status: () => "interrupted",
+    lastEventAt: () => 0,
+  };
 }
 
 
@@ -35,18 +57,30 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
     return undefined;
   };
 
+  const ended = (status: ChildStatus) => status !== "pending" && status !== "running";
+
+  /** A recorded child this session does not hold; one left running counts as interrupted. */
+  const recorded = (ref: string) => {
+    const found = deps.recordedChild?.(ref);
+    if (!found || locate(found.childId)) return undefined;
+    return ended(found.status) ? found : { ...found, status: "interrupted" as const };
+  };
+
   return {
     getChild(childId) {
-      const found = locate(childId);
-      const handle = deps.getRegistry()?.handle(found?.child.childId ?? childId);
-      if (!found || !handle) return undefined;
-      return {
-        handle,
-        runId: found.run.runId,
-        name: found.child.name,
-        status: found.child.status,
-      };
+      const held = locate(childId);
+      if (!held) {
+        const found = recorded(childId);
+        return found && { handle: detachedHandle(found.childId), runId: found.runId, name: found.name, status: found.status };
+      }
+      const { run, child } = held;
+      // A launch that was refused or skipped left no handle at all.
+      const handle = deps.getRegistry()?.handle(child.childId) ??
+        (ended(child.status) ? detachedHandle(child.childId) : undefined);
+      return handle && { handle, runId: run.runId, name: child.name, status: child.status };
     },
+
+    findRecorded: recorded,
 
     listChildren() {
       const registry = deps.getRegistry();
@@ -78,7 +112,7 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
     async resumeChild(childId: string, message: string) {
       const registry = deps.getRegistry();
       if (!registry) throw new Error("subagent system is not initialized");
-      const prompt = deps.resumePrompt ? await deps.resumePrompt(childId, message) : message;
+      const prompt = deps.revive ? await deps.revive(childId, message) : message;
       const accepted = await registry.resumeChild(childId, prompt);
       deps.onResumeAccepted?.(childId);
       return accepted;

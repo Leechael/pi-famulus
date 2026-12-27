@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { headOf, writeAgentChildRecord } from "../../src/subagent/agent-records";
-import { hostedFakeState, resetHostedFakes, startHostedExtension, until, writeSessionFile } from "./hosted-fakes";
+import { hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until, writeSessionFile } from "./hosted-fakes";
 import "../../src/index";
 
 /** Ids the registry draws first, as hex; then random ones. */
@@ -219,4 +219,78 @@ describe("resuming a child that never started", () => {
       await resumed(ext, "ch_0000c004", "again");
     });
   });
+});
+
+describe("agent_message send to a child with no live session", () => {
+  const send = async (ext: Extension, to: string) =>
+    textOf(await ext.pi.tool("agent_message").execute("call", { action: "send", to, message: "again" }, undefined, undefined, ext.ctx));
+
+  function record(sessionId: string, childId: string, extra: Record<string, unknown>): void {
+    writeAgentChildRecord(home, {
+      v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name: "old", agent: "worker",
+      status: "failed", started_at: Date.now() - 2000, ended_at: Date.now() - 1000, ...extra,
+    });
+  }
+
+  /** The one child spawned by the send, and what it was first asked. */
+  async function restartedWith(ext: Extension, spawn: { mock: { calls: unknown[] } }): Promise<string> {
+    await until(() => prompts(ext).some((text) => text.endsWith("again")), "the message");
+    expect(spawn.mock.calls).toHaveLength(1);
+    const sent = prompts(ext).filter((text) => text.endsWith("again"));
+    expect(sent).toHaveLength(1);
+    return sent[0]!;
+  }
+
+  it("retries a refused first launch on its task, then the message", async () => {
+    await withExtension("sess-send-refused", async (ext) => {
+      await launchRefused(ext, "do this job");
+      const spawn = vi.spyOn(ext.manager, "agentSpawn");
+      spawn.mockClear();
+      expect(await send(ext, "solo")).toContain("started a new turn");
+      expectTaskThenMessage(await restartedWith(ext, spawn), "do this job\n\nagain");
+    });
+  });
+
+  it("starts a skipped chain step, which never had a session, on its task", async () => {
+    await withExtension("sess-send-skipped", async (ext) => {
+      refuseNextSpawn(ext);
+      await ext.run({ async: true, chain: [{ prompt: "first task" }, { prompt: "second task", label: "two" }] });
+      await until(() => ext.pi.sent.length > 0, "the failure wake");
+      const spawn = vi.spyOn(ext.manager, "agentSpawn");
+      spawn.mockClear();
+      expect(await send(ext, "two")).toContain("started a new turn");
+      expectTaskThenMessage(await restartedWith(ext, spawn), "second task\n\nagain");
+    });
+  });
+
+  it("refuses a never-started child whose task is unavailable, with no spawn", async () => {
+    record("sess-send-cut", "ch_0000e001", { prompt_head: headOf("y".repeat(3000)) });
+    await withExtension("sess-send-cut", async (ext) => {
+      const spawn = vi.spyOn(ext.manager, "agentSpawn");
+      expect(await send(ext, "ch_0000e001")).toMatch(/never started.*no longer available.*new subagent/);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refuses a child whose conversation is recorded as gone, with no spawn", async () => {
+    record("sess-send-gone", "ch_0000e002", { prompt_head: "work", had_turn: true, conversation_gone: true });
+    await withExtension("sess-send-gone", async (ext) => {
+      const spawn = vi.spyOn(ext.manager, "agentSpawn");
+      expect(await send(ext, "ch_0000e002")).toMatch(/conversation is gone/);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([["id", "ch_0000e003", "ch_0000e003"], ["name", "ch_0000e004", "old"]])(
+    "sends a recorded child with a conversation the message only, by %s",
+    async (_by, childId, to) => {
+      record(`sess-send-${childId}`, childId, { status: "completed", prompt_head: "work" });
+      writeSessionFile(join(home, "agents", "sessions"), childId, home);
+      await withExtension(`sess-send-${childId}`, async (ext) => {
+        const spawn = vi.spyOn(ext.manager, "agentSpawn");
+        expect(await send(ext, to)).toContain("started a new turn");
+        expect(await restartedWith(ext, spawn)).toBe("again");
+      });
+    },
+  );
 });
