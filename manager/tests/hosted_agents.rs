@@ -572,9 +572,14 @@ fn a_spawn_for_another_run_of_a_known_child_is_refused_and_changes_nothing() {
     }));
     replied(&home, "ch_00000c33");
     conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000c33"}));
+    // The parked child's process exits on its own time and stamps `idle_since`
+    // again when it does, so that field is not part of what a refusal may change.
     let record = || -> Value {
-        serde_json::from_slice(&fs::read(home.path.join("agents/ch_00000c33.json")).unwrap())
-            .unwrap()
+        let mut rec: Value =
+            serde_json::from_slice(&fs::read(home.path.join("agents/ch_00000c33.json")).unwrap())
+                .unwrap();
+        rec.as_object_mut().unwrap().remove("idle_since");
+        rec
     };
     let before = record();
 
