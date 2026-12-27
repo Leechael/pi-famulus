@@ -4162,9 +4162,6 @@ fn handle_unwatch(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk,
     let acc = access_for(&st, conn_id)?;
     let e = st.registry.visible_mut(task_id, &acc)?;
     e.watchers.remove(&conn_id);
-    if let Some(h) = st.conns.get(&conn_id) {
-        h.written.lock().unwrap().remove(task_id);
-    }
     Ok(UnitOk {})
 }
 
