@@ -19,6 +19,7 @@ export interface SpawnCall {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
+  sessionFile?: string;
 }
 
 export interface InputCall {

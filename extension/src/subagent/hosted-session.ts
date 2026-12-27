@@ -254,12 +254,14 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     // its prompt file along with it.
     const spawn = async (lastFile?: string): Promise<Record<string, unknown>> => {
       let session = ["--session-dir", sessionDir, "--session-id", req.childId];
+      let sessionFile: string | undefined;
       if (exists) {
         const hosted = await client.hostedLookup({ sessionId: req.childId }).catch(() => null);
         const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile ?? req.resume?.sessionFile;
         const file = resumeFile(deps.getHome(), req.childId, known, lookup);
         if (file) {
           session = ["--session", file];
+          sessionFile = file;
         } else if (hosted?.residency === "warm") {
           // A process the daemon still runs needs watching, not starting.
           await client.agentWatch(req.childId);
@@ -278,6 +280,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
         runId: req.runId,
         name: req.name,
         argv: argvFor(session),
+        sessionFile,
         cwd,
         env,
       }).catch((err: unknown) => {

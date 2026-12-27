@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ManagerError, type ManagerClient } from "../../src/manager-client";
+import { ManagerClient, ManagerError } from "../../src/manager-client";
 import { createHostedSessionFn } from "../../src/subagent/hosted-session";
 import { FakeHostedManager, hostedFakeState, resetHostedFakes } from "./hosted-fakes";
 
@@ -46,8 +46,8 @@ function put(dir: string, name = FILE, sessionCwd = cwd): string {
 /** pi's per-cwd directory under its sessions root. */
 const perCwd = () => join(agentDir, "sessions", `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
 
-async function open(manager: FakeHostedManager, resume?: { sessionFile?: string }) {
-  process.env.PI_FAMULUS_PI = JSON.stringify(["pi"]);
+async function open(manager: FakeHostedManager, resume?: { sessionFile?: string }, pi = ["pi"]) {
+  process.env.PI_FAMULUS_PI = JSON.stringify(pi);
   const createSession = createHostedSessionFn({
     getModelRegistry: () => null,
     getParentModel: () => undefined,
@@ -161,5 +161,55 @@ describe("which pi session a hosted child opens", () => {
     await session.prompt("continue");
     expect(ops).toEqual(["prompt_steer", "prompt"]);
     await session.dispose();
+  });
+});
+
+/** The `agent_spawn` request the real client writes for this open. */
+async function spawnRequest(resume?: { sessionFile?: string }, pi?: string[]): Promise<Record<string, unknown>> {
+  const manager = new FakeHostedManager();
+  const sent: Record<string, unknown>[] = [];
+  const wire = {
+    requireHostedProtocol: () => {},
+    request: async (request: Record<string, unknown>) => {
+      sent.push(request);
+      return { session_id: CHILD };
+    },
+  };
+  vi.spyOn(manager, "agentSpawn").mockImplementation((input) => ManagerClient.prototype.agentSpawn.call(wire as unknown as ManagerClient, input));
+  const session = await open(manager, resume, pi);
+  await session.dispose();
+  expect(sent).toHaveLength(1);
+  return sent[0]!;
+}
+
+/** The argument pi receives after `--session`. */
+const sessionFlag = (request: Record<string, unknown>) => {
+  const argv = request.argv as string[];
+  return argv[argv.indexOf("--session") + 1];
+};
+
+describe("the session file named to the daemon", () => {
+  it.each([
+    ["plain", ["pi"]],
+    ["wrapped, with its own --", ["/usr/bin/env", "--", "pi"]],
+  ])("is the one a resume passes to --session (%s pi command)", async (_label, pi) => {
+    const archived = put(archive());
+    const request = await spawnRequest({}, pi);
+    expect(sessionFlag(request)).toBe(archived);
+    expect(request.session_file).toBe(archived);
+  });
+
+  it("is the file in pi's own session directory for a legacy resume", async () => {
+    const legacy = put(perCwd());
+    const request = await spawnRequest({});
+    expect(sessionFlag(request)).toBe(legacy);
+    expect(request.session_file).toBe(legacy);
+  });
+
+  it("is absent from a launch", async () => {
+    put(archive());
+    const request = await spawnRequest(undefined, ["/usr/bin/env", "--", "pi"]);
+    expect(request.argv).toContain("--session-id");
+    expect(request).not.toHaveProperty("session_file");
   });
 });

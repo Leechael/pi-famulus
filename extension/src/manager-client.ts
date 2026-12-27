@@ -701,6 +701,8 @@ export class ManagerClient {
     argv: string[];
     cwd: string;
     env: Record<string, string>;
+    /** The file `argv` opens with `--session`; the daemon cannot see past a wrapper's `--`. */
+    sessionFile?: string;
   }): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     return this.request({
@@ -711,6 +713,7 @@ export class ManagerClient {
       argv: input.argv,
       cwd: input.cwd,
       env: input.env,
+      ...(input.sessionFile ? { session_file: input.sessionFile } : {}),
     }, 20_000);
   }
 
