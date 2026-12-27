@@ -1149,10 +1149,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         }
     }
 
-    let notice_role = info.role;
-    let notice_file = info.session_file.clone();
-    let notice_session = session_id.clone();
-    let conn_id = match register_conn(
+    let (conn_id, hosted_notice) = match register_conn(
         &state,
         &tx,
         &die,
@@ -1163,34 +1160,13 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         pi_pid,
         info,
     ) {
-        Ok(id) => id,
+        Ok(registered) => registered,
         Err(e) => {
             let _ = tx.send(encode_error(&hello.id, &e.code, &e.message)).await;
             return;
         }
     };
-    let (started_at, hosted_notice) = {
-        let st = state.lock().unwrap();
-        // Still registered: a rebind may already have dropped this connection.
-        if let Some(file) = notice_file.as_deref() {
-            if st.conns.contains_key(&conn_id) {
-                st.hosted.session_opened(conn_id, file);
-            }
-        }
-        let notice = if notice_role != ConnRole::Child {
-            st.hosted
-                .lookup(notice_session.as_deref(), notice_file.as_deref())
-        } else {
-            None
-        };
-        if notice_role == ConnRole::Parent {
-            if let Some(file) = notice_file.as_deref() {
-                st.hosted
-                    .claim_owner(conn_id, notice_session.as_deref().unwrap_or(""), Some(file));
-            }
-        }
-        (st.started_at_ms, notice)
-    };
+    let started_at = state.lock().unwrap().started_at_ms;
     let mut hello_frame = encode_ok(
         &hello.id,
         &HelloOk {
@@ -1333,7 +1309,7 @@ fn register_conn(
     session_id: Option<String>,
     pi_pid: Option<u32>,
     info: HelloInfo,
-) -> Result<u64, ProtoError> {
+) -> Result<(u64, Option<crate::proto::HostedNotice>), ProtoError> {
     let mut st = state.lock().unwrap();
     if st.shutdown {
         return Err(ProtoError::new(E_INTERNAL, SHUTTING_DOWN));
@@ -1344,6 +1320,18 @@ fn register_conn(
     }
     let conn_id = st.next_conn_id;
     st.next_conn_id += 1;
+    // Before the connection is visible, and before a rebind lets go of the
+    // one it replaces: the file is never registered to neither.
+    let hosted_notice = (info.role != ConnRole::Child)
+        .then(|| {
+            st.hosted
+                .lookup(session_id.as_deref(), info.session_file.as_deref())
+        })
+        .flatten();
+    if let Some(file) = info.session_file.as_deref() {
+        let claimant = (info.role == ConnRole::Parent).then(|| session_id.as_deref().unwrap_or(""));
+        st.hosted.open_session(conn_id, file, claimant);
+    }
     if kind == ClientKind::Extension && info.role != ConnRole::Child {
         let sid = session_id.clone().unwrap_or_default();
         let old = st.sessions.get(&sid).and_then(|s| s.conn_id);
@@ -1409,7 +1397,7 @@ fn register_conn(
             supervisor: false,
         },
     );
-    Ok(conn_id)
+    Ok((conn_id, hosted_notice))
 }
 
 fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
@@ -1977,7 +1965,7 @@ async fn run_agent_gc(
     finished_agent_retention_ms: u64,
     subagent_session_retention_ms: u64,
 ) {
-    let (home, evicted, ids_at, keep_ids, warm_ids, referenced_files, claimed) = {
+    let (home, evicted, ids_at, keep_ids, warm_ids, claimed, hosted, hold_idle) = {
         let st = state.lock().unwrap();
         // First, so eviction knows whether claims are safe without records.
         let claimed = st.hosted.claimed_files();
@@ -1991,15 +1979,15 @@ async fn run_agent_gc(
         let ids_at = now_ms();
         let keep_ids = st.hosted.all_ids();
         let warm_ids: HashSet<String> = st.hosted.warm_ids().into_iter().collect();
-        let referenced_files = st.hosted.referenced_session_files();
         (
             st.home.clone(),
             evicted,
             ids_at,
             keep_ids,
             warm_ids,
-            referenced_files,
             claimed,
+            st.hosted.clone(),
+            st.hold_idle,
         )
     };
     let home_sweep = home.clone();
@@ -2023,24 +2011,25 @@ async fn run_agent_gc(
                 &warm_ids,
                 finished_agent_retention_ms,
             );
-            let cold_sessions = match claimed {
-                Ok(claimed) => {
-                    let mut keep = referenced_files;
-                    keep.extend(claimed.iter().map(|f| f.to_string_lossy().into_owned()));
-                    crate::gc::sweep_subagent_sessions(
-                        &home_sweep,
-                        &keep,
-                        subagent_session_retention_ms,
-                    )
-                }
-                Err(e) => {
-                    lifecycle::log_line(
-                        &home_sweep,
-                        &format!("gc: session archives kept: claimed sessions: {e}"),
-                    );
-                    0
-                }
+            // Not during the post-upgrade grace: the pis that have these
+            // files open have not said so yet.
+            let cold = if hold_idle {
+                Vec::new()
+            } else {
+                crate::gc::scan_subagent_sessions(&home_sweep, subagent_session_retention_ms)
             };
+            let cold_sessions =
+                match hosted.commit_archive_removals(&cold, subagent_session_retention_ms) {
+                    Ok(removed) => removed,
+                    Err(e) => {
+                        lifecycle::log_line(
+                            &home_sweep,
+                            &format!("gc: session archives kept: claimed sessions: {e}"),
+                        );
+                        0
+                    }
+                };
+            crate::gc::empty_trash(&home_sweep);
             (ids, session_agents, cold_sessions)
         })
         .await
@@ -6659,6 +6648,8 @@ mod tests {
         let orphan = archive.join("orphan.jsonl");
         std::fs::write(&parked, "{}\n").unwrap();
         std::fs::write(&orphan, "{}\n").unwrap();
+        set_age(&parked, 60_000);
+        set_age(&orphan, 60_000);
         std::fs::write(
             home.join("agents/ch_parked.json"),
             serde_json::json!({
@@ -6947,6 +6938,98 @@ mod tests {
 
         legacy.assert_kept(&claimed, "ch_0000000a");
         assert!(legacy.archived(&sibling).exists());
+    }
+
+    /// An archived session file last written an hour ago.
+    fn archived_session(home: &std::path::Path, name: &str) -> PathBuf {
+        let path = home.join("agents/sessions").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}\n").unwrap();
+        set_age(&path, 3_600_000);
+        path
+    }
+
+    /// A child that is starting or being resumed has no `session_file` yet;
+    /// its file is known by the id in its name.
+    #[tokio::test]
+    async fn the_archive_sweep_keeps_the_files_of_a_child_in_memory() {
+        let home = gc_home("sweep-starting");
+        let state = daemon_over(&home);
+        state
+            .lock()
+            .unwrap()
+            .hosted
+            .insert_warm_for_test("ch_0000000a", "s1");
+        let mine = archived_session(&home, "2026_ch_0000000a.jsonl");
+        let other = archived_session(&home, "2026_ch_0000000b.jsonl");
+        agent_gc(&state, 0).await;
+        assert!(mine.exists());
+        assert!(!other.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn the_archive_sweep_leaves_a_just_written_file_at_zero_retention() {
+        let home = gc_home("sweep-fresh");
+        let state = daemon_over(&home);
+        let old = archived_session(&home, "2026_ch_0000000a.jsonl");
+        let fresh = archived_session(&home, "2026_ch_0000000b.jsonl");
+        set_age(&fresh, 0);
+        agent_gc(&state, 0).await;
+        assert!(fresh.exists());
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A pi and a record may spell the home through a symlink.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_archive_sweep_matches_files_across_symlinked_spellings() {
+        let home = gc_home("sweep-links");
+        let link = home.join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let open = archived_session(&home, "open.jsonl");
+        let referenced = archived_session(&home, "referenced.jsonl");
+        let neither = archived_session(&home, "neither.jsonl");
+        parked_record(&home, "ch_0000000a", "s1", now_ms());
+        let record = home.join("agents/ch_0000000a.json");
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        v["session_file"] = serde_json::json!(link.join("agents/sessions/referenced.jsonl"));
+        std::fs::write(&record, v.to_string()).unwrap();
+        let state = daemon_over(&home);
+        state
+            .lock()
+            .unwrap()
+            .hosted
+            .session_opened(7, link.join("agents/sessions/open.jsonl").to_str().unwrap());
+        agent_gc(&state, 0).await;
+        assert!(open.exists(), "open file");
+        assert!(referenced.exists(), "referenced file");
+        assert!(!neither.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_file_protected_after_the_scan_survives_the_commit() {
+        let home = gc_home("sweep-commit");
+        let state = daemon_over(&home);
+        let opened = archived_session(&home, "opened.jsonl");
+        let resumed = archived_session(&home, "2026_ch_0000000a.jsonl");
+        let written = archived_session(&home, "written.jsonl");
+        let idle = archived_session(&home, "idle.jsonl");
+        let found = crate::gc::scan_subagent_sessions(&home, 1_000);
+        assert_eq!(found.len(), 4, "{found:?}");
+
+        let hosted = state.lock().unwrap().hosted.clone();
+        hosted.open_session(7, opened.to_str().unwrap(), None);
+        hosted.insert_warm_for_test("ch_0000000a", "s1");
+        set_age(&written, 0);
+
+        assert_eq!(hosted.commit_archive_removals(&found, 1_000), Ok(1));
+        assert!(opened.exists() && resumed.exists() && written.exists());
+        assert!(!idle.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Past the cap, memory drops the disconnected sessions longest unseen.

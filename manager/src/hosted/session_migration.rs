@@ -16,7 +16,7 @@ const QUIET_MS: u64 = 3_600_000;
 
 /// The child id of a `<timestamp>_<child id>.jsonl` session file. Child ids are
 /// `ch_` and 8 lowercase hex digits (the extension's `newId`).
-fn child_id_of(path: &Path) -> Option<&str> {
+pub(super) fn child_id_of(path: &Path) -> Option<&str> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
     let at = stem.len().checked_sub(11).filter(|at| *at > 0)?;
     let id = stem.get(at..)?;

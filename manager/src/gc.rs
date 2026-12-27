@@ -204,7 +204,11 @@ pub fn empty_trash(home: &Path) {
         return;
     };
     for e in entries.flatten() {
-        let _ = fs::remove_dir_all(e.path());
+        let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
+            fs::remove_dir_all(e.path())
+        } else {
+            fs::remove_file(e.path())
+        };
     }
 }
 
@@ -584,46 +588,38 @@ fn remove_session_agent_files(json_path: &Path) -> bool {
 }
 
 // deferred: a count or byte cap on the subagent session archive, which has only a time limit (60d by default; owner 2026-12-28: watch it on the /famulus Storage page first) | impact: heavy subagent use can fill the disk within the retention | trigger: the Storage page shows the archive growing past what is acceptable
-/// Sweep expired cold subagent Pi session JSONL archives under
-/// `<home>/agents/sessions/` older than `retention_ms` (default 60d / 2 months).
-/// Never touches files listed in `keep_files` (currently warm/open/claimed).
-pub fn sweep_subagent_sessions(
-    home: &Path,
-    keep_files: &HashSet<String>,
-    retention_ms: u64,
-) -> usize {
-    sweep_subagent_sessions_at(home, keep_files, retention_ms, now_ms())
+/// A cold subagent session file past `retention_ms` and not just written (a
+/// child launched a moment ago may still be writing it).
+pub fn archive_expired(path: &Path, retention_ms: u64, now: u64) -> bool {
+    let mtime = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    mtime > 0
+        && now.saturating_sub(mtime) >= retention_ms
+        && mtime.saturating_add(MTIME_SLACK_MS) <= now
 }
 
-pub fn sweep_subagent_sessions_at(
-    home: &Path,
-    keep_files: &HashSet<String>,
-    retention_ms: u64,
-    now: u64,
-) -> usize {
+/// The expired subagent session archives under `<home>/agents/sessions/`
+/// (default 60d / 2 months), scan only: what is in use is decided when the
+/// removal is committed (`Hosted::commit_archive_removals`).
+pub fn scan_subagent_sessions(home: &Path, retention_ms: u64) -> Vec<PathBuf> {
+    scan_subagent_sessions_at(home, retention_ms, now_ms())
+}
+
+pub fn scan_subagent_sessions_at(home: &Path, retention_ms: u64, now: u64) -> Vec<PathBuf> {
     let root = home.join("agents").join("sessions");
     let Ok(rd) = fs::read_dir(&root) else {
-        return 0;
+        return Vec::new();
     };
-    let mut removed = 0usize;
-    let mut visit_file = |path: &Path| {
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            return;
-        }
-        let real = crate::hosted::canonical(path);
-        if keep_files.contains(path.to_string_lossy().as_ref())
-            || keep_files.contains(real.to_string_lossy().as_ref())
+    let mut found = Vec::new();
+    let mut visit_file = |path: PathBuf| {
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && archive_expired(&path, retention_ms, now)
         {
-            return;
-        }
-        let mtime = fs::metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        if mtime > 0 && now.saturating_sub(mtime) >= retention_ms && fs::remove_file(path).is_ok() {
-            removed += 1;
+            found.push(path);
         }
     };
     for entry in rd.flatten() {
@@ -631,15 +627,16 @@ pub fn sweep_subagent_sessions_at(
         if path.is_dir() {
             if let Ok(inner) = fs::read_dir(&path) {
                 for f in inner.flatten() {
-                    visit_file(&f.path());
+                    visit_file(f.path());
                 }
             }
             let _ = fs::remove_dir(&path); // only succeeds when empty
         } else {
-            visit_file(&path);
+            visit_file(path);
         }
     }
-    removed
+    found.sort();
+    found
 }
 
 #[cfg(test)]
@@ -902,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_subagent_sessions_defaults_to_60d_and_respects_keep_files() {
+    fn the_subagent_session_scan_defaults_to_60d() {
         let h = home("subagent-sessions");
         assert_eq!(
             subagent_session_retention_ms(&h),
@@ -918,30 +915,13 @@ mod tests {
 
         let sdir = h.join("agents/sessions");
         fs::create_dir_all(&sdir).unwrap();
-        let active = sdir.join("2026-12-27_ch_live.jsonl");
         let old = sdir.join("2026-10-01_ch_old.jsonl");
-        fs::write(&active, "{}\n").unwrap();
         fs::write(&old, "{}\n").unwrap();
-
-        let keep: HashSet<String> = [active.to_string_lossy().into_owned()].into();
         let now = now_ms();
-        // Within 60d: nothing removed.
-        assert_eq!(
-            sweep_subagent_sessions_at(&h, &keep, DEFAULT_SUBAGENT_SESSION_RETENTION_MS, now),
-            0
-        );
-        // Past 60d: old archive removed, active kept.
-        assert_eq!(
-            sweep_subagent_sessions_at(
-                &h,
-                &keep,
-                DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
-                now + 61 * 86_400_000
-            ),
-            1
-        );
-        assert!(active.exists());
-        assert!(!old.exists());
+        let day = 86_400_000;
+        let keep = DEFAULT_SUBAGENT_SESSION_RETENTION_MS;
+        assert!(scan_subagent_sessions_at(&h, keep, now + 59 * day).is_empty());
+        assert_eq!(scan_subagent_sessions_at(&h, keep, now + 61 * day), [old]);
         fs::remove_dir_all(&h).ok();
     }
 }

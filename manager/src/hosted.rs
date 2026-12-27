@@ -24,6 +24,8 @@ pub mod session_migration;
 pub(crate) use claims::canonical;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Archive removals committed per hold of the hosted lock.
+const ARCHIVE_COMMIT_BATCH: usize = 64;
 
 #[derive(Clone)]
 pub struct Hosted {
@@ -195,17 +197,46 @@ impl Hosted {
         ids
     }
 
-    // deferred: counting the session files of control records that are on disk but not loaded into memory | impact: the archive sweep can delete such a file once it is past `subagentSessionRetention`, and resuming the child then starts an empty session | trigger: a short retention in real use, or a report of a resumed child with no history
-    /// Session files still referenced by a control record. Any of these
-    /// children can be resumed, so cold archive GC must keep them all.
-    pub fn referenced_session_files(&self) -> HashSet<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .agents
-            .values()
-            .filter_map(|a| a.session_file.clone())
-            .collect()
+    /// Remove the scanned archives that nothing uses, judged now, under the
+    /// lock that Hello, spawn and migration also hold: not claimed, not open
+    /// in a connected pi, not named by a record in memory and not the file of
+    /// a child in memory. They go to the trash for the caller to empty.
+    /// `Err` (the claimed set): nothing more is removed.
+    pub fn commit_archive_removals(
+        &self,
+        candidates: &[PathBuf],
+        retention_ms: u64,
+    ) -> Result<usize, String> {
+        let mut removed = 0;
+        for batch in candidates.chunks(ARCHIVE_COMMIT_BATCH) {
+            let mut g = self.inner.lock().unwrap();
+            let claimed = g.claims.sync()?;
+            let referenced: HashSet<PathBuf> = g
+                .agents
+                .values()
+                .filter_map(|a| a.session_file.as_deref())
+                .map(|f| canonical(Path::new(f)))
+                .collect();
+            let open: HashSet<&PathBuf> = g.open_files.values().collect();
+            let trash = crate::gc::trash_dir(&g.home);
+            std::fs::create_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
+            for file in batch {
+                let real = canonical(file);
+                let in_use = claimed.contains(&real)
+                    || referenced.contains(&real)
+                    || open.contains(&real)
+                    || session_migration::child_id_of(file)
+                        .is_some_and(|id| g.agents.contains_key(id));
+                if in_use || !crate::gc::archive_expired(file, retention_ms, now_ms()) {
+                    continue;
+                }
+                let target = trash.join(format!("{}-{}.jsonl", now_ms(), fresh_token()));
+                if std::fs::rename(file, target).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Evict parked agents past `retention_ms`, then enforce the caps
@@ -411,26 +442,24 @@ impl Hosted {
         session_id: &str,
         session_file: Option<&str>,
     ) -> Option<String> {
+        claim_locked(
+            &mut self.inner.lock().unwrap(),
+            conn_id,
+            session_id,
+            session_file?,
+        )
+    }
+
+    /// A Hello's session file: registered as open and, for `claimant` (a
+    /// user's pi), claimed in one hold of the lock, so no sweep or migration
+    /// sees the one without the other.
+    pub fn open_session(&self, conn_id: u64, session_file: &str, claimant: Option<&str>) {
         let mut g = self.inner.lock().unwrap();
-        let id = session_file
-            .and_then(|f| g.by_file.get(f).cloned())
-            .filter(|id| g.agents.get(id).is_some_and(|a| a.residency == "parked"))?;
-        let home = g.home.clone();
-        if let Some(agent) = g.agents.get_mut(&id) {
-            agent.parent_session = session_id.to_string();
-            agent.driver = "external".into();
-            agent.claimed = true;
-            agent.claimers.insert(conn_id);
-            agent.persist(&home);
-            if let Some(file) = session_file {
-                g.claims.add(Path::new(file));
-            }
-            if let Err(e) = g.claims.sync() {
-                crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
-            }
-            return Some(id);
+        g.open_files
+            .insert(conn_id, canonical(Path::new(session_file)));
+        if let Some(session_id) = claimant {
+            claim_locked(&mut g, conn_id, session_id, session_file);
         }
-        None
     }
 
     /// The claimed session files, merged with the set on disk and saved.
@@ -724,8 +753,7 @@ impl Hosted {
 
     /// A connected pi session has `session_file` open.
     pub fn session_opened(&self, conn_id: u64, session_file: &str) {
-        let mut g = self.inner.lock().unwrap();
-        g.open_files.insert(conn_id, PathBuf::from(session_file));
+        self.open_session(conn_id, session_file, None);
     }
 
     pub fn drop_conn(&self, conn_id: u64) {
@@ -1609,6 +1637,36 @@ fn evictable(a: &Agent, claims_durable: bool) -> bool {
     !a.protected_from_gc() && (claims_durable || !a.claimed)
 }
 
+/// The child whose record names `file`, however either spells it.
+fn child_by_file(g: &Inner, file: &str) -> Option<String> {
+    if let Some(id) = g.by_file.get(file) {
+        return Some(id.clone());
+    }
+    let name = Path::new(file).file_name()?;
+    let real = canonical(Path::new(file));
+    g.by_file
+        .iter()
+        .find(|(f, _)| Path::new(f).file_name() == Some(name) && canonical(Path::new(f)) == real)
+        .map(|(_, id)| id.clone())
+}
+
+fn claim_locked(g: &mut Inner, conn_id: u64, session_id: &str, file: &str) -> Option<String> {
+    let id = child_by_file(g, file)
+        .filter(|id| g.agents.get(id).is_some_and(|a| a.residency == "parked"))?;
+    let home = g.home.clone();
+    let agent = g.agents.get_mut(&id)?;
+    agent.parent_session = session_id.to_string();
+    agent.driver = "external".into();
+    agent.claimed = true;
+    agent.claimers.insert(conn_id);
+    agent.persist(&home);
+    g.claims.add(Path::new(file));
+    if let Err(e) = g.claims.sync() {
+        crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
+    }
+    Some(id)
+}
+
 fn over_cap_ids(g: &Inner) -> Vec<String> {
     let limits = limits_of(&g.home);
     let mut idle: Vec<(String, u64)> = g
@@ -1639,7 +1697,7 @@ fn resolve_id(g: &Inner, session_id: Option<&str>, session_file: Option<&str>) -
             return Some(id);
         }
     }
-    session_file.and_then(|f| g.by_file.get(f).cloned())
+    session_file.and_then(|f| child_by_file(g, f))
 }
 
 async fn wait_pid_gone(pid: u32) {

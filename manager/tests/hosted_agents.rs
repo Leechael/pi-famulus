@@ -395,3 +395,56 @@ fn a_claimed_child_is_spawnable_again_once_the_claimer_is_gone() {
         "still refused after the claimer disconnected"
     );
 }
+
+/// The archive sweep must not take the file out from under a connected pi.
+#[test]
+fn a_session_file_a_connected_pi_reported_outlives_the_archive_retention() {
+    let home = Home::new("hosted-open-file");
+    fs::write(
+        home.path.join("config.json"),
+        r#"{"subagentSessionRetention":"2s"}"#,
+    )
+    .unwrap();
+    let _daemon = home.start_daemon();
+    let mut cli = home.connect();
+    cli.hello_cli();
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    let file = archive.join("2026_ch_0be70000.jsonl");
+    fs::write(&file, "{}\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+        .unwrap();
+    // One whole GC tick: the timer is armed again only after the sweeps.
+    let tick = || {
+        home.advance("gc", 60_000);
+        home.wait_timer("gc", 60_000);
+    };
+    home.wait_timer("gc", 60_000);
+    // Written before the daemon's first sweep could see it would not do.
+    let mut pi = home.connect();
+    pi.request_ok(json!({
+        "type": "hello", "client_kind": "extension", "session_id": "sess-open",
+        "pi_pid": std::process::id(), "session_file": file,
+        "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+    }));
+    tick();
+    let status = cli.request_ok(json!({"type": "status"}));
+    assert_eq!(status["sessions"][0]["connected"], json!(true), "{status}");
+    assert!(file.exists(), "unlinked while its pi is connected");
+
+    drop(pi);
+    let events = home.path.join("sessions/sess-open/events.jsonl");
+    let gone = poll_until(Duration::from_secs(5), || {
+        fs::read_to_string(&events)
+            .ok()?
+            .contains("session.disconnect")
+            .then_some(())
+    });
+    assert!(gone.is_some(), "disconnect was never recorded");
+    tick();
+    assert!(!file.exists(), "expired and no longer open");
+}
