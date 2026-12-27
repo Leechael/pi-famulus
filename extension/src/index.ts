@@ -1055,7 +1055,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         if (replayedChildWakes.has(genKey) || noticed.has(genKey)) continue;
         if (turn === 1 && (replayedChildWakes.has(runChildKey) || noticed.has(runChildKey) || noticed.has(rec.child_id))) continue;
         const dueTerminal = rec.wake_due === true && rec.status !== "running" && rec.status !== "pending";
-        const replayFromRecord = (childStatus: "completed" | "failed" | "interrupted", text: string, error?: string) => {
+        /** `stored` is what the record becomes: written ahead of the wake, never unfinished. */
+        const replayFromRecord = (childStatus: "completed" | "failed" | "interrupted", text: string, error?: string, stored: AgentChildRecord = rec) => {
+          writeAgentChildRecord(home, { ...stored, wake_due: true });
           replayedChildWakes.add(genKey);
           replayedChildWakes.add(runChildKey);
           const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
@@ -1074,7 +1076,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
               ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
             }],
           }));
-          writeAgentChildRecord(home, { ...rec, wake_due: true });
         };
         if (dueTerminal) {
           const childStatus = rec.status === "failed" ? "failed" : rec.status === "completed" ? "completed" : "interrupted";
@@ -1105,6 +1106,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             startedAt: rec.started_at,
             prompt: rec.prompt_head,
             live: true,
+            turn,
           });
           try {
             await registry.attachLiveChild({
@@ -1140,7 +1142,18 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           : lastSettle === "failed" || activity === "failed" ? "failed"
           : lastSettle === "completed" ? "completed"
           : "interrupted";
-        replayFromRecord(childStatus, text);
+        const error = childStatus === "completed"
+          ? undefined
+          : rec.error ?? (childStatus === "failed" ? "hosted child process failed" : "parent session ended");
+        const endReason = agentEndReason(childStatus, { ...(error ? { error } : {}) });
+        replayFromRecord(childStatus, text, error, {
+          ...rec,
+          status: childStatus,
+          ended_at: rec.ended_at ?? clock.now(),
+          ...(error ? { error } : {}),
+          ...(endReason ? { end_reason: endReason } : {}),
+          ...(text ? { result_tail: tailOf(text) } : {}),
+        });
       } catch (err) {
         // One bad record must not skip shell/monitor recovery.
         recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });

@@ -363,6 +363,8 @@ export class SubagentRegistry implements RunRegistry {
     prompt?: string;
     live?: boolean;
     prior?: PriorChildState;
+    /** Stored user turn of a live child; `prior` carries it otherwise. */
+    turn?: number;
   }): void {
     if (this.children.has(info.childId)) return;
     let run = this.runs.get(info.runId);
@@ -385,7 +387,7 @@ export class SubagentRegistry implements RunRegistry {
       status: info.live ? "running" : info.prior?.status ?? "interrupted",
       startedAt: info.startedAt ?? this.now(),
       endedAt: info.live ? undefined : info.prior?.endedAt ?? this.now(),
-      turn: info.prior?.turn ?? 1,
+      turn: info.prior?.turn ?? info.turn ?? 1,
       queueMs: 0,
       prompt: info.prompt,
       ...(info.prior ? { prior: { ...info.prior } } : {}),

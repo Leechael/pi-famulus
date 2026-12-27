@@ -129,6 +129,8 @@ export function writeAgentChildRecord(home: string, record: AgentChildRecord): v
   } catch {
     /* no previous record */
   }
+  // Only a finished child has a completion wake to deliver.
+  if (next.wake_due === true && isAgentStatusActive(next.status)) next = { ...next, wake_due: false };
   const tempPath = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     writeFileSync(tempPath, JSON.stringify(next), { flag: "wx" });
