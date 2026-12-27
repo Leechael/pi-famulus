@@ -5,6 +5,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { descriptionTrial, READ_TRIAL } from "./turn-descriptions.ts";
 import { PROMPT_SEGMENTS } from "../../extension/src/prompts.generated.ts";
 
 /**
@@ -71,7 +72,7 @@ export interface Variant {
 }
 
 export function resolveVariant(m: Manifest, id: string): Variant {
-  if (id === "baseline") return { id, segments: [] };
+  if (id === "baseline" || descriptionTrial(id)) return { id, segments: [] };
   const seg = m.segments.find((s) => s.id === id);
   if (seg && seg.ablatable === false) throw new Error(`segment ${id} cannot be ablated externally (see notAblatableExternally)`);
   if (seg) return { id, segments: [seg] };
@@ -101,6 +102,8 @@ export function resolveVariantList(m: Manifest, ids: string): Variant {
 /** Does this variant plausibly affect the scenario (per manifest `affects`)? */
 export function variantAffects(v: Variant, scenarioId: string): boolean {
   if (v.id === "baseline") return true;
+  if (v.id === READ_TRIAL) return scenarioId === "turn-output" || scenarioId === "turn-wake";
+  if (descriptionTrial(v.id)) return scenarioId.startsWith("turn-");
   return v.segments.some((s) => s.affects.includes("*") || s.affects.includes(scenarioId));
 }
 

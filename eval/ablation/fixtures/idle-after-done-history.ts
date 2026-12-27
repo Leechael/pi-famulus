@@ -18,7 +18,7 @@ export const IDLE_HISTORY_TARGET_TOKENS = 90_000;
 const TARGET_CHARS = IDLE_HISTORY_TARGET_TOKENS * 4;
 export const IDLE_HISTORY_VERSION = "idle-after-done-history-v1";
 
-function assistant(content: Assistant["content"], toolUse: boolean): Assistant {
+export function assistant(content: Assistant["content"], toolUse: boolean): Assistant {
   return {
     role: "assistant", content, api: "synthetic-history", provider: "eval-fixture",
     model: "synthetic-history-not-a-model-response", timestamp: 0,

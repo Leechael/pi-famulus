@@ -234,8 +234,8 @@ describe("scenario controls", () => {
   it("old default grid never loads compatibility extension", () => {
     assert.equal(DEFAULT_SCENARIOS.length, 10, "the 8 original probes and overrun-stuck/overrun-progressing");
     assert.ok(DEFAULT_SCENARIOS.every((s) => !s.extensions && !s.optIn));
-    // 11 monitor/compat probes, 4 idle-after-done probes and 2 agent-wait probes.
-    assert.equal(SCENARIOS.filter((s) => s.optIn).length, 17);
+    // 11 monitor/compat, 4 idle-after-done, 2 agent-wait, 5 turn-decision and 10 plan-contract probes.
+    assert.equal(SCENARIOS.filter((s) => s.optIn).length, 32);
   });
 });
 describe("monitor behavior probes", () => {

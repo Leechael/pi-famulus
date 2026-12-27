@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { type Item, toolResults, wakes } from "../lib/transcript.ts";
 import { agentWaitScenarios } from "./agent-wait-scenarios.ts";
 import { idleAfterDoneScenarios } from "./idle-after-done-scenarios.ts";
+import { planContractScenarios } from "./plan-contract-scenarios.ts";
+import { turnDecisionScenarios } from "./turn-decision-scenarios.ts";
 import { monitorWaiterScenarios } from "./monitor-waiter-scenarios.ts";
 import {
   ackAndStop,
@@ -631,7 +633,9 @@ export const SCENARIOS: Scenario[] = [
   overrunProgressing,
   ...monitorWaiterScenarios,
   ...idleAfterDoneScenarios,
+  ...turnDecisionScenarios,
   ...agentWaitScenarios,
+  ...planContractScenarios,
 ];
 
 /** Preserve the original smoke/full grid unless explicitly selected. */

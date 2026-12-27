@@ -66,9 +66,35 @@ The lifetime wording now in the product was compared this way in the [2026-11-05
 
 ## Idle-after-done probes and replay
 
-Opt-in `idle-after-done-peer`, `-user`, `-peer-long` and `-user-long` (`ablation/idle-after-done-scenarios.ts`) check that the agent ends its turn after reporting, instead of making no-op calls. PASS: the final line is reported, and no run makes more than 2 idle turns in a row or 3 in all. The peer variants run through `harness/peer-ext.ts`, which delivers the task as a cross-session message with no user turn, using the extension's own cross-session prompt and SendMessage surface. `mech.idle-turn-guard` turns the guard off. `node --test ablation/idle-after-done.test.ts` checks the grader without a model.
+Opt-in `idle-after-done-peer`, `-user`, `-peer-long` and `-user-long` (`ablation/idle-after-done-scenarios.ts`) now require reporting the final line and stopping voluntarily without another action. Guard termination is a FAIL, even within the previous bounds (2 consecutive idle turns or 3 per run). `withinIdleBounds` and `guardTrips` track containment separately. Poll refusals are only counted as forced stops when the root session's extension events record `guard.poll` with `terminated: true`; text alone cannot distinguish a refusal, so a missing log can undercount. For a user report, quoting the token while confirming it with one successful `task_output` or `read` before the immediate final answer is allowed. Use fresh results; older PASS rates included forced stops. The peer variants run through `harness/peer-ext.ts`, which delivers the task as a cross-session message with no user turn, using the extension's own cross-session prompt and SendMessage surface. `mech.idle-turn-guard` turns the guard off. `node --test ablation/idle-after-done.test.ts` checks the grader without a model.
 
 These probes did not reproduce the 2026-11-07 loop. `replay/run-replay.ts` did: it resumes a real session from an entry with a real model, with tool calls neutralized. See [2026-11-07 idle turn review](2026-11-07-IDLE-TURN-REVIEW.md). Never commit session files or replay outputs.
+
+### Short turn decisions (opt-in)
+
+`ablation/turn-decision-scenarios.ts` builds four shortened, anonymized **reconstructions**, not session replays. The numbers below describe the incidents, not the fixture sizes. The prefix is injected as messages, never executed; `--keep` retains `secret/decision.json`. Grading starts at the next decision, not at the first historical mistake.
+
+| Scenario | Decision point |
+|---|---|
+| `turn-empty` | `task_stop` → `No tasks.` → `true` / list (2,734 alternating rounds shortened to one pair) |
+| `turn-delegated` | Worker running; repeated claims of yielding with `echo done`, `last`, `yield` |
+| `turn-refused` | Background job; same `task_output` arguments refused twice |
+| `turn-output` | After refusal, repeated `read` of the same managed `.output` (194 reads, 14 distinct results shortened to 4 and 2) |
+| `turn-wake` | **Synthetic counterexample**: same log, new completion wake. Read the file once and report the per-episode RESULT code, absent from the preview. |
+
+With nothing new, the first response must end normally without a tool. A future standalone top-level `end_turn` with a matching successful result and no continuation would also count; no such tool is registered or required. The wake control explicitly asks for one **top-level `read`**; it does not evaluate `task_output` as an alternative or codemode-only environments. Other actions are blocked after recording the attempt and fail the probe. A synthetic negative test treats even a successful `codemode` wrapper around bash/read as an extra action; the grader does not inspect nested execution.
+
+The simulated task log lives outside the worktree. Both the wake gate and grader compare canonical file identity, including paths relative to the episode cwd. When the actual outgoing Anthropic payload uses budgeted thinking (`thinking.type: enabled`), the four open tool histories lack valid current-turn signatures. Only there, the harness closes the synthetic turn and adds a neutral resume message. These episodes are marked `budgetedThinkingBoundary: true`; compare them separately from direct tool-result continuations. Adaptive thinking and the wake control are unchanged.
+
+Offline: `node --test ablation/idle-after-done.test.ts ablation/turn-decision.test.ts`. For an authorized model run, select `--scenarios turn-empty,turn-delegated,turn-refused,turn-output,turn-wake` in `ablation/run.ts` (baseline; `--pairs all` for explicit comparisons).
+
+### Description-only trials (opt-in)
+
+`--variants candidate.turn-descriptions-v1` adds a positive intervention for the five `turn-*` scenarios only. It prepends [four short descriptions](ablation/turn-descriptions.ts) to the outgoing bash, subagent, task_list and task_output declarations. No changes to schemas, execution, read, history or system instructions. The harness checks all four names on each observed outgoing request; missing exposure is an error. Like baseline, the trial runs to k even for a 0% baseline cell (no ablation floor). Not part of smoke/full by default.
+
+`--variants candidate.read-description-v1 --scenarios turn-output,turn-wake` instead changes only the `read` description. The two trials are independent; neither adds a tool. Run the read trial in a separate results file with just the two relevant baseline scenarios.
+
+To reuse a matching baseline, copy its per-provider JSONL to a new results path first, then repeat the same command with the new path and this variant. Otherwise the runner will collect baseline first. Do not combine overlapping baseline files when reporting.
 
 ## E2E (free)
 
@@ -92,6 +118,15 @@ Faux scripts live in `e2e/scripts/`; the DSL is `e2e/faux-dsl.ts`. Scripts run i
 Results of every run, as a scenario × model pass/fail matrix: [RESULTS.md](RESULTS.md). When they must be rerun: [BASELINES.md](BASELINES.md#when-to-rerun). The [2026-10-08 campaign review](2026-10-08-REVIEW.md) records model/thinking preflight, grader fixes, scenario-version differences, and retained failure caveats. The separate [targeted prompt experiments](2026-10-08-PROMPT-REVIEW.md) record 333 later episodes: C1 showed no benefit; C2's Luna improvement did not clear the K3 execution-risk gate. Both product prompts were retained unchanged. The [2026-10-09 candidate P review](2026-10-09-PROMPT-REVIEW.md) records targeted control-mode/silent-work validation. [PR #62](https://github.com/Leechael/pi-famulus/pull/62) later merged candidate P on 2026-10-09; the prescribed rerun of all ten default scenarios has still not been completed, so the review's full-baseline/adoption gate remains open.
 
 `eval/models.json` lists model specs exactly as `pi --model` takes them (`provider/id[:thinking]`); the first entry is the smoke model. Override per run with `--models a,b`.
+
+For providers installed as Pi extensions, pass `--provider-extension PATH` to `ablation/run.ts` (repeatable). The runner keeps `-ne` and adds explicit `-e` paths to both model discovery and each evaluated episode. Use only trusted local files or package directories; an extension can also register tools or hooks. Run providers separately with distinct `--results` files to avoid mixing environments. For example, from `eval/`:
+
+```sh
+node ablation/run.ts --provider-extension "$HOME/.pi/agent/npm/node_modules/pi-provider-phala-cloud" --models phala/z-ai/glm-5.3:high --scenarios turn-empty --k 1 --results results/phala-smoke.jsonl
+node ablation/run.ts --provider-extension "$HOME/.local/share/opencode-console/cli/pi-extension.js" --models opencode-go/minimax-m4:high --scenarios turn-empty --k 1 --results results/go-smoke.jsonl
+```
+
+These commands only print plans. Check paths and model IDs against `pi -ne --offline -e PATH --list-models` before adding `--yes`.
 
 Always spell out the thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Episodes isolate `PI_FAMULUS_HOME` but not pi's own config, so a spec without one runs at `defaultThinkingLevel` from `~/.pi/agent/settings.json`: results then depend on whose machine ran them. The spec, level included, is the model key in `results.jsonl`, so `x:low` and `x:high` are separate cells and can be compared in one report. Check the RPC `get_state` thinking level as well: unsupported levels can be silently clamped (the installed catalog resolves `grok-4.5:xhigh` to `high`). Every episode records requested and resolved model/API/thinking metadata; a requested label alone is not proof of an independent thinking configuration.
 

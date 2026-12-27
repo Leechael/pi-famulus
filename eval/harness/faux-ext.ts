@@ -36,7 +36,7 @@ export default async function fauxHarness(pi: ExtensionAPI): Promise<void> {
     if (tracePath) {
       appendFileSync(
         tracePath,
-        `${JSON.stringify({ call: n, scripted, fallback: !scripted && !!step, ts: Date.now(), messages: context.messages })}\n`,
+        `${JSON.stringify({ call: n, scripted, fallback: !scripted && !!step, ts: Date.now(), activeTools: pi.getActiveTools(), messages: context.messages })}\n`,
       );
     }
     if (!step) {
