@@ -488,6 +488,8 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (this.disposed) return;
     this.disposed = true;
     this.unsubscribe();
+    // Otherwise the daemon keeps pushing this child's events to the connection.
+    if (this.client.isAvailable()) void this.client.agentUnwatch(this.childId).catch(() => {});
     if (this.activeTurn) this.finishTurn(this.activeTurn);
   }
 
