@@ -291,6 +291,11 @@ pub fn scan_tiered_at(
     found
 }
 
+/// Youngest age at which a prompt without a record counts as orphaned: the
+/// extension writes the prompt before `agent_spawn`, and the record appears only
+/// after pi answers the handshake. Comfortably longer than that.
+const ORPHAN_PROMPT_GRACE_MS: u64 = 10 * 60 * 1000;
+
 /// Sweep `<home>/agents/*.json` files not in `keep_ids` whose mtime is older
 /// than `retention_ms` OR beyond `max_parked` (oldest-first). Returns the
 /// removed child IDs.
@@ -351,7 +356,8 @@ pub fn sweep_agents_disk_at(
         }
     }
     // Remove prompt files matching removed agents, plus any orphaned prompt
-    // files whose `<child_id>.json` no longer exists.
+    // files whose `<child_id>.json` no longer exists and that are past
+    // `ORPHAN_PROMPT_GRACE_MS`.
     let prompts_dir = home.join("agents").join("prompts");
     for id in &removed {
         let _ = fs::remove_file(prompts_dir.join(format!("{id}.md")));
@@ -366,7 +372,16 @@ pub fn sweep_agents_disk_at(
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !keep_ids.contains(stem) && !agents_dir.join(format!("{stem}.json")).exists() {
+            let old = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .is_some_and(|d| {
+                    now.saturating_sub(d.as_millis() as u64) >= ORPHAN_PROMPT_GRACE_MS
+                });
+            if old && !keep_ids.contains(stem) && !agents_dir.join(format!("{stem}.json")).exists()
+            {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -713,6 +728,21 @@ mod tests {
     }
 
     #[test]
+    fn sweep_agents_disk_leaves_a_fresh_orphan_prompt_to_its_spawn() {
+        let h = home("agents-fresh-prompt");
+        let prompts = h.join("agents").join("prompts");
+        fs::create_dir_all(&prompts).unwrap();
+        // The prompt is written before `agent_spawn` persists the record.
+        fs::write(prompts.join("ch_spawning.md"), "sys").unwrap();
+        let none = HashSet::new();
+        sweep_agents_disk_at(&h, &none, 0, 10, now_ms());
+        assert!(prompts.join("ch_spawning.md").exists());
+        sweep_agents_disk_at(&h, &none, 0, 10, now_ms() + 3_600_000);
+        assert!(!prompts.join("ch_spawning.md").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[test]
     fn sweep_agents_disk_cleans_prompts_and_orphans() {
         let h = home("agents-prompts");
         let dir = h.join("agents");
@@ -724,7 +754,8 @@ mod tests {
         fs::write(dir.join("ch_keep.json"), "{}").unwrap();
         fs::write(prompts.join("ch_keep.md"), "sys").unwrap();
         let keep: HashSet<String> = ["ch_keep".to_string()].into();
-        let removed = sweep_agents_disk_at(&h, &keep, 0, 10, now_ms() + 1_000);
+        let later = now_ms() + ORPHAN_PROMPT_GRACE_MS + 1_000;
+        let removed = sweep_agents_disk_at(&h, &keep, 0, 10, later);
         assert_eq!(removed, ["ch_old"]);
         assert!(!prompts.join("ch_old.md").exists());
         assert!(!prompts.join("ch_orphan.md").exists());
