@@ -296,18 +296,29 @@ pub fn scan_tiered_at(
 /// after pi answers the handshake. Comfortably longer than that.
 const ORPHAN_PROMPT_GRACE_MS: u64 = 10 * 60 * 1000;
 
-/// Sweep `<home>/agents/*.json` files not in `keep_ids` whose mtime is older
-/// than `retention_ms` OR beyond `max_parked` (oldest-first). Returns the
-/// removed child IDs.
-pub fn sweep_agents_disk(
-    home: &Path,
-    keep_ids: &HashSet<String>,
-    retention_ms: u64,
-    max_parked: usize,
-) -> Vec<String> {
-    sweep_agents_disk_at(home, keep_ids, retention_ms, max_parked, now_ms())
+/// How far a file's mtime may lag the clock (coarse kernel file times), with
+/// room to spare.
+const MTIME_SLACK_MS: u64 = 2_000;
+
+/// When a control record's agent went idle: its persisted `idle_since`, else
+/// the file's mtime (records written before the field existed).
+pub fn record_idle_since(path: &Path, mtime: u64) -> u64 {
+    #[derive(serde::Deserialize)]
+    struct Stamp {
+        idle_since: Option<u64>,
+    }
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Stamp>(&b).ok())
+        .and_then(|s| s.idle_since)
+        .unwrap_or(mtime)
 }
 
+/// Sweep `<home>/agents/*.json` files not in `keep_ids` that are older
+/// than `retention_ms`, then the oldest beyond what `max_parked` leaves after the
+/// `keep_ids` records. Age is `record_idle_since`. `now` is when `keep_ids` was
+/// taken: the cap never removes a record written since. Returns the
+/// removed child IDs.
 pub fn sweep_agents_disk_at(
     home: &Path,
     keep_ids: &HashSet<String>,
@@ -320,6 +331,8 @@ pub fn sweep_agents_disk_at(
         return removed;
     };
     let mut kept: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
+    // Records that stay whatever the cap says; they use up its allowance.
+    let mut held = 0usize;
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -328,7 +341,11 @@ pub fn sweep_agents_disk_at(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if stem.starts_with('.') || keep_ids.contains(stem) {
+        if stem.starts_with('.') {
+            continue;
+        }
+        if keep_ids.contains(stem) {
+            held += 1;
             continue;
         }
         let mtime = entry
@@ -338,17 +355,21 @@ pub fn sweep_agents_disk_at(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        if mtime > 0 && now.saturating_sub(mtime) >= retention_ms {
+        let idle_since = record_idle_since(&path, mtime);
+        if idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms {
             if fs::remove_file(&path).is_ok() {
                 removed.push(stem.to_string());
             }
+        } else if mtime.saturating_add(MTIME_SLACK_MS) > now {
+            held += 1;
         } else {
-            kept.push((mtime, stem.to_string(), path));
+            kept.push((idle_since, stem.to_string(), path));
         }
     }
-    if kept.len() > max_parked {
+    let allowance = max_parked.saturating_sub(held);
+    if kept.len() > allowance {
         kept.sort_by_key(|(ts, _, _)| *ts);
-        let excess = kept.len() - max_parked;
+        let excess = kept.len() - allowance;
         for (_, id, path) in kept.into_iter().take(excess) {
             if fs::remove_file(&path).is_ok() {
                 removed.push(id);
@@ -717,7 +738,8 @@ mod tests {
         let keep: HashSet<String> = ["ch_keep".to_string()].into();
         let now = now_ms();
         // Cap=1 evicts 2 of the 3 non-kept agent files while preserving ch_keep.
-        let removed_cap = sweep_agents_disk_at(&h, &keep, 86_400_000, 1, now);
+        // The kept record counts against the cap; the others are past the slack.
+        let removed_cap = sweep_agents_disk_at(&h, &keep, 86_400_000, 2, now + 5_000);
         assert_eq!(removed_cap.len(), 2, "{removed_cap:?}");
         assert!(dir.join("ch_keep.json").exists());
         // Past retention, the last non-kept agent file is swept too.

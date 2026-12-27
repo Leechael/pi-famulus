@@ -1988,7 +1988,7 @@ async fn run_agent_gc(
     finished_agent_retention_ms: u64,
     subagent_session_retention_ms: u64,
 ) {
-    let (home, evicted, keep_ids, warm_ids, referenced_files) = {
+    let (home, evicted, ids_at, keep_ids, warm_ids, referenced_files) = {
         let st = state.lock().unwrap();
         let evicted = st.hosted.evict_parked_for_gc(
             parked_retention_ms,
@@ -1996,12 +1996,15 @@ async fn run_agent_gc(
             crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
             now_ms(),
         );
+        // Taken before the ids: records written from here on are not in them.
+        let ids_at = now_ms();
         let keep_ids = st.hosted.all_ids();
         let warm_ids: HashSet<String> = st.hosted.warm_ids().into_iter().collect();
         let referenced_files = st.hosted.referenced_session_files();
         (
             st.home.clone(),
             evicted,
+            ids_at,
             keep_ids,
             warm_ids,
             referenced_files,
@@ -2010,18 +2013,13 @@ async fn run_agent_gc(
     let home_sweep = home.clone();
     let (removed_parked, removed_session_agents, removed_cold_sessions) =
         tokio::task::spawn_blocking(move || {
-            let mut ids: Vec<String> = Vec::new();
-            for (id, json_path, prompt_path) in evicted {
-                let _ = remove_file_if_present(&prompt_path);
-                if remove_file_if_present(&json_path) {
-                    ids.push(id);
-                }
-            }
-            let disk_removed = crate::gc::sweep_agents_disk(
+            let mut ids = evicted;
+            let disk_removed = crate::gc::sweep_agents_disk_at(
                 &home_sweep,
                 &keep_ids,
                 parked_retention_ms,
                 crate::gc::MAX_PARKED_AGENTS,
+                ids_at,
             );
             ids.extend(disk_removed);
             ids.sort();

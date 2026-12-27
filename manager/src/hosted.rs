@@ -37,8 +37,6 @@ struct Inner {
     home: PathBuf,
     agents: HashMap<String, Agent>,
     by_file: HashMap<String, String>,
-    /// FIFO eviction order for parked/non-warm agents (oldest at front).
-    parked_fifo: std::collections::VecDeque<String>,
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
 }
@@ -110,6 +108,9 @@ struct DiskAgent {
     last_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_settle: Option<String>,
+    /// Orders eviction across restarts (see `gc::record_idle_since`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_since: Option<u64>,
 }
 
 impl Hosted {
@@ -119,7 +120,6 @@ impl Hosted {
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
-                parked_fifo: std::collections::VecDeque::new(),
                 parent_close: HashMap::new(),
             })),
             notices,
@@ -180,171 +180,55 @@ impl Hosted {
             .collect()
     }
 
-    /// Evict expired or excess parked/non-warm agents from memory using both
-    /// TTL and per-session + global FIFO caps, returning `(child_id, json_path, prompt_path)`
-    /// tuples for the caller to unlink outside any lock.
-    /// Protects warm, starting, running, and user-claimed agents (does NOT
-    /// exempt parked agents solely because their parent session stays connected).
-    /// Cold subagent Pi session JSONL files under `agents/sessions/` are NOT touched here.
+    /// Evict parked agents past `retention_ms`, then enforce the caps
+    /// ([`trim_parked`]). Returns the evicted child ids; their records and
+    /// prompts are already unlinked. Cold subagent Pi session JSONL files under
+    /// `agents/sessions/` are not touched.
     pub fn evict_parked_for_gc(
         &self,
         retention_ms: u64,
         max_parked: usize,
         max_per_session: usize,
         now: u64,
-    ) -> Vec<(String, PathBuf, PathBuf)> {
+    ) -> Vec<String> {
         let mut g = self.inner.lock().unwrap();
-        let home = g.home.clone();
-        let dir = home.join("agents");
-        let prompts_dir = dir.join("prompts");
-        let mut remove_ids: Vec<String> = Vec::new();
-        let mut by_parent: HashMap<String, Vec<(u64, String)>> = HashMap::new();
-
-        for (id, agent) in &g.agents {
-            if agent.protected_from_gc() {
-                continue;
-            }
-            let ts = agent.idle_since.unwrap_or(now);
-            if now.saturating_sub(ts) >= retention_ms {
-                remove_ids.push(id.clone());
-            } else {
-                by_parent
-                    .entry(agent.parent_session.clone())
-                    .or_default()
-                    .push((ts, id.clone()));
-            }
-        }
-        // Per-session FIFO cap first so one swarm session cannot starve others.
-        let mut survivors: Vec<(u64, String)> = Vec::new();
-        for (_, mut list) in by_parent {
-            if list.len() > max_per_session {
-                list.sort_by_key(|(ts, _)| *ts);
-                let excess = list.len() - max_per_session;
-                for (_, id) in list.drain(..excess) {
-                    remove_ids.push(id);
-                }
-            }
-            survivors.extend(list);
-        }
-        if survivors.len() > max_parked {
-            survivors.sort_by_key(|(ts, _)| *ts);
-            let excess = survivors.len() - max_parked;
-            for (_, id) in survivors.into_iter().take(excess) {
-                remove_ids.push(id);
-            }
-        }
-        let mut out = Vec::with_capacity(remove_ids.len());
-        for id in remove_ids {
-            if let Some(agent) = g.agents.remove(&id) {
-                if let Some(file) = agent.session_file {
-                    if g.by_file.get(&file).map(String::as_str) == Some(id.as_str()) {
-                        g.by_file.remove(&file);
-                    }
-                }
-                out.push((
-                    id.clone(),
-                    dir.join(format!("{id}.json")),
-                    prompts_dir.join(format!("{id}.md")),
-                ));
-            }
-        }
-        let Inner {
-            agents,
-            parked_fifo,
-            ..
-        } = &mut *g;
-        parked_fifo.retain(|id| agents.contains_key(id));
-        out
+        let mut evicted: Vec<String> = g
+            .agents
+            .values()
+            .filter(|a| {
+                !a.protected_from_gc()
+                    && now.saturating_sub(a.idle_since.unwrap_or(now)) >= retention_ms
+            })
+            .map(|a| a.child_id.clone())
+            .collect();
+        evicted.sort();
+        remove_agents(&mut g, &evicted);
+        evicted.extend(trim_parked(&mut g, None, max_per_session, max_parked, now));
+        evicted
     }
 
-    /// Push `child_id` onto the parked FIFO and immediately evict oldest parked
-    /// entries when global or per-session caps are exceeded. Unlinks files
-    /// asynchronously outside any lock.
-    fn record_parked_and_trim(&self, child_id: &str, parent_session: &str) {
-        let evicted: Vec<(PathBuf, PathBuf)> = {
+    /// Enforce the caps right after `child_id` parked or its process exited.
+    fn trim_after_park(&self, child_id: &str) {
+        let (home, evicted) = {
             let mut g = self.inner.lock().unwrap();
-            let home = g.home.clone();
-            let dir = home.join("agents");
-            let prompts_dir = dir.join("prompts");
-            g.parked_fifo.push_back(child_id.to_string());
-            let mut to_remove: Vec<String> = Vec::new();
-
-            let is_evictable = |a: &Agent| !a.protected_from_gc();
-            let mut parked_total = g.agents.values().filter(|a| is_evictable(a)).count();
-            let mut parent_parked = g
-                .agents
-                .values()
-                .filter(|a| a.parent_session == parent_session && is_evictable(a))
-                .count();
-
-            // O(1) FIFO pop for global overflow.
-            while parked_total > crate::gc::MAX_PARKED_AGENTS {
-                let Some(cand) = g.parked_fifo.pop_front() else {
-                    break;
-                };
-                if cand == child_id {
-                    g.parked_fifo.push_back(cand);
-                    break;
-                }
-                if let Some(a) = g.agents.get(&cand) {
-                    if is_evictable(a) {
-                        if a.parent_session == parent_session {
-                            parent_parked = parent_parked.saturating_sub(1);
-                        }
-                        parked_total = parked_total.saturating_sub(1);
-                        to_remove.push(cand);
-                    }
-                }
-            }
-            // Per-session FIFO overflow.
-            if parent_parked > crate::gc::MAX_PARKED_AGENTS_PER_SESSION {
-                let mut excess = parent_parked - crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
-                let mut i = 0;
-                while excess > 0 && i < g.parked_fifo.len() {
-                    let cand = g.parked_fifo[i].clone();
-                    if cand != child_id
-                        && g.agents
-                            .get(&cand)
-                            .is_some_and(|a| a.parent_session == parent_session && is_evictable(a))
-                    {
-                        g.parked_fifo.remove(i);
-                        to_remove.push(cand);
-                        excess -= 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            let mut files = Vec::with_capacity(to_remove.len());
-            for id in to_remove {
-                if let Some(agent) = g.agents.remove(&id) {
-                    if let Some(file) = agent.session_file {
-                        if g.by_file.get(&file).map(String::as_str) == Some(id.as_str()) {
-                            g.by_file.remove(&file);
-                        }
-                    }
-                    files.push((
-                        dir.join(format!("{id}.json")),
-                        prompts_dir.join(format!("{id}.md")),
-                    ));
-                }
-            }
-            files
+            let evicted = trim_parked(
+                &mut g,
+                Some(child_id),
+                crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
+                crate::gc::MAX_PARKED_AGENTS,
+                now_ms(),
+            );
+            (g.home.clone(), evicted)
         };
         if !evicted.is_empty() {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn_blocking(move || {
-                    for (json_path, prompt_path) in evicted {
-                        let _ = std::fs::remove_file(json_path);
-                        let _ = std::fs::remove_file(prompt_path);
-                    }
-                });
-            } else {
-                for (json_path, prompt_path) in evicted {
-                    let _ = std::fs::remove_file(json_path);
-                    let _ = std::fs::remove_file(prompt_path);
-                }
-            }
+            crate::lifecycle::log_line(
+                &home,
+                &format!(
+                    "gc: removed {} parked agent(s) over cap: {}",
+                    evicted.len(),
+                    crate::gc::log_ids(&evicted)
+                ),
+            );
         }
     }
 
@@ -1131,7 +1015,7 @@ impl Hosted {
             Some(child_id),
             json!({ "reason": reason, "name": name }),
         );
-        self.record_parked_and_trim(child_id, &parent);
+        self.trim_after_park(child_id);
         Ok(())
     }
 
@@ -1471,7 +1355,7 @@ impl Hosted {
             );
         }
         self.emit_state(child_id);
-        self.record_parked_and_trim(child_id, &parent);
+        self.trim_after_park(child_id);
     }
 
     fn load(&self) {
@@ -1483,9 +1367,10 @@ impl Hosted {
         let retention_ms = crate::gc::parked_agent_retention_ms(&home)
             .unwrap_or(crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS);
         let now = now_ms();
-        // Sort newest-first by file mtime so a directory with thousands of
-        // historical parked records only loads recent entries within the cap
-        // (older expired records are swept asynchronously by `run_agent_gc`).
+        // Sort newest-first by `idle_since` (file mtime for records without it)
+        // so a directory with thousands of historical parked records only loads
+        // recent entries within the cap (older expired records are swept
+        // asynchronously by `run_agent_gc`).
         let mut files: Vec<(u64, PathBuf)> = rd
             .flatten()
             .filter_map(|entry| {
@@ -1500,16 +1385,16 @@ impl Hosted {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                Some((mtime, path))
+                Some((crate::gc::record_idle_since(&path, mtime), path))
             })
             .collect();
         files.sort_by_key(|b| std::cmp::Reverse(b.0));
         let mut loaded_parked = 0usize;
-        for (mtime, path) in files {
+        for (idle_since, path) in files {
             // Fast skip: once we already loaded MAX_PARKED_AGENTS newer files,
-            // only inspect older files if they were modified within retention
+            // only inspect older files if they went idle within retention
             // (and still skip parked ones beyond cap).
-            let expired = mtime > 0 && now.saturating_sub(mtime) >= retention_ms;
+            let expired = idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms;
             if expired && loaded_parked >= crate::gc::MAX_PARKED_AGENTS {
                 continue;
             }
@@ -1545,7 +1430,7 @@ impl Hosted {
                 proto::truncate_utf8_bytes(&disk.last_text, proto::MAX_LAST_TEXT_BYTES);
             agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
-            agent.idle_since = Some(if mtime > 0 { mtime } else { now });
+            agent.idle_since = Some(if idle_since > 0 { idle_since } else { now });
             // Only rewrite on disk when state actually changed (e.g. a crashed
             // daemon left residency == "warm"); avoids rewriting thousands of
             // unchanged parked files on every handover/startup.
@@ -1557,11 +1442,77 @@ impl Hosted {
             if let Some(file) = agent.session_file.clone() {
                 g.by_file.insert(file, agent.child_id.clone());
             }
-            // `files` is sorted newest-first, so pushing front leaves oldest at front.
-            g.parked_fifo.push_front(agent.child_id.clone());
             g.agents.insert(agent.child_id.clone(), agent);
         }
     }
+}
+
+/// Drop agents from memory and unlink their record and prompt. Under the
+/// hosted lock, so a record re-created for the same id (every `persist` holds
+/// it) cannot be unlinked afterwards.
+fn remove_agents(g: &mut Inner, ids: &[String]) {
+    let dir = g.home.join("agents");
+    for id in ids {
+        let Some(agent) = g.agents.remove(id) else {
+            continue;
+        };
+        if let Some(file) = agent.session_file {
+            if g.by_file.get(&file) == Some(id) {
+                g.by_file.remove(&file);
+            }
+        }
+        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+        let _ = std::fs::remove_file(dir.join("prompts").join(format!("{id}.md")));
+    }
+}
+
+/// Enforce the parked caps among agents GC may evict, oldest `idle_since`
+/// first: each parent down to `max_per_session`, then all down to
+/// `max_parked`. `keep` (the child that just parked) is counted, not evicted.
+fn trim_parked(
+    g: &mut Inner,
+    keep: Option<&str>,
+    max_per_session: usize,
+    max_parked: usize,
+    now: u64,
+) -> Vec<String> {
+    let mut parked: Vec<(u64, &str, &str)> = g
+        .agents
+        .values()
+        .filter(|a| !a.protected_from_gc())
+        .map(|a| {
+            (
+                a.idle_since.unwrap_or(now),
+                a.child_id.as_str(),
+                a.parent_session.as_str(),
+            )
+        })
+        .collect();
+    parked.sort_unstable();
+    let mut per_parent: HashMap<&str, usize> = HashMap::new();
+    for (_, _, parent) in &parked {
+        *per_parent.entry(parent).or_default() += 1;
+    }
+    let mut evicted: Vec<String> = Vec::new();
+    parked.retain(|&(_, id, parent)| {
+        let count = per_parent.entry(parent).or_default();
+        let over = *count > max_per_session && keep != Some(id);
+        if over {
+            *count -= 1;
+            evicted.push(id.to_string());
+        }
+        !over
+    });
+    let excess = parked.len().saturating_sub(max_parked);
+    evicted.extend(
+        parked
+            .iter()
+            .filter(|(_, id, _)| keep != Some(*id))
+            .take(excess)
+            .map(|(_, id, _)| id.to_string()),
+    );
+    remove_agents(g, &evicted);
+    evicted
 }
 
 fn over_cap_ids(g: &Inner) -> Vec<String> {
@@ -1743,6 +1694,7 @@ impl Agent {
             pi_version: self.pi_version.clone(),
             last_text: self.last_text.clone(),
             last_settle: self.last_settle.clone(),
+            idle_since: self.idle_since,
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
             let path = dir.join(format!("{}.json", self.child_id));
@@ -2130,8 +2082,7 @@ mod tests {
             }
         }
         // Per-session cap = 1 evicts oldest parked (ch_p1, ch_p2), keeps ch_p3, ch_warm, ch_user.
-        let evicted = hosted.evict_parked_for_gc(86_400_000, 10, 1, 1_000);
-        let ids: Vec<String> = evicted.into_iter().map(|(id, _, _)| id).collect();
+        let ids = hosted.evict_parked_for_gc(86_400_000, 10, 1, 1_000);
         assert_eq!(ids, vec!["ch_p1", "ch_p2"]);
         let remaining = hosted.all_ids();
         assert!(remaining.contains("ch_warm"));
@@ -2149,7 +2100,7 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let hosted = Hosted::new(dir.clone(), tx);
         let claimed_file = "/sessions/claimed.jsonl";
-        // A parked child of `parent`, listed in the parked FIFO.
+        // A parked child of `parent`.
         let park = |id: &str, parent: &str, idle: u64, file: Option<&str>| {
             let mut g = hosted.inner.lock().unwrap();
             let mut a = Agent::new(id, parent, "r1", id, "t", vec![], "/tmp".into());
@@ -2161,7 +2112,6 @@ mod tests {
                 g.by_file.insert(file.to_string(), id.to_string());
             }
             g.agents.insert(id.into(), a);
-            g.parked_fifo.push_back(id.to_string());
         };
         park("ch_claimed", "parent", 100, Some(claimed_file));
         // An interactive pi opens the parked child's session file.
@@ -2172,33 +2122,25 @@ mod tests {
 
         // TTL expiry.
         park("ch_expired", "owner", 100, None);
-        let evicted: Vec<String> = hosted
-            .evict_parked_for_gc(10, 100, 100, 1_000)
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect();
+        let evicted = hosted.evict_parked_for_gc(10, 100, 100, 1_000);
         assert_eq!(evicted, vec!["ch_expired"]);
         assert!(hosted.all_ids().contains("ch_claimed"));
 
         // Per-session and global cap overflow.
         for (per_session, global) in [(0, 100), (100, 0)] {
             park("ch_over", "owner", 500, None);
-            let evicted: Vec<String> = hosted
-                .evict_parked_for_gc(86_400_000, global, per_session, 1_000)
-                .into_iter()
-                .map(|(id, _, _)| id)
-                .collect();
+            let evicted = hosted.evict_parked_for_gc(86_400_000, global, per_session, 1_000);
             assert_eq!(evicted, vec!["ch_over"]);
             assert!(hosted.all_ids().contains("ch_claimed"));
         }
 
         // Immediate trim when one more child parks past the per-session cap.
-        // The claimed child is the oldest FIFO entry.
+        // The claimed child is the oldest.
         let cap = crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
         for i in 0..=cap {
             park(&format!("ch_fill{i}"), "owner", 600 + i as u64, None);
         }
-        hosted.record_parked_and_trim(&format!("ch_fill{cap}"), "owner");
+        hosted.trim_after_park(&format!("ch_fill{cap}"));
         let remaining = hosted.all_ids();
         assert!(!remaining.contains("ch_fill0"));
         assert!(remaining.contains("ch_claimed"));
@@ -2230,12 +2172,177 @@ mod tests {
             .is_empty());
         // Retention counts from the failure. An agent with no timestamp at
         // all is never old.
-        let evicted: Vec<String> = hosted
-            .evict_parked_for_gc(hour, 100, 100, failed_at + hour)
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect();
+        let evicted = hosted.evict_parked_for_gc(hour, 100, 100, failed_at + hour);
         assert_eq!(evicted, ["ch_failed"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn trim_home(tag: &str) -> (PathBuf, Hosted) {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-famulus-hosted-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        (dir, hosted)
+    }
+
+    /// Add a child parked at `idle` and run the trim its park triggers.
+    fn park_at(hosted: &Hosted, id: &str, parent: &str, idle: u64) {
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            let mut a = Agent::new(id, parent, "r1", id, "t", vec![], "/tmp".into());
+            a.residency = "parked".into();
+            a.activity = "idle".into();
+            a.idle_since = Some(idle);
+            let home = g.home.clone();
+            a.persist(&home);
+            g.agents.insert(id.into(), a);
+        }
+        hosted.trim_after_park(id);
+    }
+
+    fn sorted_ids(hosted: &Hosted) -> Vec<String> {
+        let mut ids: Vec<String> = hosted.all_ids().into_iter().collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_child_parked_again_is_the_newest_of_its_parent() {
+        let (dir, hosted) = trim_home("again");
+        let cap = crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
+        park_at(&hosted, "ch_a", "p", 1);
+        for i in 1..cap {
+            park_at(&hosted, &format!("ch_b{i:03}"), "p", 10 + i as u64);
+        }
+        // Resumed, then parked again.
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            let a = g.agents.get_mut("ch_a").unwrap();
+            a.residency = "warm".into();
+            a.activity = "running".into();
+        }
+        hosted.park("ch_a", "retention").unwrap();
+        park_at(&hosted, "ch_new", "p", now_ms());
+        assert!(hosted.all_ids().contains("ch_a"));
+        assert!(!hosted.all_ids().contains("ch_b001"));
+        assert_eq!(hosted.all_ids().len(), cap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_parent_over_its_cap_evicts_only_its_own_oldest() {
+        let (dir, hosted) = trim_home("parents");
+        let cap = crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
+        for p in 0..4 {
+            for i in 0..cap {
+                let idle = (p * cap + i) as u64 + 1;
+                park_at(&hosted, &format!("ch_{p}_{i:03}"), &format!("p{p}"), idle);
+            }
+        }
+        let mut expected = sorted_ids(&hosted);
+        assert_eq!(expected.len(), crate::gc::MAX_PARKED_AGENTS);
+        assert!(!dir.join("manager.log").exists());
+
+        park_at(&hosted, "ch_1_new", "p1", 10_000);
+
+        expected.retain(|id| id != "ch_1_000");
+        expected.push("ch_1_new".into());
+        expected.sort();
+        assert_eq!(sorted_ids(&hosted), expected);
+        assert!(!dir.join("agents/ch_1_000.json").exists());
+        assert!(dir.join("agents/ch_0_000.json").exists());
+        // Running the trim again changes nothing, and logs nothing.
+        hosted.trim_after_park("ch_1_new");
+        assert_eq!(sorted_ids(&hosted), expected);
+        let log = std::fs::read_to_string(dir.join("manager.log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("parked agent")).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines[0].contains("1 parked agent(s) over cap: ch_1_000"),
+            "{log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_park_and_the_following_exit_count_the_child_once() {
+        let (dir, hosted) = trim_home("exit");
+        let cap = crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
+        for i in 0..cap {
+            park_at(&hosted, &format!("ch_b{i:03}"), "p", 10 + i as u64);
+        }
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            let mut a = Agent::new("ch_a", "p", "r1", "a", "t", vec![], "/tmp".into());
+            a.residency = "warm".into();
+            a.activity = "idle".into();
+            a.generation = 1;
+            g.agents.insert("ch_a".into(), a);
+        }
+        hosted.park("ch_a", "retention").unwrap();
+        let after_park = sorted_ids(&hosted);
+        assert_eq!(after_park.len(), cap);
+        assert!(!after_park.contains(&"ch_b000".to_string()));
+        hosted.on_exit("ch_a", 1, Some(0));
+        assert_eq!(sorted_ids(&hosted), after_park);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_newest_records_by_idle_since_within_the_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-famulus-hosted-restart-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        let total = crate::gc::MAX_PARKED_AGENTS + 44;
+        let now = now_ms();
+        for i in 0..total {
+            let id = format!("ch_{i:04}");
+            let path = dir.join(format!("agents/{id}.json"));
+            let record = json!({
+                "child_id": id, "parent_session": format!("p{}", i % 8), "run_id": "r1",
+                "name": "a", "token": "t", "argv": [], "cwd": "/tmp", "env": {},
+                "residency": "parked", "activity": "idle", "driver": "parent",
+                "session_file": null, "pi_session_id": null, "cache_expires_at": null,
+                "last_text": "", "idle_since": now - 3_600_000 + i as u64,
+            });
+            std::fs::write(&path, record.to_string()).unwrap();
+            // The newest by `idle_since` has the oldest mtime.
+            let age = Duration::from_secs(60 + i as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        crate::gc::sweep_agents_disk_at(
+            &dir,
+            &hosted.all_ids(),
+            86_400_000,
+            crate::gc::MAX_PARKED_AGENTS,
+            now_ms(),
+        );
+        let mut left: Vec<String> = std::fs::read_dir(dir.join("agents"))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().unwrap();
+                name.strip_suffix(".json").map(str::to_string)
+            })
+            .collect();
+        left.sort();
+        let newest: Vec<String> = (44..total).map(|i| format!("ch_{i:04}")).collect();
+        assert_eq!(left.len(), newest.len());
+        assert_eq!(left, newest);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
