@@ -37,3 +37,18 @@ it("exposes peerApproval as a boolean toggle defaulting to false under extension
     default: "false",
   });
 });
+
+it("lists every retention key the daemon reads, with its default", () => {
+  const daemon = SETTINGS_SECTIONS.find((section) => section.id === "daemon")!;
+  const retention = Object.fromEntries(
+    daemon.specs.filter((spec) => spec.path[0].endsWith("Retention")).map((spec) => [spec.path[0], [spec.kind, spec.default]]),
+  );
+  expect(retention).toEqual({
+    goneSessionRetention: ["duration", "24h"],
+    emptySessionRetention: ["duration", "5m"],
+    parkedAgentRetention: ["duration", "24h"],
+    finishedAgentRetention: ["duration", "24h"],
+    subagentSessionRetention: ["duration", "60d"],
+    finishedTaskRetention: ["duration", "24h"],
+  });
+});
