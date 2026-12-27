@@ -1049,9 +1049,8 @@ pub(super) async fn send(
     let h = rt.state.lock().unwrap().incoming.replay.relay.clone()?;
     // A fingerprint is an identity selector, not a direct peer's mutable
     // display label. Resolve a verified pinned route before trying its link.
-    let by_fingerprint = query
-        .rsplit_once('@')
-        .is_some_and(|(_, selector)| manifest::fingerprint(selector));
+    let by_fingerprint =
+        super::split_id_label(query).is_some_and(|(_, selector)| manifest::fingerprint(selector));
     let direct = if by_fingerprint {
         None
     } else {

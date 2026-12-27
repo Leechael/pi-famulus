@@ -1098,3 +1098,100 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
     .await
     .unwrap();
 }
+
+/// A machine's name may hold `@`, and a session id cannot: over the relay, as
+/// locally, the machine qualification of one starts at the first `@`.
+#[tokio::test]
+async fn a_relay_target_qualified_by_a_machine_name_with_an_at_sign_resolves() {
+    use crate::relay::{
+        manifest::{Publisher, Row},
+        wire::Listed,
+    };
+    let mut fixture = Fixture::start().await;
+    let (odd, odd_member) = add_member(&mut fixture, "user@host");
+    let root = fixture.mesh.authority.root_spki().to_vec();
+    let member = odd_member.as_bytes().to_vec();
+    let state = fixture.temp.0.join("odd-publish");
+    std::fs::create_dir_all(&state).unwrap();
+    let manifest = Publisher {
+        state: &state,
+        root: &root,
+        device: &odd.device,
+        credential: &member,
+    }
+    .publish(
+        NOW,
+        NOW + 20_000,
+        vec![Row {
+            id: TARGET.into(),
+            harness: "pi".into(),
+            name: None,
+            cwd: None,
+            plaintext: None,
+            endpoint: None,
+        }],
+        None,
+    )
+    .unwrap();
+    let asking = fixture.temp.0.join("asking");
+    std::fs::create_dir_all(&asking).unwrap();
+    let mut directory = Directory::open(&root, &asking, vec![member.clone()]).unwrap();
+    directory
+        .refresh(
+            vec![Listed {
+                manifest: base64_encode(&manifest),
+                member: base64_encode(&member),
+                online: vec![TARGET.into()],
+            }],
+            NOW,
+        )
+        .unwrap();
+
+    let target = directory
+        .resolve(&format!("{TARGET}@user@host"), NOW)
+        .expect("the qualified id");
+
+    assert_eq!(target.session(), TARGET);
+    assert_eq!(target.device(), identity::fingerprint(odd.device.spki()));
+    assert!(directory.resolve(&format!("{TARGET}@host"), NOW).is_err());
+    fixture.stop().await;
+}
+
+/// `x@<fingerprint>` as the label of a direct link is a label, not a
+/// fingerprint: the relay leaves such a target to the link.
+#[tokio::test]
+async fn a_label_that_ends_like_a_fingerprint_is_left_to_its_link() {
+    let mut fixture = Fixture::start().await;
+    let (here, here_member) = add_member(&mut fixture, "asker");
+    let root = fixture.mesh.authority.root_spki().to_vec();
+    let (local, _plugin) = manager(&fixture.temp.0.join("asker-state"), SOURCE);
+    let label = format!("x@{}", "ab".repeat(32));
+    let (_link, _writer) = install_mesh(&local, &[21; 32], &root, &label, TARGET);
+    let running = attach(
+        &local,
+        Arc::new(Peer {
+            addr: fixture.addr,
+            pin: fixture.pin,
+            root: root.clone(),
+            device: Arc::new(here.device),
+            credential: here_member.as_bytes().to_vec(),
+            fixture_key: FIXTURE_KEY,
+            ohttp: None,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let relayed = send(
+        &local,
+        SOURCE,
+        &format!("{TARGET}@{label}"),
+        "body",
+        "bypass",
+    )
+    .await;
+
+    assert!(relayed.is_none(), "{relayed:?}");
+    running.stop().await;
+    fixture.stop().await;
+}

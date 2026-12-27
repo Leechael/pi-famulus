@@ -1923,7 +1923,7 @@ impl Drop for Forwarding<'_> {
 /// A qualified target's id and machine label. A session id has no `@`, so one
 /// ends at the first and the rest is the label, which may have its own; any
 /// other target splits at the last.
-fn split_id_label(to: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_id_label(to: &str) -> Option<(&str, &str)> {
     let (id, label) = to
         .split_once('@')
         .filter(|(id, _)| full_session_id(id))

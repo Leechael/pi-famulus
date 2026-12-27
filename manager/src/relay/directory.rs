@@ -150,7 +150,9 @@ impl Directory {
             let Some(doc) = manifest::strict_base64(&entry.manifest)
                 .ok()
                 .zip(manifest::strict_base64(&entry.member).ok())
-                .and_then(|(signed, member)| manifest::verify(&self.root, signed, member, now).ok())
+                .and_then(|(signed, member)| {
+                    manifest::verify(&self.root, signed, member, now).ok()
+                })
             else {
                 // A relay can omit any member already. Treat one invalid member
                 // as omitted rather than letting it invalidate every valid route.
@@ -230,7 +232,7 @@ impl Directory {
                     .get(device)
                     .is_some_and(|entry| entry.online.contains(session))
         };
-        let Some((session, selector)) = query.rsplit_once('@') else {
+        let Some((session, selector)) = crate::intercom::split_id_label(query) else {
             return self
                 .bare
                 .get(query)
@@ -279,7 +281,10 @@ impl Directory {
             .or_else(|| (!is_endpoint).then(|| self.cached.get(&device)).flatten())
             .ok_or(Invalid)?;
         let pin = self.sequences.get(&device).ok_or(Invalid)?;
-        let endpoint = entry.rows.iter().find(|row| row.id == session)
+        let endpoint = entry
+            .rows
+            .iter()
+            .find(|row| row.id == session)
             .and_then(|row| row.endpoint.clone())
             .filter(|ep| now < ep.expires_at_ms);
         if is_endpoint && endpoint.is_none() {
@@ -301,7 +306,11 @@ impl Directory {
             credential: pin.credential,
             expires: pin.expires,
             spki: entry.spki.clone(),
-            prekey: if is_endpoint { None } else { entry.prekey.clone() },
+            prekey: if is_endpoint {
+                None
+            } else {
+                entry.prekey.clone()
+            },
             endpoint,
         })
     }
@@ -344,8 +353,11 @@ impl Directory {
             .flat_map(|(device, e)| {
                 e.rows
                     .iter()
-                    .filter(move |row| row.endpoint.as_ref()
-                        .map_or_else(|| e.online.contains(&row.id), |ep| now < ep.expires_at_ms))
+                    .filter(move |row| {
+                        row.endpoint
+                            .as_ref()
+                            .map_or_else(|| e.online.contains(&row.id), |ep| now < ep.expires_at_ms)
+                    })
                     .map(|row| (device.clone(), e.name.clone(), row.clone()))
             })
             .collect()
@@ -354,11 +366,21 @@ impl Directory {
     pub(crate) fn still_pinned(&mut self, target: &Target, now: u64) -> bool {
         let now = self.observe(now);
         if let Some(ep) = target.endpoint() {
-            return target.belongs_to(&self.root) && now < ep.expires_at_ms
-                && self.sequences.get(target.device()).is_some_and(|pin| pin.credential == target.credential)
-                && self.visible.get(target.device()).is_some_and(|entry| entry.rows.iter().any(|row|
-                    row.endpoint.as_ref().is_some_and(|current|
-                        current.address == ep.address && current.machine == ep.machine && now < current.expires_at_ms)));
+            return target.belongs_to(&self.root)
+                && now < ep.expires_at_ms
+                && self
+                    .sequences
+                    .get(target.device())
+                    .is_some_and(|pin| pin.credential == target.credential)
+                && self.visible.get(target.device()).is_some_and(|entry| {
+                    entry.rows.iter().any(|row| {
+                        row.endpoint.as_ref().is_some_and(|current| {
+                            current.address == ep.address
+                                && current.machine == ep.machine
+                                && now < current.expires_at_ms
+                        })
+                    })
+                });
         }
         target.belongs_to(&self.root)
             && now < target.expires
@@ -381,7 +403,6 @@ impl Directory {
         manifest::member(&self.root, credential.to_vec(), now.max(self.seen_time))
             .is_ok_and(|member| identity::fingerprint(&member.spki) == device)
     }
-
 
     fn observe(&mut self, now: u64) -> u64 {
         self.seen_time = self.seen_time.max(now);
