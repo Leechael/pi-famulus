@@ -1820,7 +1820,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           rec.transcript = c.restored.transcript;
           rec.tool_calls = c.restored.toolCalls;
         }
-        writeAgentChildRecord(home, rec);
+        // `run` is in this registry: launched, adopted or recovered here.
+        writeAgentChildRecord(home, rec, { owned: true });
         workIndex.upsert({
           id: c.childId,
           kind: "agent",

@@ -31,7 +31,7 @@ function record(childId: string, extra: Partial<AgentChildRecord> = {}): AgentCh
 const transcriptOf = (childId: string) => transcriptPath(home, SESSION, childId);
 
 function write(childId: string, extra: Partial<AgentChildRecord> = {}): void {
-  writeAgentChildRecord(home, record(childId, extra));
+  writeAgentChildRecord(home, record(childId, extra), { owned: true });
   appendFileSync(transcriptOf(childId), "{}\n");
 }
 
@@ -61,7 +61,7 @@ function deps(overrides: Partial<TrimDeps> = {}): TrimDeps {
 }
 
 describe("trimming this session's finished records", () => {
-  it("stamps every record with the writing process", () => {
+  it("stamps a record its writer owns with the writing process", () => {
     write("ch_stamp", { writer_pid: 1 });
     expect(JSON.parse(readFileSync(agentRecordPath(home, SESSION, "ch_stamp"), "utf8")).writer_pid).toBe(process.pid);
   });

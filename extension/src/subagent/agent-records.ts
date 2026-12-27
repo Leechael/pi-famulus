@@ -116,16 +116,21 @@ export function agentRecordPath(home: string, sessionId: string, childId: string
   return join(agentRecordsDir(home, sessionId), `${childId}.json`);
 }
 
-/** Write one child record atomically (mkdir + same-directory temp file + rename). */
-export function writeAgentChildRecord(home: string, record: AgentChildRecord): void {
+/**
+ * Write one child record atomically (mkdir + same-directory temp file + rename).
+ * `owned` says this instance holds the child's run, which alone puts this
+ * process's stamp on the record; any other rewrite keeps what is on disk.
+ */
+export function writeAgentChildRecord(home: string, record: AgentChildRecord, { owned = false }: { owned?: boolean } = {}): void {
   const dir = agentRecordsDir(home, record.session_id);
   mkdirSync(dir, { recursive: true });
   const path = agentRecordPath(home, record.session_id, record.child_id);
-  let next: AgentChildRecord = { ...record, writer_pid: process.pid };
+  let next: AgentChildRecord = owned ? { ...record, writer_pid: process.pid } : record;
   try {
     const prev = parseRecord(readFileSync(path, "utf8"));
     if (record.wake_due !== false && prev?.wake_due === true) next = { ...next, wake_due: true };
     if (record.session_file === undefined && prev?.session_file) next = { ...next, session_file: prev.session_file };
+    if (!owned && prev) next = { ...next, writer_pid: prev.writer_pid };
     if (record.reconcile_error === undefined && prev?.reconcile_error) {
       next = {
         ...next,

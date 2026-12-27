@@ -44,7 +44,7 @@ function seedOld(sessionId: string, childId: string): void {
   writeAgentChildRecord(home, {
     v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name: childId, agent: "worker",
     status: "completed", started_at: Date.now() - 2000, ended_at: Date.now() - 1000,
-  });
+  }, { owned: true });
 }
 
 const present = (sessionId: string, childId: string) => existsSync(agentRecordPath(home, sessionId, childId));
