@@ -792,13 +792,21 @@ async fn resolve_to(rt: &Shared, to: &str) -> Result<String, String> {
         Ok(id.into())
     }
 }
-/// Match an exact ID, or an exact name for non-plaintext sessions.
+/// The one row `to` names. A session id, qualified by a machine or not, names
+/// that session or none, as it does for a send; anything else matches an ID,
+/// or an exact name for non-plaintext sessions.
 fn find_row<'a>(rows: &'a [Value], to: &str) -> Result<&'a Value, String> {
+    let (id, machine) = match super::split_id_label(to) {
+        Some((id, machine)) if super::full_session_id(id) => (id, Some(machine)),
+        _ => (to, None),
+    };
+    let exact = super::full_session_id(id);
     let matches: Vec<_> = rows
         .iter()
         .filter(|row| {
-            str_field(row, "id") == to
-                || (!super::plaintext_target(row) && str_field(row, "name") == to)
+            (str_field(row, "id") == id
+                && machine.is_none_or(|machine| str_field(row, "machine_id") == machine))
+                || (!exact && !super::plaintext_target(row) && str_field(row, "name") == to)
         })
         .collect();
     match matches.as_slice() {

@@ -863,6 +863,49 @@ fn session_status_reports_the_process_not_the_registry_status() {
         .any(|row| row["id"] == "pi/alive-session"));
 }
 
+/// Over MCP too, a session id names that session or none: a display name
+/// that equals or contains it never stands in.
+#[test]
+fn mcp_tools_never_match_a_session_id_against_names() {
+    let (fixture, address) = start();
+    let pid = std::process::id();
+    let _source = manager_pi(&fixture, "source", pid, json!({"name":"source"}));
+    let _equal = manager_pi(&fixture, "equal", pid, json!({"name":"pi/nope"}));
+    let _within = manager_pi(&fixture, "within", pid, json!({"name":"was pi/gone"}));
+    let _qualified = manager_pi(&fixture, "qualified", pid, json!({"name":"pi/nope@host"}));
+    let _elsewhere = manager_pi(
+        &fixture,
+        "far",
+        pid,
+        json!({"name":"far-name","machine_id":"user@host"}),
+    );
+
+    for id in ["pi/nope", "pi/gone", "pi/nope@host", "pi/far@host"] {
+        let text = session_status(address, id).unwrap_err();
+        assert!(text.contains("unknown session"), "{id}: {text}");
+        let text = call(address, "stop_session", json!({ "session": id })).unwrap_err();
+        assert!(text.contains("not started by this daemon"), "{id}: {text}");
+        for (tool, arguments) in [
+            ("send", json!({"from":"pi/source","to":id,"message":"x"})),
+            ("notify_when_idle", json!({"from":"pi/source","to":id})),
+            ("name_session", json!({"session":id,"name":"renamed"})),
+        ] {
+            let text = call(address, tool, arguments).unwrap_err();
+            assert!(text.contains("unknown"), "{tool} {id}: {text}");
+        }
+    }
+    for (asked, id) in [
+        ("far-name", "pi/far"),
+        ("pi/far", "pi/far"),
+        ("pi/far@user@host", "pi/far"),
+        ("pi/equal", "pi/equal"),
+        ("source", "pi/source"),
+    ] {
+        let status = session_status(address, asked).unwrap();
+        assert_eq!(status["id"], id, "{asked}: {status}");
+    }
+}
+
 /// The MCP fixture with the stub Herdr as its only Herdr. The stub answers
 /// every `workspace.create` / `tab.create` with pane `pane-new`, which it
 /// lists as hosting the pi session `pi-created`.
