@@ -1727,7 +1727,8 @@ fn spawn_session_gc(state: &Shared) {
             *migration = found;
         }
         run_task_gc(&state2, task_retention).await;
-        run_agent_gc(&state2, agent_retention, subagent_session_retention).await;
+        // No archive sweep yet: a live pi may not have said what it has open.
+        run_agent_gc(&state2, agent_retention, None).await;
         let every = Duration::from_millis(crate::gc::interval_ms(
             retention
                 .min(task_retention)
@@ -1749,7 +1750,7 @@ fn spawn_session_gc(state: &Shared) {
             )
             .await;
             run_task_gc(&state2, task_retention).await;
-            run_agent_gc(&state2, agent_retention, subagent_session_retention).await;
+            run_agent_gc(&state2, agent_retention, Some(subagent_session_retention)).await;
         }
     });
 }
@@ -2089,7 +2090,7 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
 async fn run_agent_gc(
     state: &Shared,
     parked_retention_ms: u64,
-    subagent_session_retention_ms: u64,
+    subagent_session_retention_ms: Option<u64>,
 ) {
     // Everything below unlinks files: none of it under the state lock.
     let (home, hosted, hold_idle) = {
@@ -2123,13 +2124,12 @@ async fn run_agent_gc(
         ids.dedup();
         // Not during the post-upgrade grace: the pis that have these
         // files open have not said so yet.
-        let cold = if hold_idle {
-            Vec::new()
-        } else {
-            crate::gc::scan_subagent_sessions(&home_sweep, subagent_session_retention_ms)
-        };
+        let archive_retention = subagent_session_retention_ms.filter(|_| !hold_idle);
+        let cold = archive_retention
+            .map(|ms| crate::gc::scan_subagent_sessions(&home_sweep, ms))
+            .unwrap_or_default();
         let cold_sessions =
-            match hosted.commit_archive_removals(&cold, subagent_session_retention_ms) {
+            match hosted.commit_archive_removals(&cold, archive_retention.unwrap_or_default()) {
                 Ok(removed) => removed,
                 Err(e) => {
                     lifecycle::log_line(
@@ -6825,7 +6825,7 @@ mod tests {
             false,
         )));
         let day = 86_400_000;
-        run_agent_gc(&state, day, 0).await;
+        run_agent_gc(&state, day, Some(0)).await;
         assert!(parked.exists(), "resumable child lost its session");
         assert!(!orphan.exists());
         let _ = std::fs::remove_dir_all(&home);
@@ -6894,7 +6894,7 @@ mod tests {
         }
         let state = daemon_over(&home);
         let day = 86_400_000;
-        run_agent_gc(&state, day, 60 * day).await;
+        run_agent_gc(&state, day, Some(60 * day)).await;
         let left = record_ids(&home);
         let mut loaded: Vec<String> = state.lock().unwrap().hosted.all_ids().into_iter().collect();
         loaded.sort();
@@ -7008,7 +7008,7 @@ mod tests {
 
     async fn agent_gc(state: &Shared, archive_retention_ms: u64) {
         let day = 86_400_000;
-        run_agent_gc(state, day, archive_retention_ms).await;
+        run_agent_gc(state, day, Some(archive_retention_ms)).await;
     }
 
     #[tokio::test]

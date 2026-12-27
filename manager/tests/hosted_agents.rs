@@ -651,3 +651,42 @@ fn a_child_that_replied_is_not_started_empty_after_a_restart() {
     assert_eq!(reply["ok"], json!(false), "{reply}");
     assert_eq!(started_with(&log).len(), 1);
 }
+
+/// At start no client has had time to say what it has open, so the first
+/// archive sweep is the first tick's.
+#[test]
+fn a_cold_start_deletes_no_archive_before_the_first_tick() {
+    let home = Home::new("hosted-cold-archive");
+    fs::write(
+        home.path.join("config.json"),
+        r#"{"subagentSessionRetention":"2s"}"#,
+    )
+    .unwrap();
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    let [open, unused] = ["2026_ch_0c01d000.jsonl", "2026_ch_0c01d001.jsonl"].map(|name| {
+        let file = archive.join(name);
+        fs::write(&file, "{}\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+            .unwrap();
+        file
+    });
+    let _daemon = home.start_daemon();
+    // The startup sweeps are over once the first tick is armed.
+    home.wait_timer("gc", 10_000);
+    assert!(open.exists() && unused.exists(), "deleted at startup");
+    let mut pi = home.connect();
+    pi.request_ok(json!({
+        "type": "hello", "client_kind": "extension", "session_id": "sess-cold",
+        "pi_pid": std::process::id(), "session_file": open,
+        "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+    }));
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+    assert!(open.exists());
+    assert!(!unused.exists(), "no sweep on the first tick");
+}
