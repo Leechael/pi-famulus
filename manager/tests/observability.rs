@@ -2511,11 +2511,13 @@ fn g1d_spawn_starts_a_child_on_its_archived_session() {
     let _d = home.start_daemon();
     let mut c = home.connect();
     c.hello_ext("sess-g1d");
+    // Where the file was before it was moved.
+    let legacy = home.path.join("pi/sessions/t_ch_0000000a.jsonl");
     let seen = home.path.join("argv-seen");
     let script = format!("printf '%s\\n' \"$@\" > '{}'", seen.display());
     let reply = c.request(json!({
         "type": "agent_spawn", "child_id": "ch_0000000a", "run_id": "r1", "name": "w",
-        "argv": ["/bin/sh", "-c", script, "pi", "--session-id", "ch_0000000a", "--name", "n"],
+        "argv": ["/bin/sh", "-c", script, "pi", "--session", legacy, "--name", "n"],
         "cwd": "/tmp", "env": task_env(),
     }));
     assert_eq!(reply["ok"], json!(false), "the stand-in never answers");

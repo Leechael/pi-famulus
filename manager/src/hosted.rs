@@ -46,6 +46,8 @@ struct Inner {
     /// The session file each connected pi session named in its Hello. Session
     /// migration leaves these alone.
     open_files: HashMap<u64, PathBuf>,
+    /// The pi session of each connected extension.
+    connected: HashMap<u64, String>,
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
     claims: claims::Claims,
@@ -141,6 +143,7 @@ impl Hosted {
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
                 open_files: HashMap::new(),
+                connected: HashMap::new(),
                 parent_close: HashMap::new(),
             })),
             notices,
@@ -482,8 +485,15 @@ impl Hosted {
         if argv.is_empty() || argv.iter().any(|a| a.is_empty()) {
             return Err(ProtoError::new(E_BAD_REQUEST, "agent argv is empty"));
         }
-        {
-            let g = self.inner.lock().unwrap();
+        let token = fresh_token();
+        env.insert("PI_FAMULUS_CHILD_ID".into(), child_id.to_string());
+        env.insert("PI_FAMULUS_CHILD_TOKEN".into(), token.clone());
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
+        // One hold of the lock from the checks to the starting mark: nothing
+        // is changed by a refused spawn, and no sweep or migration can move
+        // the session file chosen here.
+        let (argv, generation) = {
+            let mut g = self.inner.lock().unwrap();
             if let Some(agent) = g.agents.get(child_id) {
                 if agent.parent_session_claimed_externally() {
                     return Err(ProtoError::new(
@@ -494,6 +504,15 @@ impl Hosted {
                         ),
                     ));
                 }
+            }
+            let record = record_of(&g, child_id);
+            if record.as_ref().is_some_and(|(run, _)| run != run_id) {
+                return Err(ProtoError::new(
+                    E_FORBIDDEN,
+                    format!("child {child_id} belongs to another run"),
+                ));
+            }
+            if let Some(agent) = g.agents.get(child_id) {
                 if agent.residency == "warm" {
                     if agent.parent_session != parent_session {
                         return Err(ProtoError::new(
@@ -507,17 +526,16 @@ impl Hosted {
                     return Ok(agent.public_json());
                 }
             }
-        }
-        let token = fresh_token();
-        env.insert("PI_FAMULUS_CHILD_ID".into(), child_id.to_string());
-        env.insert("PI_FAMULUS_CHILD_TOKEN".into(), token.clone());
-        env.insert(
-            "PI_FAMULUS_HOME".into(),
-            self.inner.lock().unwrap().home.display().to_string(),
-        );
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
-        let generation = {
-            let mut g = self.inner.lock().unwrap();
+            env.insert("PI_FAMULUS_HOME".into(), g.home.display().to_string());
+            // Only this process is started on the result; the stored argv
+            // stays as sent.
+            let start_argv = session_migration::session_argv(
+                argv.clone(),
+                &cwd,
+                &session_migration::archive_dir(&g.home),
+                record.as_ref().and_then(|(_, file)| file.as_deref()),
+            )
+            .map_err(|e| ProtoError::new(E_BAD_REQUEST, e))?;
             let generation = g
                 .agents
                 .get(child_id)
@@ -538,7 +556,7 @@ impl Hosted {
             agent.run_id = run_id.to_string();
             agent.name = name.to_string();
             agent.token = token;
-            agent.argv = argv.clone();
+            agent.argv = argv;
             agent.cwd = cwd.clone();
             agent.env = env.clone();
             agent.residency = "warm".into();
@@ -547,16 +565,7 @@ impl Hosted {
             agent.stdin = Some(stdin_tx);
             agent.park_scheduled = false;
             agent.idle_since = None;
-            generation
-        };
-        // After the agent is marked starting: migration moves no file of a
-        // live agent, so what the archive holds now cannot change under us.
-        // Only this process is started on the result; the stored argv stays as
-        // sent.
-        let argv = {
-            let home = self.inner.lock().unwrap().home.clone();
-            let archive = session_migration::archive_dir(&home);
-            session_migration::normalize_argv(argv, &cwd, &archive)
+            (start_argv, generation)
         };
         let proc = spawn_rpc(&argv, &cwd, &env).await.map_err(|e| {
             self.mark_failed(child_id, &e.to_string());
@@ -751,6 +760,12 @@ impl Hosted {
         }
     }
 
+    /// An extension of pi session `session_id` is on `conn_id`.
+    pub fn session_connected(&self, conn_id: u64, session_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.connected.insert(conn_id, session_id.to_string());
+    }
+
     /// A connected pi session has `session_file` open.
     pub fn session_opened(&self, conn_id: u64, session_file: &str) {
         self.open_session(conn_id, session_file, None);
@@ -761,6 +776,7 @@ impl Hosted {
         {
             let mut g = self.inner.lock().unwrap();
             g.open_files.remove(&conn_id);
+            g.connected.remove(&conn_id);
             let home = g.home.clone();
             for agent in g.agents.values_mut() {
                 agent.watchers.remove(&conn_id);
@@ -1635,6 +1651,17 @@ fn trim_parked(
 /// claimed set is the only copy of it.
 fn evictable(a: &Agent, claims_durable: bool) -> bool {
     !a.protected_from_gc() && (claims_durable || !a.claimed)
+}
+
+/// The run and session file of the daemon's control record of `child_id`,
+/// loaded or not.
+fn record_of(g: &Inner, child_id: &str) -> Option<(String, Option<String>)> {
+    if let Some(a) = g.agents.get(child_id) {
+        return Some((a.run_id.clone(), a.session_file.clone()));
+    }
+    let path = g.home.join("agents").join(format!("{child_id}.json"));
+    let disk: DiskAgent = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    Some((disk.run_id, disk.session_file))
 }
 
 /// The child whose record names `file`, however either spells it.

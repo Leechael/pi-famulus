@@ -13,6 +13,9 @@ import json, sys, os
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+if os.environ.get("ARGV_LOG"):
+    with open(os.environ["ARGV_LOG"], "a") as log:
+        log.write(json.dumps(sys.argv[1:]) + "\n")
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -447,4 +450,139 @@ fn a_session_file_a_connected_pi_reported_outlives_the_archive_retention() {
     assert!(gone.is_some(), "disconnect was never recorded");
     tick();
     assert!(!file.exists(), "expired and no longer open");
+}
+
+/// `agent_spawn` of the fake pi with `flags` after the script. The second
+/// value is the file it appends its argv to each time it starts.
+fn spawn_with(
+    home: &Home,
+    conn: &mut Conn,
+    child_id: &str,
+    run_id: &str,
+    flags: &[&str],
+) -> (Value, std::path::PathBuf) {
+    let script = home.path.join("fake-pi.py");
+    fs::write(&script, FAKE_PI).unwrap();
+    let log = home.path.join(format!("{child_id}.argv"));
+    let mut env = task_env();
+    env["ARGV_LOG"] = json!(log);
+    env["FAKE_SESSION_FILE"] = json!(home.path.join(format!("{child_id}.jsonl")));
+    let mut argv = vec!["python3".to_string(), script.display().to_string()];
+    argv.extend(flags.iter().map(|f| f.to_string()));
+    let reply = conn.request(json!({
+        "type": "agent_spawn", "child_id": child_id, "run_id": run_id,
+        "name": "worker", "argv": argv, "cwd": "/tmp", "env": env,
+    }));
+    (reply, log)
+}
+
+fn started_with(log: &std::path::Path) -> Vec<Vec<String>> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_spawn_naming_a_session_file_that_is_nowhere_starts_nothing() {
+    let home = Home::new("hosted-no-session");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-no-file");
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    // The same child id, another file: never a substitute.
+    fs::write(archive.join("2026-02-02_ch_00000a11.jsonl"), "{}\n").unwrap();
+    let missing = home.path.join("old/2026-01-01_ch_00000a11.jsonl");
+    let missing = missing.to_str().unwrap();
+
+    let (reply, log) = spawn_with(
+        &home,
+        &mut conn,
+        "ch_00000a11",
+        "r",
+        &["--session", missing],
+    );
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(missing)),
+        "{reply}"
+    );
+    assert!(started_with(&log).is_empty());
+}
+
+#[test]
+fn a_launch_is_started_as_sent_whatever_the_archive_holds() {
+    let home = Home::new("hosted-launch");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-launch");
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    // Another run's conversation under the same 32-bit id.
+    fs::write(archive.join("2026-02-02_ch_00000b22.jsonl"), "{}\n").unwrap();
+    // The extension writes its record before the daemon hears of the child.
+    let records = home.path.join("sessions/sess-launch/agents");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(
+        records.join("ch_00000b22.json"),
+        json!({"child_id": "ch_00000b22", "status": "pending"}).to_string(),
+    )
+    .unwrap();
+    let dir = archive.to_str().unwrap();
+    for (child, flags) in [
+        ("ch_00000b22", vec!["--session-id", "ch_00000b22"]),
+        (
+            "ch_00000b33",
+            vec!["--session-dir", dir, "--session-id", "ch_00000b22"],
+        ),
+    ] {
+        let (reply, log) = spawn_with(&home, &mut conn, child, "r", &flags);
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(started_with(&log), [flags]);
+    }
+}
+
+#[test]
+fn a_spawn_for_another_run_of_a_known_child_is_refused_and_changes_nothing() {
+    let home = Home::new("hosted-run");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-run");
+    let (reply, log) = spawn_with(&home, &mut conn, "ch_00000c33", "run_one", &[]);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let session = home.path.join("ch_00000c33.jsonl");
+    fs::write(&session, "{}\n").unwrap();
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000c33"}));
+    let record = || -> Value {
+        serde_json::from_slice(&fs::read(home.path.join("agents/ch_00000c33.json")).unwrap())
+            .unwrap()
+    };
+    let before = record();
+
+    let mut other = home.connect();
+    other.hello_ext("sess-other");
+    let (reply, _) = spawn_with(&home, &mut other, "ch_00000c33", "run_two", &[]);
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert_eq!(record(), before);
+    assert_eq!(started_with(&log).len(), 1);
+
+    // The same run resumes the record's file, by path, whatever it asks for.
+    let flags = ["--session-dir", "/elsewhere", "--session-id", "ch_00000c33"];
+    let (reply, _) = spawn_with(&home, &mut conn, "ch_00000c33", "run_one", &flags);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(
+        started_with(&log)[1],
+        ["--session", session.to_str().unwrap()]
+    );
+
+    // With the file gone it does not start blank.
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_00000c33"}));
+    fs::remove_file(&session).unwrap();
+    let (reply, _) = spawn_with(&home, &mut conn, "ch_00000c33", "run_one", &flags);
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert_eq!(started_with(&log).len(), 2);
 }

@@ -1335,6 +1335,10 @@ fn register_conn(
                 .lookup(session_id.as_deref(), info.session_file.as_deref())
         })
         .flatten();
+    if kind == ClientKind::Extension && info.role != ConnRole::Child {
+        st.hosted
+            .session_connected(conn_id, session_id.as_deref().unwrap_or(""));
+    }
     if let Some(file) = info.session_file.as_deref() {
         let claimant = (info.role == ConnRole::Parent).then(|| session_id.as_deref().unwrap_or(""));
         st.hosted.open_session(conn_id, file, claimant);

@@ -44,60 +44,89 @@ pub fn archive_dir(home: &Path) -> PathBuf {
     home.join("agents").join("sessions")
 }
 
-/// The newest archived session file of child `id` (`<timestamp>_<id>.jsonl`).
-fn archived_file(archive: &Path, id: &str) -> Option<PathBuf> {
-    let suffix = format!("_{id}.jsonl");
-    fs::read_dir(archive)
-        .ok()?
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().ends_with(&suffix))
-        .map(|e| e.path())
-        .max_by_key(|p| modified_ms(p))
+/// One of pi's session flags in argv: where it sits and what it names.
+struct Flag {
+    at: usize,
+    len: usize,
+    name: &'static str,
+    value: String,
 }
 
-/// Start a child on its archived session by naming the file. By id, pi would
-/// also match the directory recorded in the file and, spawned elsewhere, start
-/// an empty session.
-///
-/// `--session-id X` becomes `--session <file>` and `--session-dir` goes, when
-/// the archive holds X. `--session <path>` that is gone follows the file there.
-/// Anything else, a new child included, is left as sent. `cwd` resolves a
-/// relative path.
-pub fn normalize_argv(mut argv: Vec<String>, cwd: &str, archive: &Path) -> Vec<String> {
-    let value_of = |flag: &str, argv: &[String]| {
-        argv.iter()
-            .position(|a| a == flag)
-            .filter(|i| i + 1 < argv.len())
-            .map(|i| i + 1)
-    };
-    let drop_flag = |flag: &str, argv: &mut Vec<String>| {
-        if let Some(at) = value_of(flag, argv) {
-            argv.drain(at - 1..=at);
+/// `--session`, `--session-id` and `--session-dir`, as `--flag value` or
+/// `--flag=value`, up to a `--` terminator.
+fn session_flags(argv: &[String]) -> Vec<Flag> {
+    let mut found = Vec::new();
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let mut at = 0;
+    while at < end {
+        let mut len = 1;
+        for name in ["--session", "--session-id", "--session-dir"] {
+            let value = if argv[at] == name {
+                len = 2;
+                argv[..end].get(at + 1).cloned()
+            } else {
+                argv[at]
+                    .strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(str::to_string)
+            };
+            if let Some(value) = value {
+                found.push(Flag {
+                    at,
+                    len,
+                    name,
+                    value,
+                });
+                break;
+            }
         }
-    };
-    if let Some(at) = value_of("--session", &argv) {
-        let path = Path::new(cwd).join(&argv[at]);
-        if path.exists() {
-            return argv;
-        }
-        let moved = path
-            .file_name()
-            .map(|name| archive.join(name))
-            .filter(|m| m.exists())
-            .or_else(|| archived_file(archive, child_id_of(&path)?));
-        if let Some(moved) = moved {
-            argv[at] = moved.to_string_lossy().into_owned();
-            drop_flag("--session-dir", &mut argv);
-            drop_flag("--session-id", &mut argv);
-        }
-    } else if let Some(at) = value_of("--session-id", &argv) {
-        if let Some(file) = archived_file(archive, &argv[at]) {
-            let file = file.to_string_lossy().into_owned();
-            argv.splice(at - 1..=at, ["--session".to_string(), file]);
-            drop_flag("--session-dir", &mut argv);
-        }
+        at += len;
     }
-    argv
+    found
+}
+
+/// The argv to start a child with. `recorded` is the session file in the
+/// daemon's record of the child: it, else an explicit `--session`, must be
+/// opened, at its own path or under the same base name in the archive, or the
+/// spawn fails; a start without it would be an empty conversation. With
+/// neither, this is a launch and argv stays as sent. A file is never chosen by
+/// child id: ids are unique only in memory. `cwd` resolves a relative path.
+pub fn session_argv(
+    mut argv: Vec<String>,
+    cwd: &str,
+    archive: &Path,
+    recorded: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let flags = session_flags(&argv);
+    let explicit = flags.iter().find(|f| f.name == "--session");
+    let Some(wanted) = recorded.or(explicit.map(|f| f.value.as_str())) else {
+        return Ok(argv);
+    };
+    let path = Path::new(cwd).join(wanted);
+    let file = if path.exists() {
+        if recorded.is_none() {
+            return Ok(argv);
+        }
+        wanted.to_string()
+    } else {
+        path.file_name()
+            .map(|name| archive.join(name))
+            .filter(|moved| moved.exists())
+            .ok_or_else(|| {
+                format!("session file {wanted} is gone and not in the archive; not starting an empty session")
+            })?
+            .to_string_lossy()
+            .into_owned()
+    };
+    let at = flags
+        .first()
+        .map(|f| f.at)
+        .unwrap_or_else(|| argv.iter().position(|a| a == "--").unwrap_or(argv.len()));
+    for flag in flags.iter().rev() {
+        argv.drain(flag.at..(flag.at + flag.len).min(argv.len()));
+    }
+    argv.splice(at..at, ["--session".to_string(), file]);
+    Ok(argv)
 }
 
 /// What one pass did, by child id.
@@ -323,6 +352,16 @@ impl Hosted {
         }
         if g.claims.holds(file) || g.agents.values().any(|a| owns(a) && a.claimed) {
             return Outcome::Skipped { retry: false };
+        }
+        // A connected extension that writes no `owner.json` is an old one, and
+        // resumes its children by `--session-id` alone.
+        let resumed_by_id = g.connected.values().any(|sid| {
+            let dir = g.home.join("sessions").join(sid);
+            !dir.join("owner.json").exists()
+                && dir.join("agents").join(format!("{id}.json")).exists()
+        });
+        if resumed_by_id {
+            return Outcome::Skipped { retry: true };
         }
         // The agent has moved on to another file: this one is not current.
         let current = g.agents.get(id).and_then(|a| a.session_file.as_deref());
@@ -696,71 +735,97 @@ mod tests {
     }
 
     #[test]
-    fn argv_opens_an_archived_session_by_path() {
+    fn a_session_is_opened_by_path_or_not_at_all() {
         let home = temp("argv");
         let archive = archive_dir(&home);
         fs::create_dir_all(&archive).unwrap();
-        let moved = archive.join("2026-01-01_ch_0000000a.jsonl");
-        fs::write(&moved, "{}").unwrap();
-        let moved = moved.to_str().unwrap();
-        let dir = archive.to_str().unwrap();
-        let gone = home.join("old/2026-01-01_ch_0000000a.jsonl");
-        let gone = gone.to_str().unwrap();
-        let run = |parts: &[&str]| normalize_argv(argv(parts), "/w", &archive);
-
-        // `--session-dir` alone would filter by the directory in the file
-        // header, so the file is named outright.
-        let by_path = argv(&["pi", "--mode", "rpc", "--session", moved, "--name", "n"]);
-        for incoming in [
-            vec![
-                "pi",
-                "--mode",
-                "rpc",
-                "--session-id",
-                "ch_0000000a",
-                "--name",
-                "n",
-            ],
-            vec![
-                "pi",
-                "--mode",
-                "rpc",
-                "--session-dir",
-                dir,
-                "--session-id",
-                "ch_0000000a",
-                "--name",
-                "n",
-            ],
-            vec![
-                "pi",
-                "--mode",
-                "rpc",
-                "--session-id",
-                "ch_0000000a",
-                "--name",
-                "n",
-                "--session-dir",
-                "/elsewhere",
-            ],
-            vec!["pi", "--mode", "rpc", "--session", gone, "--name", "n"],
-        ] {
-            assert_eq!(run(&incoming), by_path, "{incoming:?}");
-        }
-        // Nothing archived for the child: as sent.
-        for parts in [
-            vec!["pi", "--session-dir", dir, "--session-id", "ch_0000000b"],
-            vec!["pi", "--session", "/nowhere/2026_ch_0000000b.jsonl"],
-        ] {
-            assert_eq!(run(&parts), argv(&parts));
-        }
-        // A path that still exists is left alone.
         fs::create_dir_all(home.join("old")).unwrap();
-        fs::write(gone, "{}").unwrap();
+        let path = |p: PathBuf| p.to_string_lossy().into_owned();
+        let moved = path(archive.join("2026-01-01_ch_0000000a.jsonl"));
+        fs::write(&moved, "{}").unwrap();
+        let gone = path(home.join("old/2026-01-01_ch_0000000a.jsonl"));
+        let nowhere = path(home.join("old/2025-01-01_ch_0000000a.jsonl"));
+        let here = path(home.join("old/here.jsonl"));
+        fs::write(&here, "{}").unwrap();
+        let run = |parts: &[&str], recorded: Option<&str>| {
+            session_argv(argv(parts), "/w", &archive, recorded)
+        };
+        let as_sent = |parts: &[&str]| assert_eq!(run(parts, None), Ok(argv(parts)));
+
+        // A launch, whatever the archive holds under the id.
+        as_sent(&["pi", "--session-dir", "/d", "--session-id", "ch_0000000a"]);
+        as_sent(&["pi", "--session-id=ch_0000000a"]);
+        as_sent(&["pi", "--session", &here, "--name", "n"]);
+        // What follows `--` is not a flag.
+        as_sent(&["pi", "--", "--session", &nowhere]);
+
+        let by_path = argv(&["pi", "--session", &moved, "--name", "n"]);
+        for parts in [
+            &["pi", "--session", &gone, "--name", "n"][..],
+            &["pi", &format!("--session={gone}"), "--name", "n"],
+        ] {
+            assert_eq!(run(parts, None), Ok(by_path.clone()), "{parts:?}");
+        }
+        for parts in [
+            &["pi", "--session", &nowhere][..],
+            &["pi", &format!("--session={nowhere}")],
+        ] {
+            assert!(run(parts, None).is_err(), "{parts:?}");
+        }
+
+        // The record's file wins over what the request names.
+        let by_id = [
+            "pi",
+            "--session-dir=/d",
+            "--session-id",
+            "ch_0000000a",
+            "--name",
+            "n",
+        ];
+        assert_eq!(run(&by_id, Some(&gone)), Ok(by_path));
         assert_eq!(
-            run(&["pi", "--session", gone]),
-            argv(&["pi", "--session", gone])
+            run(&["pi", "--session", &moved], Some(&here)),
+            Ok(argv(&["pi", "--session", &here]))
         );
+        assert_eq!(
+            run(&["pi", "--", "--session-id", "x"], Some(&here)),
+            Ok(argv(&["pi", "--session", &here, "--", "--session-id", "x"]))
+        );
+        assert!(run(&by_id, Some(&nowhere)).is_err());
         let _ = fs::remove_dir_all(&home);
+    }
+
+    /// An extension without `owner.json` resumes by `--session-id` alone and
+    /// would find nothing once the file had moved.
+    #[test]
+    fn a_connected_old_extensions_children_keep_their_files() {
+        let legacy = Legacy::new("old-extension");
+        let mine = legacy.file("--w-a--", "2026-01-01_ch_0000000a.jsonl");
+        let other = legacy.child("ch_0000000b");
+        let session = legacy.home.join("sessions/s1");
+        fs::create_dir_all(session.join("agents")).unwrap();
+        fs::write(session.join("agents/ch_0000000a.json"), "{}").unwrap();
+        let hosted = legacy.load();
+        hosted.session_connected(7, "s1");
+        let mut migration = Migration::discover(&legacy.home);
+
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000b"]);
+        legacy.assert_moved(&other);
+        legacy.assert_untouched(&mine);
+        assert!(!migration.done);
+
+        fs::write(session.join("owner.json"), "{}").unwrap();
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000a"]);
+        legacy.assert_moved(&mine);
+
+        let later = legacy.file("--w-a--", "2026-01-02_ch_0000000c.jsonl");
+        fs::remove_file(session.join("owner.json")).unwrap();
+        fs::write(session.join("agents/ch_0000000c.json"), "{}").unwrap();
+        let mut migration = Migration::discover(&legacy.home);
+        migration.dirs = vec![legacy.root.join("--w-a--")];
+        assert!(pass(&mut migration, &hosted).moved.is_empty());
+        hosted.drop_conn(7);
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000c"]);
+        legacy.assert_moved(&later);
     }
 }
