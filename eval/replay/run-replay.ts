@@ -68,8 +68,9 @@ for (const a of as) {
 const ended = as.length > 0 && as.at(-1)!.toolCalls.length === 0;
 const guardTrips = items.filter((i) => i.kind === "toolResult" && /pi-famulus ended this run/.test(i.text)).length;
 const settled = as.length < MAX_TURNS && Date.now() - t0 <= CAP_MS + 10_000;
-const wait = firstWait(as.map((a) => ({ toolCalls: a.toolCalls.map((c) => ({ name: c.name, args: c.args as Record<string, unknown> })) })));
-const row = { label, model, upto: Number(upto), guard, decision: decisionAtTurnZero(as.map((a) => ({ toolCalls: a.toolCalls.map((c) => ({ name: c.name, args: c.args as Record<string, unknown> })) }))), wait, extension: EXTENSION_DIR, turns: as.length, idleTurns: idle, maxStreak, endedWithReply: ended, guardTrips, settled, error,
+const classifyOpts = { defaultPersistent: process.env.REPLAY_DEFAULT_PERSISTENT !== "0" };
+const wait = firstWait(as.map((a) => ({ toolCalls: a.toolCalls.map((c) => ({ name: c.name, args: c.args as Record<string, unknown> })) })), classifyOpts);
+const row = { label, model, upto: Number(upto), guard, decision: decisionAtTurnZero(as.map((a) => ({ toolCalls: a.toolCalls.map((c) => ({ name: c.name, args: c.args as Record<string, unknown> })) })), classifyOpts), wait, extension: EXTENSION_DIR, turns: as.length, idleTurns: idle, maxStreak, endedWithReply: ended, guardTrips, settled, error,
   calls: as.map((a) => a.toolCalls.map((c) => c.name === "bash" ? `bash:${String(c.args.command).slice(0, 30)}` : c.name).join("+") || "(reply)") };
 mkdirSync(outdir, { recursive: true });
 writeFileSync(join(outdir, `${label}.events.jsonl`), events.map((e) => JSON.stringify(e)).join("\n"));

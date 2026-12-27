@@ -21,6 +21,7 @@
  * Config-kind mechanisms (mech.autobg) are applied by the runner via config.json.
  */
 import { appendFileSync } from "node:fs";
+import { descriptionTrial, patchDescriptions } from "../ablation/turn-descriptions.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   BARE_SLEEP_PATTERNS,
@@ -43,6 +44,16 @@ export default function ablationHarness(pi: ExtensionAPI): void {
     appendFileSync(logPath, `${JSON.stringify({ ts: Date.now(), hook, variant: variantId, hits: Object.fromEntries(hits) })}\n`);
   };
   log("init", new Map(variant.segments.map((s) => [s.id, 0])));
+
+  const trialPrefixes = descriptionTrial(variant.id);
+  if (trialPrefixes) {
+    pi.on("before_provider_request", ({ payload }) => {
+      const request = payload as Parameters<typeof patchDescriptions>[0];
+      const trial = Array.isArray(request?.tools) ? patchDescriptions(request, trialPrefixes) : undefined;
+      log("descriptions", new Map([[variant.id, trial?.applied ? trial.hits : 0]]));
+      return trial?.payload;
+    });
+  }
 
   if (segs.length > 0) {
     // Edit user-turn initialization in place (never force a replacement prompt).

@@ -12,6 +12,7 @@ export interface FauxCall {
   call: number;
   scripted: boolean;
   fallback: boolean;
+  activeTools?: string[];
   messages: Array<Record<string, unknown>>;
 }
 

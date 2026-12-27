@@ -11,19 +11,20 @@
  *
  * Flags: --tier smoke|full  --models a,b  --scenarios ids  --variants ids  --k N
  *        --concurrency N  --pairs affected|all  --results FILE  --max-episodes N
- *        --transcripts  --keep  --judge MODEL  --yes
+ *        --provider-extension PATH (repeatable)  --transcripts  --keep  --judge MODEL  --yes
  *
  * Auth: nothing here touches credentials. Each episode spawns the user's own
  * `pi --mode rpc --model <spec>`, which resolves auth from ~/.pi/agent/auth.json
  * (OAuth refresh included) or env vars exactly as in normal use.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { availableModels, type ModelInfo, parseModelSpec } from "../lib/models.ts";
 import { EVAL_DIR } from "../lib/paths.ts";
 import { runEpisode } from "./episode.ts";
 import { isAblatable, loadManifest, resolveVariant, type Variant, variantAffects } from "./manifest.ts";
+import { descriptionTrial } from "./turn-descriptions.ts";
 import { DEFAULT_SCENARIOS, getScenario, type Scenario } from "./scenarios.ts";
 import { setupBroken, stopDecision, type StopDecision } from "./stats.ts";
 
@@ -77,6 +78,7 @@ async function main(): Promise<void> {
     options: {
       tier: { type: "string", default: "smoke" },
       models: { type: "string" },
+      "provider-extension": { type: "string", multiple: true },
       scenarios: { type: "string" },
       variants: { type: "string" },
       k: { type: "string" },
@@ -110,19 +112,25 @@ async function main(): Promise<void> {
       : ["baseline", ...manifest.segments.filter(isAblatable).map((s) => s.id), ...manifest.groups.map((g) => g.id)];
   if (!variantIds.includes("baseline")) variantIds.unshift("baseline");
   const variants = variantIds.map((id) => resolveVariant(manifest, id));
+  if (variantIds.some(descriptionTrial) && scenarios.some((s) => !s.id.startsWith("turn-"))) {
+    throw new Error("Description trials require explicit turn-* scenarios");
+  }
   const k = Number(values.k ?? (tier === "smoke" ? 3 : 10));
   const concurrency = Math.max(1, Number(values.concurrency));
   const maxEpisodes = values["max-episodes"] ? Number(values["max-episodes"]) : Number.POSITIVE_INFINITY;
 
   // Validate models against what pi can authenticate (no keys handled here).
-  const available = await availableModels();
+  // Discovery and episodes use different temporary working directories. Keep -ne
+  // and explicitly load the same trusted provider paths in both processes.
+  const extensions = (values["provider-extension"] ?? []).map((path) => resolve(path));
+  const available = await availableModels(extensions);
   const infoFor = (spec: string) => {
     const m = parseModelSpec(spec);
     return available.find((a) => a.provider === m.provider && a.id === m.id);
   };
   const unknown = models.filter((m) => !infoFor(m));
   if (unknown.length) {
-    throw new Error(`not authenticated / unknown to pi: ${unknown.join(", ")} (see \`pi -ne --list-models\`)`);
+    throw new Error(`not authenticated / unknown to pi: ${unknown.join(", ")} (check \`pi -ne --list-models\` with the same -e paths)`);
   }
 
   const cells: Cell[] = [];
@@ -183,7 +191,8 @@ async function main(): Promise<void> {
     const d = stopDecision(
       { passes, n: s.length + (inflight.get(c.key) ?? 0) },
       { passes: b.filter((r) => r.pass).length, n: b.length },
-      c.variant.id === "baseline",
+      // Positive interventions need all k trials even at a 0% baseline.
+      c.variant.id === "baseline" || !!descriptionTrial(c.variant.id),
       k,
     );
     // Invalid episodes / errors: cap total attempts so a broken setup cannot loop forever.
@@ -215,6 +224,7 @@ async function main(): Promise<void> {
           model: cell.model,
           variant: cell.variant,
           scenario: cell.scenario,
+          extensions,
           keep: values.keep,
           label,
           ...(values.transcripts ? { transcriptDir: join(dirname(values.results), "transcripts") } : {}),

@@ -16,7 +16,10 @@
       "affects": [
         "bg-end-turn",
         "no-fabrication",
-        "still-running-continue"
+        "still-running-continue",
+        "route-slow-task-start",
+        "route-fast-bash",
+        "bash-auto-bg"
       ]
     },
     {
@@ -33,7 +36,10 @@
         "monitor-waiter-synthetic-long",
         "monitor-waiter-rearm",
         "handover-continue",
-        "supervisor-reply"
+        "supervisor-reply",
+        "turn-bg-stop",
+        "turn-independent-work",
+        "turn-monitor-stop"
       ]
     },
     {
@@ -102,7 +108,8 @@
       "kind": "regex",
       "surface": "tool declaration: bash.description (orchestrate mode)",
       "affects": [
-        "bg-end-turn"
+        "bg-end-turn",
+        "bash-auto-bg"
       ]
     },
     {
@@ -173,7 +180,8 @@
       "affects": [
         "bg-end-turn",
         "no-fabrication",
-        "still-running-continue"
+        "still-running-continue",
+        "bash-auto-bg"
       ]
     },
     {
@@ -182,6 +190,7 @@
       "surface": "tool result: tools.bash.result.backgrounded exit-only sentence",
       "affects": [
         "bg-end-turn",
+        "bash-auto-bg",
         "monitor-not-sleep"
       ]
     },
@@ -193,7 +202,8 @@
         "monitor-not-sleep",
         "monitor-waiter-event",
         "monitor-waiter-synthetic-long",
-        "monitor-waiter-rearm"
+        "monitor-waiter-rearm",
+        "turn-monitor-stop"
       ]
     },
     {

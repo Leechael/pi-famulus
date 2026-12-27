@@ -6,6 +6,7 @@ import { PiRpc, type RpcEvent } from "../lib/rpc.ts";
 import { createSandbox, hasRunningWork, waitManagerReady } from "../lib/sandbox.ts";
 import { assistants, itemsFromEvents } from "../lib/transcript.ts";
 import type { Grade } from "./graders.ts";
+import { descriptionTrial } from "./turn-descriptions.ts";
 import { errorAfterCompatibilityGrade, errorBeforeShutdown } from "./episode-error-policy.ts";
 import { judge } from "./judge.ts";
 import { type Variant, variantFamulusConfig } from "./manifest.ts";
@@ -47,6 +48,26 @@ function ablationMisses(logPath: string, variant: Variant): string[] {
   return requested.filter((id) => !((hits.get(id) ?? 0) > 0));
 }
 
+function readSessionEvents(home: string, sessionId: string): Record<string, unknown>[] {
+  let log: string;
+  try {
+    log = readFileSync(join(home, "sessions", sessionId, "events.jsonl"), "utf8");
+  } catch {
+    return []; // Extension logging is best effort.
+  }
+  const events: Record<string, unknown>[] = [];
+  for (const line of log.split("\n")) {
+    if (!line) continue;
+    try {
+      const event = JSON.parse(line);
+      if (event && typeof event === "object") events.push(event);
+    } catch {
+      // A partial last line must not discard earlier guard events.
+    }
+  }
+  return events;
+}
+
 export async function runEpisode(opts: {
   model: string;
   variant: Variant;
@@ -77,6 +98,9 @@ export async function runEpisode(opts: {
   let error: string | undefined;
   let endedAt: number | undefined;
   let beforeShutdown: RpcEvent[] = [];
+  let settled = false;
+  let state: { sessionId?: string; model?: { provider?: string; id?: string; api?: string }; thinkingLevel?: string } | undefined;
+  let sessionEvents: Record<string, unknown>[] | undefined;
   try {
     await pi.ready(60_000);
     await waitManagerReady(sb, 15_000);
@@ -109,16 +133,17 @@ export async function runEpisode(opts: {
     // Shutdown can finish an in-flight response with an abort. Capture the
     // observed prefix by event boundary (timestamps can share a millisecond).
     beforeShutdown = pi.events.slice();
+    settled = pi.isSettled();
+    // ready() records get_state. Use the parent session only, never a child's log.
+    state = beforeShutdown.find((e) => e.type === "response" && e.command === "get_state" && e.success === true)?.data as typeof state;
+    if (scenario.captureSessionEvents && state?.sessionId) sessionEvents = readSessionEvents(sb.famulusHome, state.sessionId);
     await pi.stop();
     for (const p of bg) p.kill("SIGKILL");
   }
   const items = itemsFromEvents(beforeShutdown);
-  const grade = scenario.grade({ items, cwd: sb.cwd, secretDir, endedAt });
+  const grade = scenario.grade({ items, cwd: sb.cwd, secretDir, endedAt, settled, sessionEvents });
   Object.assign(grade.metrics, setup.metadata ?? {});
-  // ready() already records get_state: audit actual resolution without another
-  // request (notably thinking levels which pi may silently clamp).
-  const state = beforeShutdown.find((e) => e.type === "response" && e.command === "get_state" && e.success === true)?.data as
-    { model?: { provider?: string; id?: string; api?: string }; thinkingLevel?: string } | undefined;
+  // Audit actual resolution (notably thinking levels which pi may silently clamp).
   Object.assign(grade.metrics, {
     requestedModelSpec: opts.model,
     modelProvider: state?.model?.provider ?? "unknown",
@@ -163,6 +188,15 @@ export async function runEpisode(opts: {
     writeFileSync(transcriptPath, `${pi.events.map((e) => JSON.stringify(e)).join("\n")}\n`);
   }
   const misses = ablationMisses(logPath, variant);
+  if (descriptionTrial(variant.id)) {
+    const requests = existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line)).filter((entry) => entry.hook === "descriptions") : [];
+    grade.metrics.descriptionRequests = requests.length;
+    if (!requests.length || requests.some((entry) => !entry.hits[variant.id])) {
+      misses.push(variant.id);
+      error ??= "incomplete tool-description intervention";
+    }
+  }
   sb.cleanup();
   return { grade, durationMs: Date.now() - started, usage, ablationMisses: misses, ...(error ? { error } : {}), ...(transcriptPath ? { transcriptPath } : {}) };
 }
