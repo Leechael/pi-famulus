@@ -9,7 +9,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { ManagerError } from "../../src/manager-client";
 import { agentRecordPath, writeAgentChildRecord } from "../../src/subagent/agent-records";
-import { hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
+import { FakeHostedManager, hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
 import "../../src/index";
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
@@ -400,6 +400,27 @@ describe("a turn the daemon saw while the parent was away", () => {
       ext = await restart(ext, sid);
       await expectGone(ext, sid, childId);
     } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("is not launched again by the adoption when the daemon drops the child in between", async () => {
+    const sid = "sess-adopt-dropped";
+    const childId = "ch_0000f009";
+    seedRunning(sid, childId);
+    // Running for the adoption's lookup, unknown to every later one.
+    const lookup = vi.spyOn(FakeHostedManager.prototype, "hostedLookup")
+      .mockResolvedValueOnce({ residency: "warm", activity: "running", had_turn: false })
+      .mockResolvedValue(null);
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home, reason: "resume" });
+    try {
+      await until(() => ext.manager.spawns.length > 0 || recordOf(sid, childId).status === "interrupted", "the recovery");
+      // Ids only: a whole spawn call would print the environment on failure.
+      expect(ext.manager.spawns.map((spawn) => spawn.childId)).toEqual([]);
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await expectRelaunch(ext, sid, childId);
+    } finally {
+      lookup.mockRestore();
       await ext.shutdown();
     }
   });
