@@ -435,7 +435,18 @@ pub enum RequestKind {
         task_id: String,
     },
     ShutdownSession,
-    Status,
+    Status {
+        /// When `Some(false)`, omit the `sessions` array (returns `session_counts`
+        /// and daemon/messaging metadata only). Defaults to `true` when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_sessions: Option<bool>,
+        /// When `Some(false)`, return only connected sessions and disconnected
+        /// sessions that still own live/lingering work. Defaults to `true`
+        /// (bounded by daemon RAM cap and the 2 MiB frame budget) for
+        /// backward compatibility with bare `{"type":"status"}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_disconnected: Option<bool>,
+    },
     /// Request an idempotent machine-wide agent permit.
     AcquireAgent {
         child_id: String,
@@ -813,12 +824,29 @@ pub struct TaskCounts {
     pub terminal: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionCounts {
+    pub connected: usize,
+    pub disconnected: usize,
+    pub total: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusOk {
     pub version: String,
     pub pid: u32,
     pub uptime_ms: u64,
     pub sessions: Vec<SessionInfo>,
+    /// Total/connected/disconnected session counts in daemon memory (additive;
+    /// lets callers read counts without transferring disconnected SessionInfo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_counts: Option<SessionCounts>,
+    /// True when `sessions` was capped to stay safely within the frame budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sessions_truncated: bool,
+    /// IDs of currently warm hosted subagents (lets CLI/top avoid scanning agents/*.json).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_agents: Option<Vec<String>>,
     pub task_counts: TaskCounts,
     /// Machine-wide active subagent permits / configured maximum (protocol 4+).
     /// Older extensions still read this; current daemons omit it.
@@ -1200,6 +1228,54 @@ pub fn encode<T: Serialize>(v: &T) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // id / randomness helpers
 // ---------------------------------------------------------------------------
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes, appending `…` when clipped.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + ELLIPSIS.len());
+    out.push_str(&s[..end]);
+    out.push_str(ELLIPSIS);
+    out
+}
+
+/// Hard cap on `TaskRecord.command` stored in memory / sent on the wire (256 KiB).
+/// The runner still receives and executes the full original command string.
+pub const MAX_RECORD_COMMAND_BYTES: usize = 256 * 1024;
+
+/// Hard cap on `HostedNotice.last_text` / `Agent.last_text` (64 KiB).
+pub const MAX_LAST_TEXT_BYTES: usize = 64 * 1024;
+
+impl RequestKind {
+    /// Active sessions only (connected + disconnected owning live work) plus exact counts.
+    pub fn status_active() -> Self {
+        RequestKind::Status {
+            include_sessions: None,
+            include_disconnected: Some(false),
+        }
+    }
+
+    pub fn status_default() -> Self {
+        RequestKind::Status {
+            include_sessions: None,
+            include_disconnected: None,
+        }
+    }
+
+    pub fn status_meta() -> Self {
+        RequestKind::Status {
+            include_sessions: Some(false),
+            include_disconnected: None,
+        }
+    }
+}
 
 /// Fill buf from the OS CSPRNG, falling back to a time/pid mix.
 pub fn random_bytes(buf: &mut [u8]) {

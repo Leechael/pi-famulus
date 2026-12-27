@@ -2673,3 +2673,95 @@ fn c9_inspection_works_past_one_frame_of_records() {
     }
     assert_eq!(ext_total, 50, "extension paged list returns all 50 records");
 }
+
+/// scale_status_limits: status scales past hundreds of disconnected sessions (no 4 MiB blowup),
+/// supports `include_sessions: false` and `session_counts`, keeps disconnected
+/// sessions with live tasks visible, and clips oversized commands in TaskRecord
+/// while still executing the full command.
+#[test]
+fn scale_status_and_session_limits() {
+    let home = Home::new("scale-status-limits");
+    let _d = home.start_daemon();
+
+    // Keep one live session connected, one disconnected session with a running task,
+    // and churn 600 short-lived empty disconnected sessions (> DISCONNECTED_SESSIONS_MEM_MAX = 512).
+    let mut live = home.connect();
+    hello_v2(&mut live, "sess-live", "/tmp");
+
+    let mut busy = home.connect();
+    hello_v2(&mut busy, "sess-busy", "/tmp");
+    let (busy_task, busy_pid) = start(&mut busy, "sleep 300", json!({}));
+    drop(busy);
+
+    for i in 0..600 {
+        let mut c = home.connect();
+        hello_v2(&mut c, &format!("sess-churn-{i:04}"), "/tmp");
+        drop(c);
+    }
+
+    // 1. Metadata-only status (`include_sessions: false`) returns empty sessions
+    //    plus accurate session_counts (total <= 512 + active). Wait briefly for
+    //    the last dropped churn socket to finish its server-side disconnect.
+    let mut meta = Value::Null;
+    assert!(
+        poll_true(S(5), || {
+            meta = live.request_ok(json!({"type": "status", "include_sessions": false}));
+            meta["session_counts"]["connected"] == json!(1)
+        }),
+        "churn connections did not settle to 1 connected: {meta}"
+    );
+    assert_eq!(meta["sessions"].as_array().unwrap().len(), 0);
+    let counts = &meta["session_counts"];
+    assert_eq!(counts["connected"], json!(1));
+    assert!(
+        counts["total"].as_u64().unwrap() <= 514,
+        "disconnected sessions must be capped in daemon RAM: {counts}"
+    );
+
+    // 2. Active-only status (`include_disconnected: false`) returns connected
+    //    sessions + disconnected sessions owning live tasks, omitting idle churn.
+    let active = live.request_ok(json!({"type": "status", "include_disconnected": false}));
+    let sids: Vec<&str> = active["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["session_id"].as_str())
+        .collect();
+    assert!(sids.contains(&"sess-live"), "{sids:?}");
+    assert!(sids.contains(&"sess-busy"), "{sids:?}");
+    assert_eq!(
+        sids.len(),
+        2,
+        "active status omits idle disconnected sessions: {sids:?}"
+    );
+
+    // 3. Bare default status includes capped disconnected sessions (<= 512 + active)
+    //    and fits comfortably within the 4 MiB frame limit.
+    let all = live.request_ok(json!({"type": "status"}));
+    let all_len = all["sessions"].as_array().unwrap().len();
+    assert!(all_len > 2 && all_len <= 514, "all_len={all_len}");
+
+    // 4. A huge command (> 256 KiB) executes completely, while its TaskRecord.command
+    //    is clipped so paged `list` and `TaskStarted` stay safely within 4 MiB.
+    let marker = "END_MARKER_C10";
+    let huge_cmd = format!(": {}; echo {marker}", "a".repeat(300 * 1024));
+    let (huge_id, _) = start(&mut live, &huge_cmd, json!({}));
+    let w = live.request_ok(json!({"type": "wait", "task_id": huge_id, "budget_ms": 15000}));
+    assert_eq!(w["done"], json!(true));
+    let out = live
+        .request_ok(json!({"type": "output", "task_id": huge_id, "cursor": 0, "max_bytes": 4096}));
+    assert!(
+        out["chunk"].as_str().unwrap().contains(marker),
+        "runner must execute full unclipped command: {out}"
+    );
+    let listed = live.request_ok(json!({"type": "list", "paged": true, "task_ids": [huge_id]}));
+    let rec_cmd = listed["tasks"][0]["command"].as_str().unwrap();
+    assert!(
+        rec_cmd.len() <= 256 * 1024,
+        "TaskRecord.command must be capped at 256 KiB, got {}",
+        rec_cmd.len()
+    );
+
+    kill_group(busy_pid, 9);
+    let _ = busy_task;
+}

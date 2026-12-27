@@ -258,16 +258,19 @@ Ask the daemon to upgrade in place to the current file at its own path (quiesce 
 
 **status** (read-only, both CLI and extension):
 ```json
-→ {"type":"status"}
+→ {"type":"status", "include_sessions":true, "include_disconnected":false}
 ← {"ok":true, "version":"0.1.0+066598ae00", "pid":4321, "uptime_ms":3600000, "protocol":5,
    "generation":1, "exe":"/usr/local/bin/pi-famulus",
    "last_upgrade":{"at":1726...,"ok":true,"from_version":"0.1.0+abc1234500",
                     "to_version":"0.1.0+066598ae00","trigger":"cli"},
    "sessions":[{"session_id":"...","pi_pid":1234,"connected":true,"cwd":"/path",
                 "extension_version":"0.3.0","protocol":2,"connected_at":1726...,"last_seen":1726...}],
+   "session_counts":{"connected":1,"disconnected":0,"total":1},
+   "warm_agents":[],
    "task_counts":{"running":2,"terminal":5},
    "agent_capacity":{"used":2,"total":8,"by_kind":{"test":{"used":1,"total":2},"test-suite":{"used":1,"total":2},"build":{"used":0,"total":8},"lint/type":{"used":0,"total":8},"other":{"used":0,"total":8},"git":{"used":0,"total":8},"read/search":{"used":0,"total":8}}}}
 ```
+`status` accepts optional additive flags: `include_sessions: false` omits the `sessions` array for callers that only need daemon/messaging/upgrade metadata (`intercom`, `famulus-command`, `pi-famulus upgrade`), and `include_disconnected: false` restricts `sessions` to connected sessions plus disconnected sessions that still own live/lingering work (`top`, `doctor`, `inspect::snapshot`). Bare `status` stays backward-compatible with disconnected sessions, prioritized by connected → live-work → newest disconnected and bounded to a 2 MiB budget (`sessions_truncated: true` if capped), while `session_counts` reports exact totals. Daemon RAM caps workless disconnected sessions at 512 (oldest-first); disk retention is tiered (`goneSessionRetention` default 24h / cap 2,000 for sessions with tasks or agents, `emptySessionRetention` default 5m / cap 256 for empty sessions, `parkedAgentRetention` default 24h / cap 512 for parked hosted agents). `TaskRecord.command` is capped at 256 KiB (runner executes the full command) and `HostedNotice.last_text` at 64 KiB so single records and events stay safely within the 4 MiB frame limit.
 `status.load_scheduler` reports 1-minute load, virtual load, effective load, configured/effective `maxLoad`, ncpu, and running/queued/reniced shell counts. `agent_capacity` is omitted.
 `protocol` is the manager's protocol level; `connected_at` = this manager's first hello from that session (unchanged on reconnect); `last_seen` = most recent request or disconnect (current time while connected). `generation` is this pid's count of in-place upgrades, starting at 0. `last_upgrade` is the latest upgrade attempt (success or failure), omitted if none; `error` (only on failed upgrades) explains why the switch did not happen and the daemon still runs the old binary; `trigger` is `"cli"` (`pi-famulus upgrade`) or `"binary-changed"` (the daemon noticed its file was replaced). `exe` is the daemon's own binary path: an upgrade `exec()`s the current file there, which is not necessarily the requesting CLI's own path (`pi-famulus upgrade` notes when they differ).
 

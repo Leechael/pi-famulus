@@ -238,6 +238,14 @@ struct IntercomOp {
 const START_KEYS_MAX: usize = 512;
 /// Bound on remembered revoked script leases.
 const REVOKED_LEASES_MAX: usize = 2048;
+/// Bound on disconnected sessions without live work retained in daemon RAM.
+/// Connected sessions and sessions owning running/lingering tasks or warm
+/// hosted agents are never evicted by this cap.
+pub(crate) const DISCONNECTED_SESSIONS_MEM_MAX: usize = 512;
+/// Hard byte budget for `StatusOk.sessions` JSON so `StatusOk` never approaches `MAX_FRAME_SIZE`.
+const STATUS_SESSIONS_BUDGET: usize = 2 * 1024 * 1024;
+/// Bound on queued shells waiting behind the load scheduler.
+const LOAD_QUEUE_MAX: usize = 1024;
 const LOAD_TICK: Duration = Duration::from_millis(500);
 
 impl DaemonState {
@@ -449,6 +457,8 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
         error: None,
         trigger: snap.trigger.clone(),
     });
+    // Refresh manager.pid so `version` reflects the upgraded binary.
+    let _ = lifecycle::write_pid_file(&home, std::process::id());
     for s in &snap.sessions {
         st.sessions.insert(
             s.session_id.clone(),
@@ -464,6 +474,9 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
             },
         );
     }
+    // Immediately shed excess disconnected sessions carried from an older
+    // daemon image so `status` and memory recover on handover without restart.
+    prune_disconnected_sessions_locked(&mut st);
     for (sid, key) in snap.start_keys.iter().cloned() {
         st.start_keys.push_back((sid, key));
     }
@@ -936,6 +949,11 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin>(
         if payload.len() > MAX_FRAME_SIZE as usize {
             #[cfg(feature = "test-clock")]
             OVERSIZED_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            eprintln!(
+                "pi-famulus: dropped oversized outbound frame ({} bytes > {} limit)",
+                payload.len(),
+                MAX_FRAME_SIZE
+            );
             if let Some(ack) = frame.ack {
                 let _ = ack.send(Err("frame exceeds the 4 MiB limit".to_string()));
             }
@@ -1165,18 +1183,24 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         }
         (st.started_at_ms, notice)
     };
-    let _ = tx
-        .send(encode_ok(
+    let mut hello_frame = encode_ok(
+        &hello.id,
+        &HelloOk {
+            version: crate::VERSION.to_string(),
+            pid: std::process::id(),
+            started_at,
+            protocol: PROTOCOL,
+            hosted: hosted_notice,
+        },
+    );
+    if hello_frame.bytes.len() > MAX_FRAME_SIZE as usize {
+        hello_frame = encode_error(
             &hello.id,
-            &HelloOk {
-                version: crate::VERSION.to_string(),
-                pid: std::process::id(),
-                started_at,
-                protocol: PROTOCOL,
-                hosted: hosted_notice,
-            },
-        ))
-        .await;
+            E_INTERNAL,
+            "response exceeds the 4 MiB frame limit",
+        );
+    }
+    let _ = tx.send(hello_frame).await;
     resume_carried_watches(&state, conn_id, &tx);
 
     // ---- request loop (requests may be pipelined; each runs in its own task) ----
@@ -1433,6 +1457,7 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         for t in st.registry.tasks.values_mut() {
             t.watchers.remove(&conn_id);
         }
+        prune_disconnected_sessions_locked(st);
         st.load_notify.notify_one();
     }
 }
@@ -1547,6 +1572,54 @@ fn resume_carried_watches(state: &Shared, conn_id: u64, tx: &OutTx) {
 
 /// §3.2: sweep gone sessions and finished tasks at startup and then every
 /// `gc::interval_ms` of the shorter retention. Retentions are read once per
+/// Sessions that must not be evicted from daemon RAM or swept from disk:
+/// currently connected sessions, sessions owning running/lingering tasks,
+/// and sessions owning warm hosted subagents.
+pub(crate) fn active_session_ids_locked(st: &DaemonState) -> HashSet<String> {
+    let mut keep: HashSet<String> = st
+        .sessions
+        .iter()
+        .filter(|(_, s)| s.conn_id.is_some())
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    for e in st.registry.tasks.values() {
+        if e.record.status == TaskStatus::Running || e.owns_live_group() {
+            keep.insert(e.record.session_id.clone());
+        }
+    }
+    for cid in st.hosted.warm_ids() {
+        if let Some(parent) = st.hosted.parent_of(&cid) {
+            keep.insert(parent);
+        }
+    }
+    keep
+}
+
+/// Cap disconnected, workless sessions in `st.sessions` to
+/// [`DISCONNECTED_SESSIONS_MEM_MAX`] (oldest `last_seen` evicted first).
+/// Decouples daemon RAM and `StatusOk` from disk retention and prevents
+/// unbounded growth when sessions churn rapidly or their dir disappears.
+pub(crate) fn prune_disconnected_sessions_locked(st: &mut DaemonState) {
+    if st.sessions.len() <= DISCONNECTED_SESSIONS_MEM_MAX {
+        return;
+    }
+    let keep = active_session_ids_locked(st);
+    let mut evictable: Vec<(u64, String)> = st
+        .sessions
+        .iter()
+        .filter(|(sid, _)| !keep.contains(*sid))
+        .map(|(sid, s)| (s.last_seen, sid.clone()))
+        .collect();
+    if evictable.len() <= DISCONNECTED_SESSIONS_MEM_MAX {
+        return;
+    }
+    evictable.sort_by_key(|(ts, _)| *ts);
+    let excess = evictable.len() - DISCONNECTED_SESSIONS_MEM_MAX;
+    for (_, sid) in evictable.into_iter().take(excess) {
+        st.sessions.remove(&sid);
+    }
+}
+
 /// daemon.
 fn spawn_session_gc(state: &Shared) {
     let (home, clock) = {
@@ -1564,22 +1637,39 @@ fn spawn_session_gc(state: &Shared) {
         crate::gc::retention_ms(&home),
         crate::gc::DEFAULT_RETENTION_MS,
     );
+    let empty_retention = read(
+        crate::gc::empty_retention_ms(&home, retention),
+        crate::gc::DEFAULT_EMPTY_RETENTION_MS.min(retention),
+    );
     let task_retention = read(
         crate::gc::task_retention_ms(&home),
         crate::gc::DEFAULT_TASK_RETENTION_MS,
     );
-    run_session_gc(state, retention);
-    run_task_gc(state, task_retention);
+    let agent_retention = read(
+        crate::gc::parked_agent_retention_ms(&home),
+        crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS,
+    );
     let state2 = state.clone();
     tokio::spawn(async move {
-        let every = Duration::from_millis(crate::gc::interval_ms(retention.min(task_retention)));
+        // Initial sweep runs asynchronously so startup/handover accepts connections
+        // immediately even if tens of thousands of stale session dirs sit on disk.
+        run_session_gc(&state2, retention, empty_retention).await;
+        run_task_gc(&state2, task_retention);
+        run_agent_gc(&state2, agent_retention).await;
+        let every = Duration::from_millis(crate::gc::interval_ms(
+            retention
+                .min(task_retention)
+                .min(empty_retention)
+                .min(crate::gc::FAST_SWEEP_INTERVAL_MS),
+        ));
         loop {
             clock.sleep("gc", every).await;
             if state2.lock().unwrap().shutdown {
                 break;
             }
-            run_session_gc(&state2, retention);
+            run_session_gc(&state2, retention, empty_retention).await;
             run_task_gc(&state2, task_retention);
+            run_agent_gc(&state2, agent_retention).await;
         }
     });
 }
@@ -1634,6 +1724,13 @@ fn run_task_gc(state: &Shared, retention_ms: u64) {
         for id in &removed {
             st.registry.tasks.remove(id);
         }
+        // Prune removed task ids from connection written-cursor maps.
+        for conn in st.conns.values() {
+            let mut w = conn.written.lock().unwrap();
+            for id in &removed {
+                w.remove(id);
+            }
+        }
     }
     lifecycle::log_line(
         &home,
@@ -1654,30 +1751,32 @@ fn remove_file_if_present(path: &std::path::Path) -> bool {
     }
 }
 
-fn run_session_gc(state: &Shared, retention_ms: u64) {
-    let mut st = state.lock().unwrap();
-    // Never sweep a session that is connected or still owns live processes.
-    let mut keep: HashSet<String> = st
-        .sessions
-        .iter()
-        .filter(|(_, s)| s.conn_id.is_some())
-        .map(|(sid, _)| sid.clone())
-        .collect();
-    for e in st.registry.tasks.values() {
-        if e.record.status == TaskStatus::Running || e.owns_live_group() {
-            keep.insert(e.record.session_id.clone());
-        }
-    }
-    let home = st.home.clone();
-    let removed = crate::gc::sweep(&home, &keep, retention_ms);
+async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u64) {
+    // Snapshot active sessions and release `state.lock()` BEFORE scanning/deleting
+    // on disk so a large `sessions/` directory never blocks RPCs or heartbeats.
+    let (home, keep) = {
+        let mut st = state.lock().unwrap();
+        prune_disconnected_sessions_locked(&mut st);
+        (st.home.clone(), active_session_ids_locked(&st))
+    };
+    let home_sweep = home.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        crate::gc::sweep_tiered(&home_sweep, &keep, retention_ms, empty_retention_ms)
+    })
+    .await
+    .unwrap_or_default();
     if removed.is_empty() {
         return;
     }
-    let gone: HashSet<&String> = removed.iter().collect();
-    st.registry
-        .tasks
-        .retain(|_, e| !gone.contains(&e.record.session_id));
-    st.sessions.retain(|sid, _| !gone.contains(sid));
+    {
+        let mut st = state.lock().unwrap();
+        let gone: HashSet<&String> = removed.iter().collect();
+        st.registry
+            .tasks
+            .retain(|_, e| !gone.contains(&e.record.session_id));
+        st.sessions.retain(|sid, _| !gone.contains(sid));
+        prune_disconnected_sessions_locked(&mut st);
+    }
     lifecycle::log_line(
         &home,
         &format!(
@@ -1686,13 +1785,70 @@ fn run_session_gc(state: &Shared, retention_ms: u64) {
             crate::gc::log_ids(&removed)
         ),
     );
+    let sample: Vec<&str> = removed
+        .iter()
+        .take(crate::gc::LOG_IDS)
+        .map(String::as_str)
+        .collect();
     crate::events::emit(
         &home,
         None,
         "session.gc",
         None,
-        serde_json::json!({ "removed": removed, "retention_ms": retention_ms }),
+        serde_json::json!({
+            "removed": sample,
+            "removed_count": removed.len(),
+            "truncated": removed.len() > crate::gc::LOG_IDS,
+            "retention_ms": retention_ms,
+        }),
     );
+}
+
+/// Sweep expired/excess parked hosted agent records from RAM and `<home>/agents/`.
+async fn run_agent_gc(state: &Shared, retention_ms: u64) {
+    let (home, evicted, keep_ids) = {
+        let st = state.lock().unwrap();
+        let active = active_session_ids_locked(&st);
+        let evicted = st.hosted.evict_parked_for_gc(
+            retention_ms,
+            crate::gc::MAX_PARKED_AGENTS,
+            &active,
+            now_ms(),
+        );
+        let keep_ids = st.hosted.all_ids();
+        (st.home.clone(), evicted, keep_ids)
+    };
+    let home_sweep = home.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut ids: Vec<String> = Vec::new();
+        for (id, path) in evicted {
+            if remove_file_if_present(&path) {
+                ids.push(id);
+            }
+        }
+        let disk_removed = crate::gc::sweep_agents_disk(
+            &home_sweep,
+            &keep_ids,
+            retention_ms,
+            crate::gc::MAX_PARKED_AGENTS,
+        );
+        ids.extend(disk_removed);
+        ids.sort();
+        ids.dedup();
+        ids
+    })
+    .await
+    .unwrap_or_default();
+    if !removed.is_empty() {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: removed {} parked agent(s): {}",
+                removed.len(),
+                crate::gc::log_ids(&removed)
+            ),
+        );
+    }
 }
 
 fn release_settled_sibling_permit(st: &mut DaemonState, notice: &crate::hosted::Notice) {
@@ -1719,9 +1875,10 @@ fn start_agent_loops(state: &Shared) {
                     targets.extend(st.hosted.watcher_ids(&notice.child_id));
                     targets.sort_unstable();
                     targets.dedup();
+                    let frame = encode_bounded_event(&notice.event);
                     for conn_id in targets {
                         if let Some(conn) = st.conns.get(&conn_id) {
-                            let _ = conn.tx.try_send(encode_event(&notice.event));
+                            let _ = conn.tx.try_send(OutFrame::plain(frame.bytes.clone()));
                         }
                     }
                 };
@@ -1913,7 +2070,7 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             // Catch-up must be queued under the state lock (with the ok),
             // or a live fanout chunk can overtake the replay and leave a
             // gap at the start of the stream.
-            if let Err(error) = handle_watch_on(&state, conn_id, &task_id, &id) {
+            if let Err(error) = handle_watch_on(&state, conn_id, &task_id, &id).await {
                 respond::<UnitOk>(&tx, &id, Err(error)).await;
             }
         }
@@ -1923,7 +2080,17 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::ShutdownSession => {
             respond(&tx, &id, handle_shutdown_session(&state, conn_id)).await
         }
-        RequestKind::Status => respond(&tx, &id, handle_status(&state, conn_id)).await,
+        RequestKind::Status {
+            include_sessions,
+            include_disconnected,
+        } => {
+            respond(
+                &tx,
+                &id,
+                handle_status(&state, conn_id, include_sessions, include_disconnected),
+            )
+            .await
+        }
         RequestKind::AcquireAgent { child_id, .. } => {
             let _ = child_id;
             respond(
@@ -2514,7 +2681,7 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
 
     let (task_id, out_path) = {
         let st = state.lock().unwrap();
-        let id = st.registry.generate_task_id(kind);
+        let id = st.registry.generate_task_id(kind, &session_id);
         let path = registry::task_output_path(&home, &session_id, &id);
         (id, path)
     };
@@ -2663,16 +2830,24 @@ fn enqueue_shell(state: &Shared, q: QueuedShell) -> Result<(), ProtoError> {
     let now = now_ms();
     let home = {
         let st = state.lock().unwrap();
+        if st.load_queue.len() >= LOAD_QUEUE_MAX {
+            return Err(ProtoError::new(
+                E_INTERNAL,
+                format!("load queue full ({LOAD_QUEUE_MAX} shells queued)"),
+            ));
+        }
         st.home.clone()
     };
     let (out_file, _) = task::open_output_files(&q.out_path)
         .map_err(|e| ProtoError::new(E_INTERNAL, format!("open output: {e}")))?;
     let output = Arc::new(Mutex::new(task::OutputState::new(Some(out_file), 0)));
+    let record_command =
+        crate::proto::truncate_utf8_bytes(&q.command, crate::proto::MAX_RECORD_COMMAND_BYTES);
     let record = TaskRecord {
         task_id: q.task_id.clone(),
         session_id: q.session_id.clone(),
         kind: q.kind,
-        command: q.command.clone(),
+        command: record_command,
         cwd: q.cwd.clone(),
         pid: 0,
         status: TaskStatus::Running,
@@ -2741,11 +2916,13 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     let output = Arc::new(Mutex::new(task::OutputState::new(Some(out_file), 0)));
     let now = now_ms();
     let queue_ms = Some(now.saturating_sub(q.queued_at_ms));
+    let record_command =
+        crate::proto::truncate_utf8_bytes(&q.command, crate::proto::MAX_RECORD_COMMAND_BYTES);
     let record = TaskRecord {
         task_id: q.task_id.clone(),
         session_id: q.session_id.clone(),
         kind: q.kind,
-        command: q.command.clone(),
+        command: record_command.clone(),
         cwd: q.cwd.clone(),
         pid,
         status: TaskStatus::Running,
@@ -2846,7 +3023,7 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
         EventKind::TaskStarted {
             task_id: q.task_id.clone(),
             kind: q.kind,
-            command: q.command.clone(),
+            command: record_command,
             pid,
             ts: now,
             origin: q.origin.clone(),
@@ -2882,6 +3059,7 @@ fn drain_load_queue(state: &Shared) {
                         e.record.status = TaskStatus::Killed;
                         e.record.ended_at = Some(now_ms());
                         e.record.end_reason = Some("stopped:script-lease".into());
+                        e.output.lock().unwrap().file.take();
                         let _ = e.status_tx.send(TaskStatus::Killed);
                         let _ = registry::persist_record(&home, &e.record);
                     }
@@ -2955,6 +3133,7 @@ fn finalize_queued_shells_for_session(st: &mut DaemonState, sid: &str, end_reaso
         e.record.status = TaskStatus::Killed;
         e.record.ended_at = Some(now);
         e.record.end_reason = Some(end_reason.into());
+        e.output.lock().unwrap().file.take();
         let _ = e.status_tx.send(TaskStatus::Killed);
         let _ = registry::persist_record(&home, &e.record);
         crate::events::emit(
@@ -3049,6 +3228,7 @@ fn fail_queued_shell(state: &Shared, task_id: &str, session_id: &str, error: &st
         e.record.status = TaskStatus::Failed;
         e.record.ended_at = Some(now);
         e.record.end_reason = Some("spawn-failed".into());
+        e.output.lock().unwrap().file.take();
         let _ = e.status_tx.send(TaskStatus::Failed);
         let _ = registry::persist_record(&home, &e.record);
         crate::events::emit(
@@ -3377,6 +3557,7 @@ fn handle_stop(
                 e.record.status = TaskStatus::Killed;
                 e.record.ended_at = Some(now_ms());
                 e.record.end_reason = Some(end_reason_for_stop(reason));
+                e.output.lock().unwrap().file.take();
                 let _ = e.status_tx.send(TaskStatus::Killed);
                 let _ = registry::persist_record(&home, &e.record);
             }
@@ -3464,6 +3645,7 @@ fn handle_revoke_script_lease(
                     e.record.status = TaskStatus::Killed;
                     e.record.ended_at = Some(now);
                     e.record.end_reason = Some("stopped:script-lease".into());
+                    e.output.lock().unwrap().file.take();
                     let _ = e.status_tx.send(TaskStatus::Killed);
                     let _ = registry::persist_record(&home, &e.record);
                     crate::events::emit(
@@ -3754,10 +3936,19 @@ fn handle_list(state: &Shared, conn_id: u64, filter: ListFilter) -> Result<ListO
         tasks.retain(|r| (r.started_at, &r.task_id) > (*at, tid));
     }
     // Fill a page up to the frame budget; always at least one record.
+    // Defensively clip an oversized legacy record's `command` on the wire copy
+    // so a single huge record on disk can never permanently brick paged `list`.
     let mut size = 0usize;
     let mut take = 0usize;
-    for r in &tasks {
-        let n = serde_json::to_vec(r).map(|v| v.len() + 1).unwrap_or(0);
+    for r in &mut tasks {
+        let mut n = serde_json::to_vec(r).map(|v| v.len() + 1).unwrap_or(0);
+        if n > CHUNK_JSON_BUDGET && r.command.len() > crate::proto::MAX_RECORD_COMMAND_BYTES {
+            r.command = crate::proto::truncate_utf8_bytes(
+                &r.command,
+                crate::proto::MAX_RECORD_COMMAND_BYTES,
+            );
+            n = serde_json::to_vec(r).map(|v| v.len() + 1).unwrap_or(0);
+        }
         if take > 0 && size + n > CHUNK_JSON_BUDGET {
             break;
         }
@@ -3784,38 +3975,51 @@ fn parse_list_cursor(s: &str) -> Option<(u64, String)> {
 /// already advanced past. A late `watch` used to start at `delivered_cursor`
 /// with no catch-up, so bytes that landed with no watchers (CI: the leading
 /// `a` of `aé中😀b`) were never pushed.
-fn handle_watch_on(
+async fn handle_watch_on(
     state: &Shared,
     conn_id: u64,
     task_id: &str,
     req_id: &str,
 ) -> Result<(), ProtoError> {
-    let mut st = state.lock().unwrap();
-    let acc = access_for(&st, conn_id)?;
-    let e = st.registry.visible_mut(task_id, &acc)?;
-    e.watchers.insert(conn_id);
-    let path = e.record.output_path.clone();
-    let to = e.delivered_cursor;
-    let Some(h) = st.conns.get(&conn_id) else {
-        return Err(ProtoError::new(E_INTERNAL, "connection gone"));
+    let pending_ok = {
+        let mut st = state.lock().unwrap();
+        let acc = access_for(&st, conn_id)?;
+        let e = st.registry.visible_mut(task_id, &acc)?;
+        e.watchers.insert(conn_id);
+        let path = e.record.output_path.clone();
+        let to = e.delivered_cursor;
+        let Some(h) = st.conns.get(&conn_id) else {
+            return Err(ProtoError::new(E_INTERNAL, "connection gone"));
+        };
+        let tx = h.tx.clone();
+        let from = {
+            let mut written = h.written.lock().unwrap();
+            // First watch starts at 0 so catch-up covers the gap; a repeat
+            // watch keeps the cursor the writer already flushed (idempotent).
+            *written.entry(task_id.to_string()).or_insert(0)
+        };
+        // ok before replay so the client sees the response, then the gap, then
+        // live chunks — and all of it is ordered ahead of any fanout still
+        // waiting on this same lock. If the bounded channel is temporarily
+        // full, fall back to async `.send().await` outside the lock so the
+        // reply is never silently dropped.
+        let ok_frame = encode_ok(req_id, &UnitOk {});
+        let pending_ok = match tx.try_send(ok_frame) {
+            Ok(()) => None,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => Some((tx.clone(), frame)),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => None,
+        };
+        let monitor = st
+            .registry
+            .tasks
+            .get(task_id)
+            .and_then(|e| e.monitor.as_ref());
+        queue_output_replay(&tx, task_id, &path, from, to, monitor);
+        pending_ok
     };
-    let tx = h.tx.clone();
-    let from = {
-        let mut written = h.written.lock().unwrap();
-        // First watch starts at 0 so catch-up covers the gap; a repeat
-        // watch keeps the cursor the writer already flushed (idempotent).
-        *written.entry(task_id.to_string()).or_insert(0)
-    };
-    // ok before replay so the client sees the response, then the gap, then
-    // live chunks — and all of it is ordered ahead of any fanout still
-    // waiting on this same lock.
-    let _ = tx.try_send(encode_ok(req_id, &UnitOk {}));
-    let monitor = st
-        .registry
-        .tasks
-        .get(task_id)
-        .and_then(|e| e.monitor.as_ref());
-    queue_output_replay(&tx, task_id, &path, from, to, monitor);
+    if let Some((tx, frame)) = pending_ok {
+        let _ = tx.send(frame).await;
+    }
     Ok(())
 }
 
@@ -3824,6 +4028,9 @@ fn handle_unwatch(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk,
     let acc = access_for(&st, conn_id)?;
     let e = st.registry.visible_mut(task_id, &acc)?;
     e.watchers.remove(&conn_id);
+    if let Some(h) = st.conns.get(&conn_id) {
+        h.written.lock().unwrap().remove(task_id);
+    }
     Ok(UnitOk {})
 }
 
@@ -3955,29 +4162,87 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
     })
 }
 
-fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> {
+fn handle_status(
+    state: &Shared,
+    _conn_id: u64,
+    include_sessions: Option<bool>,
+    include_disconnected: Option<bool>,
+) -> Result<StatusOk, ProtoError> {
+    let include_disconnected = include_disconnected.unwrap_or(true);
     let messaging = messaging_status(state);
     let st = state.lock().unwrap();
-    // Status is read-only. Extensions need it so task_list can drop ghost
-    // agents whose session is no longer connected. Shutdown stays cli-only.
-    let sessions = st
-        .sessions
-        .iter()
-        .map(|(sid, s)| SessionInfo {
-            session_id: sid.clone(),
-            pi_pid: s.pi_pid,
-            connected: s.conn_id.is_some(),
-            cwd: s.cwd.clone(),
-            extension_version: s.extension_version.clone(),
-            protocol: s.protocol,
-            connected_at: s.connected_at,
-            last_seen: if s.conn_id.is_some() {
-                now_ms()
-            } else {
-                s.last_seen
-            },
-        })
-        .collect();
+    let now = now_ms();
+    let connected_count = st.sessions.values().filter(|s| s.conn_id.is_some()).count();
+    let total_count = st.sessions.len();
+    let session_counts = SessionCounts {
+        connected: connected_count,
+        disconnected: total_count.saturating_sub(connected_count),
+        total: total_count,
+    };
+    let warm_agents = st.hosted.warm_ids();
+    let (sessions, sessions_truncated) = if include_sessions == Some(false) {
+        (Vec::new(), false)
+    } else {
+        // Sessions owning live/lingering tasks or warm agents stay visible even
+        // after disconnect so `sessions`/`ls`/`top` never lose running work.
+        let mut live_work: HashSet<&str> = HashSet::new();
+        for e in st.registry.tasks.values() {
+            if e.record.status == TaskStatus::Running || e.owns_live_group() {
+                live_work.insert(e.record.session_id.as_str());
+            }
+        }
+        // Prioritize connected sessions, then disconnected-with-live-work, then
+        // (only when `include_disconnected` is set) newest disconnected sessions.
+        let mut selected: Vec<(&str, &SessionEntry, u8)> = st
+            .sessions
+            .iter()
+            .filter_map(|(sid, s)| {
+                if s.conn_id.is_some() {
+                    Some((sid.as_str(), s, 0u8))
+                } else if live_work.contains(sid.as_str()) {
+                    Some((sid.as_str(), s, 1u8))
+                } else if include_disconnected {
+                    Some((sid.as_str(), s, 2u8))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        selected.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| b.1.last_seen.cmp(&a.1.last_seen))
+        });
+        let mut out = Vec::with_capacity(selected.len().min(256));
+        let mut budget = 0usize;
+        let mut truncated = false;
+        for (sid, s, _) in selected {
+            let info = SessionInfo {
+                session_id: sid.to_string(),
+                pi_pid: s.pi_pid,
+                connected: s.conn_id.is_some(),
+                cwd: s.cwd.clone(),
+                extension_version: s.extension_version.clone(),
+                protocol: s.protocol,
+                connected_at: s.connected_at,
+                last_seen: if s.conn_id.is_some() {
+                    now
+                } else {
+                    s.last_seen
+                },
+            };
+            let approx = 160
+                + info.session_id.len()
+                + info.cwd.as_deref().map_or(0, str::len)
+                + info.extension_version.as_deref().map_or(0, str::len);
+            if !out.is_empty() && budget + approx > STATUS_SESSIONS_BUDGET {
+                truncated = true;
+                break;
+            }
+            budget += approx;
+            out.push(info);
+        }
+        (out, truncated)
+    };
     let running = st
         .registry
         .tasks
@@ -3989,8 +4254,11 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
     Ok(StatusOk {
         version: crate::VERSION.to_string(),
         pid: std::process::id(),
-        uptime_ms: now_ms().saturating_sub(st.started_at_ms),
+        uptime_ms: now.saturating_sub(st.started_at_ms),
         sessions,
+        session_counts: Some(session_counts),
+        sessions_truncated,
+        warm_agents: Some(warm_agents),
         task_counts: TaskCounts { running, terminal },
         agent_capacity: None,
         load_scheduler: Some(load),
@@ -4002,6 +4270,78 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
             .map(|p| p.display().to_string()),
         messaging: Some(messaging),
     })
+}
+
+/// Encode an `EventKind` safely within `MAX_FRAME_SIZE`, replacing an oversized
+/// `AgentRpc` / `AgentUi` / `AgentDetach` / `AgentCommsEvent` payload with a
+/// compact truncated event instead of letting `writer_task` drop it silently.
+fn encode_bounded_event(event: &EventKind) -> OutFrame {
+    let frame = encode_event(event);
+    if frame.bytes.len() <= MAX_FRAME_SIZE as usize {
+        return frame;
+    }
+    let fallback = match event {
+        EventKind::AgentRpc { child_id, record } => {
+            let ev_type = record
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            EventKind::AgentRpc {
+                child_id: child_id.clone(),
+                record: serde_json::json!({
+                    "type": "truncated",
+                    "original_type": ev_type,
+                    "original_bytes": frame.bytes.len(),
+                }),
+            }
+        }
+        EventKind::AgentUi { child_id, request } => {
+            let id = request
+                .get("id")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let method = request
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            EventKind::AgentUi {
+                child_id: child_id.clone(),
+                request: serde_json::json!({
+                    "id": id,
+                    "method": method,
+                    "truncated": true,
+                    "original_bytes": frame.bytes.len(),
+                }),
+            }
+        }
+        EventKind::AgentDetach {
+            child_id,
+            name,
+            last_text,
+        } => EventKind::AgentDetach {
+            child_id: child_id.clone(),
+            name: name.clone(),
+            last_text: crate::proto::truncate_utf8_bytes(
+                last_text,
+                crate::proto::MAX_LAST_TEXT_BYTES,
+            ),
+        },
+        EventKind::AgentCommsEvent {
+            child_id,
+            request_id,
+            reason,
+            message,
+            name,
+        } => EventKind::AgentCommsEvent {
+            child_id: child_id.clone(),
+            request_id: request_id.clone(),
+            reason: reason.clone(),
+            message: crate::proto::truncate_utf8_bytes(message, crate::proto::MAX_LAST_TEXT_BYTES),
+            name: name.clone(),
+        },
+        _ => return frame,
+    };
+    encode_event(&fallback)
 }
 
 /// The bridge's mesh state. Takes the state lock only to clone the bridge
@@ -4623,10 +4963,13 @@ async fn intercom_worker(
             }
             result = port.handle(&op.req) => result,
         };
-        let frame = match &result {
+        let mut frame = match &result {
             Ok(value) => encode_ok_value(&op.id, value),
             Err(error) => encode_error(&op.id, E_BAD_REQUEST, error),
         };
+        if frame.bytes.len() > MAX_FRAME_SIZE as usize {
+            frame = encode_error(&op.id, E_INTERNAL, "response exceeds the 4 MiB frame limit");
+        }
         if out.send(frame).await.is_err() {
             break;
         }
@@ -5477,6 +5820,9 @@ fn finalize_exit(state: &Shared, task_id: &str, outcome: Outcome, leftover: Left
                 &format!("persist {} failed: {e}", entry.record.task_id),
             );
         }
+        // Release the 64 KiB output ring buffer now that the task has exited and
+        // flushed to disk (`handle_output` falls back cleanly to the output file).
+        entry.output.lock().unwrap().ring.release();
         // The command is gone; descendants it backgrounded may not be.
         let pgid = entry.record.pid;
         match leftover {

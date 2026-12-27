@@ -766,7 +766,7 @@ pub async fn cmd_upgrade(home: &Path) -> Result<(), String> {
         outln!("pi-famulus is not running; the next client starts the installed binary");
         return Ok(());
     };
-    let before: StatusOk = conn.roundtrip(RequestKind::Status).await?;
+    let before: StatusOk = conn.roundtrip(RequestKind::status_meta()).await?;
     if before.protocol < PROTOCOL_UPGRADE {
         return Err(format!(
             "the running manager (pid {}, {}, protocol {}) predates in-place upgrade, so it cannot upgrade itself. \
@@ -805,7 +805,7 @@ pub async fn cmd_upgrade(home: &Path) -> Result<(), String> {
         let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await else {
             continue;
         };
-        let Ok(st) = c.roundtrip::<StatusOk>(RequestKind::Status).await else {
+        let Ok(st) = c.roundtrip::<StatusOk>(RequestKind::status_meta()).await else {
             continue;
         };
         if st.pid != before.pid {
@@ -1069,17 +1069,14 @@ async fn tail_file(path: &Path, follow: bool, lines: usize, humanize: bool) -> R
             l.to_string()
         }
     };
-    let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let text = String::from_utf8_lossy(&data);
-    let all: Vec<&str> = text.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    for line in &all[start..] {
+    let (tail, mut offset) = crate::inspect::read_tail_lines(path, lines)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    for line in &tail {
         outln!("{}", render(line));
     }
     if !follow {
         return Ok(());
     }
-    let mut offset = data.len() as u64;
     let mut pending = String::new();
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1246,7 +1243,7 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     let daemon_running = match lifecycle::clean_if_no_daemon(home) {
         Ok(None) => {
             match connect_existing(home, &HelloMode::Cli).await {
-                Ok(mut c) => match c.roundtrip::<StatusOk>(RequestKind::Status).await {
+                Ok(mut c) => match c.roundtrip::<StatusOk>(RequestKind::status_active()).await {
                     Ok(st) => {
                         r.ok("daemon", format!("running, pid {}, hello ok", st.pid));
                         status = Some(st);

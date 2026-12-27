@@ -247,8 +247,9 @@ impl Registry {
         }
     }
 
-    /// §3.3: `<kind prefix>_<8 hex>`, collision-checked against memory + disk.
-    pub fn generate_task_id(&self, kind: TaskKind) -> String {
+    /// §3.3: `<kind prefix>_<8 hex>`, collision-checked against memory + the
+    /// owning session's disk dir (O(1) instead of scanning every session dir).
+    pub fn generate_task_id(&self, kind: TaskKind, session_id: &str) -> String {
         loop {
             let mut b = [0u8; 4];
             crate::proto::random_bytes(&mut b);
@@ -256,15 +257,7 @@ impl Registry {
             if self.tasks.contains_key(&id) {
                 continue;
             }
-            // Check every session dir for a stale record with the same id.
-            let taken_on_disk = fs::read_dir(self.home.join("sessions"))
-                .map(|dirs| {
-                    dirs.flatten().any(|d| {
-                        task_json_path(&self.home, &d.file_name().to_string_lossy(), &id).exists()
-                    })
-                })
-                .unwrap_or(false);
-            if !taken_on_disk {
+            if !task_json_path(&self.home, session_id, &id).exists() {
                 return id;
             }
         }
@@ -419,11 +412,11 @@ mod tests {
     fn task_id_format() {
         let home = temp_home("idfmt");
         let reg = Registry::new(home.clone());
-        let id = reg.generate_task_id(TaskKind::Shell);
+        let id = reg.generate_task_id(TaskKind::Shell, "s1");
         assert!(id.starts_with("sh_"));
         assert_eq!(id.len(), 3 + 8);
         assert!(id[3..].chars().all(|c| c.is_ascii_hexdigit()));
-        let id2 = reg.generate_task_id(TaskKind::Monitor);
+        let id2 = reg.generate_task_id(TaskKind::Monitor, "s1");
         assert!(id2.starts_with("mon_"));
         assert_ne!(id, id2);
         std::fs::remove_dir_all(&home).ok();

@@ -128,8 +128,8 @@ impl Collector {
             })
             .unwrap_or_default();
 
-        self.refresh_agents(&connected).await;
-        self.refresh_events(view.session_prefix.as_deref());
+        let warm_override = daemon.as_ref().and_then(|d| d.warm_agents.clone());
+        self.refresh_agents(&connected, warm_override).await;
 
         let mut tasks = if daemon.is_some() {
             merge_tasks(live_tasks, &self.disk_tasks)
@@ -138,8 +138,9 @@ impl Collector {
         } else {
             live_tasks
         };
+        let sessions = sessions_light(daemon.as_ref(), &tasks, &self.agents);
+        self.refresh_events(view.session_prefix.as_deref(), &sessions);
         overlay_live_signals(&mut self.agents, &mut tasks, &self.events);
-        let sessions = sessions_light(&self.home, daemon.as_ref(), &tasks, &self.agents);
         let kind_slots = kind_slots(&self.home, daemon.as_ref());
         self.last_tasks = tasks.clone();
         self.last_now = now;
@@ -220,29 +221,50 @@ impl Collector {
         })
     }
 
-    async fn refresh_agents(&mut self, connected: &HashSet<String>) {
+    async fn refresh_agents(
+        &mut self,
+        connected: &HashSet<String>,
+        warm_override: Option<Vec<String>>,
+    ) {
         let home = self.home.clone();
         let connected = connected.clone();
-        if let Ok(agents) =
-            tokio::task::spawn_blocking(move || inspect::load_agent_records(&home, &connected))
-                .await
+        if let Ok(agents) = tokio::task::spawn_blocking(move || {
+            inspect::load_agent_records_with_warm(&home, &connected, warm_override.as_deref())
+        })
+        .await
         {
             self.agents = agents;
         }
     }
 
-    fn refresh_events(&mut self, prefix: Option<&str>) {
+    fn refresh_events(&mut self, prefix: Option<&str>, sessions: &BTreeMap<String, SessionView>) {
         if self.event_prefix.as_deref() != prefix {
             self.events.clear();
             self.event_offsets.clear();
             self.event_prefix = prefix.map(str::to_string);
         }
-        for (path, sid) in events::all_event_files(&self.home) {
+        // Only tail daemon events + event files of active/relevant sessions so
+        // 100k+ empty session dirs do not trigger 100k stat() calls per tick.
+        let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(sessions.len() + 1);
+        let mut files: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(sessions.len() + 1);
+        let daemon_path = events::daemon_events_path(&self.home);
+        if prefix.is_none() {
+            active_paths.insert(daemon_path.clone());
+            files.push((daemon_path, None));
+        }
+        for sid in sessions.keys() {
             if let Some(p) = prefix {
-                if !sid.as_deref().is_some_and(|s| s.starts_with(p)) {
+                if !sid.starts_with(p) {
                     continue;
                 }
             }
+            let p = events::session_events_path(&self.home, sid);
+            active_paths.insert(p.clone());
+            files.push((p, Some(sid.clone())));
+        }
+        // Evict stale paths from `event_offsets` so it stays bounded.
+        self.event_offsets.retain(|p, _| active_paths.contains(p));
+        for (path, sid) in files {
             let off = self.event_offsets.get(&path).copied().unwrap_or(0);
             let (new, next) = read_new_events(&path, sid.as_deref(), off);
             self.event_offsets.insert(path, next);
@@ -263,7 +285,7 @@ async fn live_daemon(
     let Ok(mut c) = client::connect_existing(home, &HelloMode::Cli).await else {
         return (None, Vec::new(), None);
     };
-    let st = c.roundtrip(RequestKind::Status).await.ok();
+    let st = c.roundtrip(RequestKind::status_active()).await.ok();
     let (tasks, net) = match &st {
         Some(_) => (
             client::list_tasks(&mut c, None).await.unwrap_or_default(),
@@ -299,31 +321,14 @@ fn orphan_disk(disk: &[TaskRecord]) -> Vec<TaskRecord> {
         .collect()
 }
 
-/// Session list without parsing every `events.jsonl`. Connected rows come from
-/// the daemon; cwd / times are filled from tasks and agents already in memory.
+/// Session list without scanning every empty directory under `sessions/`.
+/// Populated from daemon live sessions plus sessions owning retained tasks or agents.
 fn sessions_light(
-    home: &Path,
     daemon: Option<&StatusOk>,
     tasks: &[TaskRecord],
     agents: &[AgentRecord],
 ) -> BTreeMap<String, SessionView> {
     let mut out = BTreeMap::new();
-    if let Ok(dirs) = std::fs::read_dir(home.join("sessions")) {
-        for d in dirs.flatten() {
-            if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let sid = d.file_name().to_string_lossy().into_owned();
-            out.insert(
-                sid.clone(),
-                SessionView {
-                    session_id: sid,
-                    state: "gone".into(),
-                    ..Default::default()
-                },
-            );
-        }
-    }
     if let Some(d) = daemon {
         for s in &d.sessions {
             let v = out

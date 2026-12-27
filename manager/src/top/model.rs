@@ -1079,8 +1079,16 @@ impl TopState {
             uptime_ms: snap.daemon.as_ref().map(|d| d.uptime_ms),
             live: snap.daemon.is_some(),
             messaging: snap.daemon.as_ref().and_then(|d| d.messaging.clone()),
-            sessions_conn: snap.connected.len(),
-            sessions_tot: snap.sessions.len(),
+            sessions_conn: snap
+                .daemon
+                .as_ref()
+                .and_then(|d| d.session_counts.as_ref().map(|c| c.connected))
+                .unwrap_or(snap.connected.len()),
+            sessions_tot: snap
+                .daemon
+                .as_ref()
+                .and_then(|d| d.session_counts.as_ref().map(|c| c.total))
+                .unwrap_or(snap.sessions.len()),
             agents_used,
             agents_total,
             tasks_run: snap

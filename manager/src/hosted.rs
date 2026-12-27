@@ -126,16 +126,105 @@ impl Hosted {
     }
 
     pub fn watcher_ids(&self, child_id: &str) -> Vec<u64> {
-        self.inner.lock().unwrap().agents.get(child_id).map(|a| a.watchers.iter().copied().collect()).unwrap_or_default()
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .get(child_id)
+            .map(|a| a.watchers.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     pub fn warm_count(&self) -> usize {
-        self.inner.lock().unwrap().agents.values().filter(|a| a.residency == "warm").count()
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .values()
+            .filter(|a| a.residency == "warm")
+            .count()
+    }
+
+    /// IDs of all agents currently loaded in memory (kept during disk GC).
+    pub fn all_ids(&self) -> HashSet<String> {
+        self.inner.lock().unwrap().agents.keys().cloned().collect()
+    }
+
+    /// IDs of currently warm hosted children (for `StatusOk.warm_agents`).
+    pub fn warm_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .values()
+            .filter(|a| a.residency == "warm")
+            .map(|a| a.child_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Evict expired or excess parked/non-warm agents from memory and return
+    /// `(child_id, disk_path)` pairs for the caller to unlink outside any lock.
+    /// Warm/starting/running agents and agents owned by an active session are kept.
+    pub fn evict_parked_for_gc(
+        &self,
+        retention_ms: u64,
+        max_parked: usize,
+        active_sessions: &HashSet<String>,
+        now: u64,
+    ) -> Vec<(String, PathBuf)> {
+        let mut g = self.inner.lock().unwrap();
+        let home = g.home.clone();
+        let dir = home.join("agents");
+        let mut remove_ids: Vec<String> = Vec::new();
+        let mut kept_parked: Vec<(u64, String)> = Vec::new();
+
+        for (id, agent) in &g.agents {
+            if agent.residency == "warm"
+                || agent.activity == "running"
+                || agent.activity == "starting"
+            {
+                continue;
+            }
+            if active_sessions.contains(&agent.parent_session) {
+                continue;
+            }
+            let ts = agent.idle_since.unwrap_or(0);
+            if now.saturating_sub(ts) >= retention_ms {
+                remove_ids.push(id.clone());
+            } else {
+                kept_parked.push((ts, id.clone()));
+            }
+        }
+        if kept_parked.len() > max_parked {
+            kept_parked.sort_by_key(|(ts, _)| *ts);
+            let excess = kept_parked.len() - max_parked;
+            for (_, id) in kept_parked.into_iter().take(excess) {
+                remove_ids.push(id);
+            }
+        }
+        let mut out = Vec::with_capacity(remove_ids.len());
+        for id in remove_ids {
+            if let Some(agent) = g.agents.remove(&id) {
+                if let Some(file) = agent.session_file {
+                    if g.by_file.get(&file).map(String::as_str) == Some(id.as_str()) {
+                        g.by_file.remove(&file);
+                    }
+                }
+                out.push((id.clone(), dir.join(format!("{id}.json"))));
+            }
+        }
+        out
     }
 
     pub fn auth_child(&self, child_id: &str, token: &str) -> Result<String, ProtoError> {
         let g = self.inner.lock().unwrap();
-        let agent = g.agents.get(child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+        let agent = g
+            .agents
+            .get(child_id)
+            .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
         if agent.token != token {
             return Err(ProtoError::new(E_FORBIDDEN, "bad child token"));
         }
@@ -149,7 +238,12 @@ impl Hosted {
     }
 
     pub fn child_of_conn(&self, child_id: &str) -> Option<u64> {
-        self.inner.lock().unwrap().agents.get(child_id).and_then(|a| a.child_conn)
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .get(child_id)
+            .and_then(|a| a.child_conn)
     }
 
     /// Parent extensions may touch only their own children. A hosted child may
@@ -165,7 +259,10 @@ impl Hosted {
         sibling_input: bool,
     ) -> Result<(), ProtoError> {
         let g = self.inner.lock().unwrap();
-        let agent = g.agents.get(target).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+        let agent = g
+            .agents
+            .get(target)
+            .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
         match role {
             "cli" => Ok(()),
             "child" => {
@@ -174,24 +271,42 @@ impl Hosted {
                     return Ok(());
                 }
                 if !sibling_input {
-                    return Err(ProtoError::new(E_FORBIDDEN, "a hosted child cannot address that agent"));
+                    return Err(ProtoError::new(
+                        E_FORBIDDEN,
+                        "a hosted child cannot address that agent",
+                    ));
                 }
                 match g.agents.get(me) {
-                    Some(mine) if mine.parent_session == agent.parent_session && mine.run_id == agent.run_id => Ok(()),
-                    _ => Err(ProtoError::new(E_FORBIDDEN, "a hosted child cannot address that agent")),
+                    Some(mine)
+                        if mine.parent_session == agent.parent_session
+                            && mine.run_id == agent.run_id =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(ProtoError::new(
+                        E_FORBIDDEN,
+                        "a hosted child cannot address that agent",
+                    )),
                 }
             }
             _ => {
                 if session_id == Some(agent.parent_session.as_str()) {
                     Ok(())
                 } else {
-                    Err(ProtoError::new(E_FORBIDDEN, "that subagent belongs to another session"))
+                    Err(ProtoError::new(
+                        E_FORBIDDEN,
+                        "that subagent belongs to another session",
+                    ))
                 }
             }
         }
     }
 
-    pub fn lookup(&self, session_id: Option<&str>, session_file: Option<&str>) -> Option<crate::proto::HostedNotice> {
+    pub fn lookup(
+        &self,
+        session_id: Option<&str>,
+        session_file: Option<&str>,
+    ) -> Option<crate::proto::HostedNotice> {
         let g = self.inner.lock().unwrap();
         let id = resolve_id(&g, session_id, session_file)?;
         g.agents.get(&id).map(|a| a.notice())
@@ -199,25 +314,36 @@ impl Hosted {
 
     /// Parent session that owns this hosted child.
     pub fn parent_of(&self, child_id: &str) -> Option<String> {
-        self.inner.lock().unwrap().agents.get(child_id).map(|a| a.parent_session.clone())
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .get(child_id)
+            .map(|a| a.parent_session.clone())
     }
 
     /// Same-run siblings, including the caller. A hosted child uses this to address peers.
     pub fn peers(&self, child_id: &str) -> Vec<Value> {
+        const MAX_PEERS: usize = 128;
         let g = self.inner.lock().unwrap();
-        let Some(me) = g.agents.get(child_id) else { return Vec::new() };
+        let Some(me) = g.agents.get(child_id) else {
+            return Vec::new();
+        };
         let parent = me.parent_session.clone();
         let run = me.run_id.clone();
         g.agents
             .values()
             .filter(|a| a.parent_session == parent && a.run_id == run)
-            .map(|a| json!({
-                "child_id": a.child_id,
-                "name": a.name,
-                "run_id": a.run_id,
-                "activity": a.activity,
-                "residency": a.residency,
-            }))
+            .take(MAX_PEERS)
+            .map(|a| {
+                json!({
+                    "child_id": a.child_id,
+                    "name": a.name,
+                    "run_id": a.run_id,
+                    "activity": a.activity,
+                    "residency": a.residency,
+                })
+            })
             .collect()
     }
 
@@ -240,9 +366,9 @@ impl Hosted {
     /// Interactive pi opened a parked session file: the daemon will not respawn it.
     pub fn claim_owner(&self, session_id: &str, session_file: Option<&str>) -> Option<String> {
         let mut g = self.inner.lock().unwrap();
-        let id = session_file.and_then(|f| g.by_file.get(f).cloned()).filter(|id| {
-            g.agents.get(id).is_some_and(|a| a.residency == "parked")
-        })?;
+        let id = session_file
+            .and_then(|f| g.by_file.get(f).cloned())
+            .filter(|id| g.agents.get(id).is_some_and(|a| a.residency == "parked"))?;
         let home = g.home.clone();
         if let Some(agent) = g.agents.get_mut(&id) {
             agent.parent_session = session_id.to_string();
@@ -273,14 +399,20 @@ impl Hosted {
                 if agent.parent_session_claimed_externally() {
                     return Err(ProtoError::new(
                         E_FORBIDDEN,
-                        format!("{child_id} is open in pi session {}; ask the user or wait", agent.parent_session),
+                        format!(
+                            "{child_id} is open in pi session {}; ask the user or wait",
+                            agent.parent_session
+                        ),
                     ));
                 }
                 if agent.residency == "warm" {
                     if agent.parent_session != parent_session {
                         return Err(ProtoError::new(
                             E_FORBIDDEN,
-                            format!("child {child_id} is hosted for session {}", agent.parent_session),
+                            format!(
+                                "child {child_id} is hosted for session {}",
+                                agent.parent_session
+                            ),
                         ));
                     }
                     return Ok(agent.public_json());
@@ -290,14 +422,29 @@ impl Hosted {
         let token = fresh_token();
         env.insert("PI_FAMULUS_CHILD_ID".into(), child_id.to_string());
         env.insert("PI_FAMULUS_CHILD_TOKEN".into(), token.clone());
-        env.insert("PI_FAMULUS_HOME".into(), self.inner.lock().unwrap().home.display().to_string());
+        env.insert(
+            "PI_FAMULUS_HOME".into(),
+            self.inner.lock().unwrap().home.display().to_string(),
+        );
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
         let generation = {
             let mut g = self.inner.lock().unwrap();
-            let generation = g.agents.get(child_id).map(|a| a.generation + 1).unwrap_or(1);
-            let agent = g.agents.entry(child_id.to_string()).or_insert_with(|| Agent::new(
-                child_id, parent_session, run_id, name, &token, argv.clone(), cwd.clone(),
-            ));
+            let generation = g
+                .agents
+                .get(child_id)
+                .map(|a| a.generation + 1)
+                .unwrap_or(1);
+            let agent = g.agents.entry(child_id.to_string()).or_insert_with(|| {
+                Agent::new(
+                    child_id,
+                    parent_session,
+                    run_id,
+                    name,
+                    &token,
+                    argv.clone(),
+                    cwd.clone(),
+                )
+            });
             agent.parent_session = parent_session.to_string();
             agent.run_id = run_id.to_string();
             agent.name = name.to_string();
@@ -324,11 +471,31 @@ impl Hosted {
                 agent.pid = pid;
             }
         }
-        self.pump(child_id.to_string(), generation, proc.stdout, proc.stderr, proc.stdin, stdin_rx, proc.child);
-        let state = match self.rpc_ready(child_id, "get_state", "", "daemon", None).await {
+        self.pump(
+            child_id.to_string(),
+            generation,
+            proc.stdout,
+            proc.stderr,
+            proc.stdin,
+            stdin_rx,
+            proc.child,
+            #[cfg(unix)]
+            proc.status_read,
+        );
+        let state = match self
+            .rpc_ready(child_id, "get_state", "", "daemon", None)
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
-                let pid = self.inner.lock().unwrap().agents.get(child_id).map(|a| a.pid).unwrap_or(0);
+                let pid = self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .agents
+                    .get(child_id)
+                    .map(|a| a.pid)
+                    .unwrap_or(0);
                 self.mark_failed(child_id, &e.message);
                 if pid != 0 {
                     let _ = task::signal_group(pid, task::SIGKILL);
@@ -358,7 +525,10 @@ impl Hosted {
             let mut g = self.inner.lock().unwrap();
             if let Some(agent) = g.agents.get_mut(child_id) {
                 if agent.activity == "starting" {
-                    let streaming = state.get("isStreaming").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let streaming = state
+                        .get("isStreaming")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if streaming {
                         agent.activity = "running".into();
                     } else {
@@ -370,7 +540,10 @@ impl Hosted {
         }
         self.emit_state(child_id);
         let g = self.inner.lock().unwrap();
-        g.agents.get(child_id).map(|a| a.public_json()).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "child vanished"))
+        g.agents
+            .get(child_id)
+            .map(|a| a.public_json())
+            .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "child vanished"))
     }
 
     pub async fn rpc(
@@ -382,7 +555,10 @@ impl Hosted {
         since: Option<&str>,
     ) -> Result<Value, ProtoError> {
         if source.starts_with("ch_") && source != child_id && !self.same_run(source, child_id) {
-            return Err(ProtoError::new(E_FORBIDDEN, "cross-run messaging not allowed"));
+            return Err(ProtoError::new(
+                E_FORBIDDEN,
+                "cross-run messaging not allowed",
+            ));
         }
         self.ensure_warm(child_id).await?;
         self.rpc_ready(child_id, op, text, source, since).await
@@ -401,16 +577,28 @@ impl Hosted {
         let (tx, rx) = oneshot::channel();
         {
             let mut g = self.inner.lock().unwrap();
-            let agent = g.agents.get_mut(child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+            let agent = g
+                .agents
+                .get_mut(child_id)
+                .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
             if source == "user" {
                 agent.driver = "user".into();
                 agent.last_user_ms = Some(now_ms());
                 agent.user_spoke = true;
                 agent.idle_since = None;
             }
-            let stdin = agent.stdin.clone().ok_or_else(|| ProtoError::new(crate::proto::E_INTERNAL, "child has no stdin"))?;
-            agent.pending.insert(id, tx);
-            stdin.send(line).map_err(|_| ProtoError::new(crate::proto::E_INTERNAL, "child stdin closed"))?;
+            let stdin = agent
+                .stdin
+                .clone()
+                .ok_or_else(|| ProtoError::new(crate::proto::E_INTERNAL, "child has no stdin"))?;
+            agent.pending.insert(id.clone(), tx);
+            if stdin.send(line).is_err() {
+                agent.pending.remove(&id);
+                return Err(ProtoError::new(
+                    crate::proto::E_INTERNAL,
+                    "child stdin closed",
+                ));
+            }
         }
         if source == "user" {
             self.emit_state(child_id);
@@ -418,23 +606,43 @@ impl Hosted {
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await {
             Ok(Ok(v)) => {
                 if v.get("success").and_then(|s| s.as_bool()) == Some(false) {
-                    let msg = v.get("error").and_then(|e| e.as_str()).unwrap_or("rpc command failed");
+                    let msg = v
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("rpc command failed");
                     return Err(ProtoError::new(E_BAD_REQUEST, msg));
                 }
                 let mut data = v.get("data").cloned().unwrap_or(json!({}));
-                let driver = self.inner.lock().unwrap().agents.get(child_id).map(|a| a.driver.clone());
+                let driver = self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .agents
+                    .get(child_id)
+                    .map(|a| a.driver.clone());
                 if let (Some(obj), Some(driver)) = (data.as_object_mut(), driver) {
                     obj.insert("driver".into(), json!(driver));
                 }
                 Ok(data)
             }
-            _ => Err(ProtoError::new(crate::proto::E_INTERNAL, "hosted pi did not answer")),
+            _ => {
+                if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+                    agent.pending.remove(&id);
+                }
+                Err(ProtoError::new(
+                    crate::proto::E_INTERNAL,
+                    "hosted pi did not answer",
+                ))
+            }
         }
     }
 
     pub fn watch(&self, child_id: &str, conn_id: u64) -> Result<(), ProtoError> {
         let mut g = self.inner.lock().unwrap();
-        let agent = g.agents.get_mut(child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+        let agent = g
+            .agents
+            .get_mut(child_id)
+            .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
         agent.watchers.insert(conn_id);
         Ok(())
     }
@@ -464,8 +672,15 @@ impl Hosted {
     ) -> Result<String, ProtoError> {
         let (parent, name, child_conn) = {
             let g = self.inner.lock().unwrap();
-            let agent = g.agents.get(child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
-            (agent.parent_session.clone(), agent.name.clone(), agent.child_conn)
+            let agent = g
+                .agents
+                .get(child_id)
+                .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+            (
+                agent.parent_session.clone(),
+                agent.name.clone(),
+                agent.child_conn,
+            )
         };
         if reason != "need_decision" {
             self.send_notice(Notice {
@@ -482,7 +697,12 @@ impl Hosted {
             return Ok("ok".into());
         }
         let (tx, rx) = oneshot::channel();
-        self.inner.lock().unwrap().agents.get_mut(child_id).map(|a| a.comms.insert(request_id.to_string(), tx));
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut(child_id)
+            .map(|a| a.comms.insert(request_id.to_string(), tx));
         self.send_notice(Notice {
             parent_session: parent,
             child_id: child_id.to_string(),
@@ -497,11 +717,24 @@ impl Hosted {
         let _ = child_conn;
         match tokio::time::timeout(DECISION_TIMEOUT, rx).await {
             Ok(Ok(reply)) => Ok(reply),
-            _ => Ok("Supervisor did not respond within 10 minutes; decide yourself and continue.".into()),
+            _ => {
+                if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+                    agent.comms.remove(request_id);
+                }
+                Ok(
+                    "Supervisor did not respond within 10 minutes; decide yourself and continue."
+                        .into(),
+                )
+            }
         }
     }
 
-    pub fn comms_reply(&self, request_id: &str, child_id: &str, message: &str) -> Result<(), ProtoError> {
+    pub fn comms_reply(
+        &self,
+        request_id: &str,
+        child_id: &str,
+        message: &str,
+    ) -> Result<(), ProtoError> {
         let mut g = self.inner.lock().unwrap();
         if let Some(agent) = g.agents.get_mut(child_id) {
             if let Some(tx) = agent.comms.remove(request_id) {
@@ -509,10 +742,19 @@ impl Hosted {
                 return Ok(());
             }
         }
-        Err(ProtoError::new(E_NOT_FOUND, "no pending decision with that request_id"))
+        Err(ProtoError::new(
+            E_NOT_FOUND,
+            "no pending decision with that request_id",
+        ))
     }
 
-    pub fn cache(&self, child_id: &str, expires_at: Option<u64>, tier: Option<String>, lifetime_ms: Option<u64>) {
+    pub fn cache(
+        &self,
+        child_id: &str,
+        expires_at: Option<u64>,
+        tier: Option<String>,
+        lifetime_ms: Option<u64>,
+    ) {
         let home = {
             let mut g = self.inner.lock().unwrap();
             if let Some(agent) = g.agents.get_mut(child_id) {
@@ -528,7 +770,13 @@ impl Hosted {
         self.emit_state(child_id);
     }
 
-    pub fn ui_response(&self, child_id: &str, rpc_id: &str, value: &Value, cancelled: bool) -> Result<(), ProtoError> {
+    pub fn ui_response(
+        &self,
+        child_id: &str,
+        rpc_id: &str,
+        value: &Value,
+        cancelled: bool,
+    ) -> Result<(), ProtoError> {
         let line = if cancelled {
             json!({"type":"extension_ui_response","id": rpc_id, "cancelled": true}).to_string()
         } else {
@@ -545,9 +793,17 @@ impl Hosted {
             body.to_string()
         };
         let g = self.inner.lock().unwrap();
-        let agent = g.agents.get(child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
-        let stdin = agent.stdin.clone().ok_or_else(|| ProtoError::new(crate::proto::E_INTERNAL, "child is not warm"))?;
-        stdin.send(line).map_err(|_| ProtoError::new(crate::proto::E_INTERNAL, "child stdin closed"))?;
+        let agent = g
+            .agents
+            .get(child_id)
+            .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+        let stdin = agent
+            .stdin
+            .clone()
+            .ok_or_else(|| ProtoError::new(crate::proto::E_INTERNAL, "child is not warm"))?;
+        stdin
+            .send(line)
+            .map_err(|_| ProtoError::new(crate::proto::E_INTERNAL, "child stdin closed"))?;
         Ok(())
     }
 
@@ -559,7 +815,10 @@ impl Hosted {
     pub async fn takeover(&self, child_id: &str) -> Result<(), ProtoError> {
         let pid = {
             let g = self.inner.lock().unwrap();
-            g.agents.get(child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?.pid
+            g.agents
+                .get(child_id)
+                .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?
+                .pid
         };
         if pid != 0 {
             self.rpc_nowait(child_id, "abort");
@@ -572,7 +831,11 @@ impl Hosted {
     pub fn on_parent_closed(&self, parent_session: &str) {
         let ids: Vec<String> = {
             let g = self.inner.lock().unwrap();
-            g.agents.iter().filter(|(_, a)| a.parent_session == parent_session && a.activity == "running").map(|(id, _)| id.clone()).collect()
+            g.agents
+                .iter()
+                .filter(|(_, a)| a.parent_session == parent_session && a.activity == "running")
+                .map(|(id, _)| id.clone())
+                .collect()
         };
         for id in ids {
             self.rpc_nowait(&id, "abort");
@@ -583,12 +846,18 @@ impl Hosted {
     /// if it has not reconnected. `deadline_ms` is on the daemon clock.
     pub fn schedule_parent_close(&self, parent_session: &str, deadline_ms: u64) {
         let mut g = self.inner.lock().unwrap();
-        g.parent_close.entry(parent_session.to_string()).or_insert(deadline_ms);
+        g.parent_close
+            .entry(parent_session.to_string())
+            .or_insert(deadline_ms);
     }
 
     /// Same-session Hello: the parent came back before the abort was due.
     pub fn cancel_parent_close(&self, parent_session: &str) {
-        self.inner.lock().unwrap().parent_close.remove(parent_session);
+        self.inner
+            .lock()
+            .unwrap()
+            .parent_close
+            .remove(parent_session);
     }
 
     pub fn tick(&self, now: u64) -> Vec<String> {
@@ -597,15 +866,37 @@ impl Hosted {
         let mut detach = Vec::new();
         {
             let g = self.inner.lock().unwrap();
-            let warm_idle: Vec<(String, u64)> = g.agents.values().filter(|a| a.residency == "warm" && a.activity != "running" && a.activity != "starting").map(|a| (a.child_id.clone(), a.idle_since.unwrap_or(now))).collect();
+            let warm_idle: Vec<(String, u64)> = g
+                .agents
+                .values()
+                .filter(|a| {
+                    a.residency == "warm" && a.activity != "running" && a.activity != "starting"
+                })
+                .map(|a| (a.child_id.clone(), a.idle_since.unwrap_or(now)))
+                .collect();
             let mut idle_ids: Vec<String> = warm_idle.iter().map(|(id, _)| id.clone()).collect();
             if warm_idle.len() > limits.max_warm {
-                idle_ids.sort_by_key(|id| warm_idle.iter().find(|(i, _)| i == id).map(|(_, t)| *t).unwrap_or(0));
+                idle_ids.sort_by_key(|id| {
+                    warm_idle
+                        .iter()
+                        .find(|(i, _)| i == id)
+                        .map(|(_, t)| *t)
+                        .unwrap_or(0)
+                });
                 let extra = warm_idle.len().saturating_sub(limits.max_warm);
-                park.extend(idle_ids.iter().take(extra).cloned().map(|id| (id, "warm-cap")));
+                park.extend(
+                    idle_ids
+                        .iter()
+                        .take(extra)
+                        .cloned()
+                        .map(|id| (id, "warm-cap")),
+                );
             }
             for agent in g.agents.values() {
-                if agent.residency != "warm" || agent.activity == "running" || agent.activity == "starting" {
+                if agent.residency != "warm"
+                    || agent.activity == "running"
+                    || agent.activity == "starting"
+                {
                     continue;
                 }
                 let idle = agent.idle_since.unwrap_or(now);
@@ -643,25 +934,43 @@ impl Hosted {
         due
     }
 
-    fn ensure_warm(&self, child_id: &str) -> impl std::future::Future<Output = Result<(), ProtoError>> + '_ {
+    fn ensure_warm(
+        &self,
+        child_id: &str,
+    ) -> impl std::future::Future<Output = Result<(), ProtoError>> + '_ {
         let child_id = child_id.to_string();
         async move {
             let snapshot = {
                 let g = self.inner.lock().unwrap();
-                let agent = g.agents.get(&child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+                let agent = g
+                    .agents
+                    .get(&child_id)
+                    .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
                 if agent.residency == "warm" && agent.stdin.is_some() {
                     return Ok(());
                 }
                 if agent.residency == "parked" && agent.parent_session_claimed_externally() {
                     return Err(ProtoError::new(
                         E_FORBIDDEN,
-                        format!("{child_id} is open in pi session {}; ask the user or wait", agent.parent_session),
+                        format!(
+                            "{child_id} is open in pi session {}; ask the user or wait",
+                            agent.parent_session
+                        ),
                     ));
                 }
-                (agent.argv.clone(), agent.cwd.clone(), agent.env.clone(), agent.run_id.clone(), agent.name.clone(), agent.parent_session.clone())
+                (
+                    agent.argv.clone(),
+                    agent.cwd.clone(),
+                    agent.env.clone(),
+                    agent.run_id.clone(),
+                    agent.name.clone(),
+                    agent.parent_session.clone(),
+                )
             };
             let (argv, cwd, env, run_id, name, parent) = snapshot;
-            self.spawn(&parent, &child_id, &run_id, &name, argv, cwd, env).await.map(|_| ())
+            self.spawn(&parent, &child_id, &run_id, &name, argv, cwd, env)
+                .await
+                .map(|_| ())
         }
     }
 
@@ -669,7 +978,10 @@ impl Hosted {
         let (parent, name) = {
             let mut g = self.inner.lock().unwrap();
             let home = g.home.clone();
-            let agent = g.agents.get_mut(child_id).ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+            let agent = g
+                .agents
+                .get_mut(child_id)
+                .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
             agent.park_scheduled = true;
             agent.stdin.take();
             agent.residency = "parked".into();
@@ -682,28 +994,46 @@ impl Hosted {
         };
         self.emit_state(child_id);
         let home = self.inner.lock().unwrap().home.clone();
-        crate::events::emit(&home, Some(&parent), "agent.park", Some(child_id), json!({ "reason": reason, "name": name }));
+        crate::events::emit(
+            &home,
+            Some(&parent),
+            "agent.park",
+            Some(child_id),
+            json!({ "reason": reason, "name": name }),
+        );
         Ok(())
     }
 
     fn release_driver(&self, child_id: &str) {
         let notice = {
             let mut g = self.inner.lock().unwrap();
-            let Some(agent) = g.agents.get_mut(child_id) else { return };
+            let Some(agent) = g.agents.get_mut(child_id) else {
+                return;
+            };
             if agent.driver != "user" {
                 return;
             }
             agent.driver = "parent".into();
             let spoke = agent.user_spoke;
             agent.user_spoke = false;
-            spoke.then(|| (agent.parent_session.clone(), agent.name.clone(), agent.last_text.clone()))
+            spoke.then(|| {
+                (
+                    agent.parent_session.clone(),
+                    agent.name.clone(),
+                    agent.last_text.clone(),
+                )
+            })
         };
         self.emit_state(child_id);
         if let Some((parent, name, last_text)) = notice {
             self.send_notice(Notice {
                 parent_session: parent,
                 child_id: child_id.to_string(),
-                event: EventKind::AgentDetach { child_id: child_id.to_string(), name, last_text },
+                event: EventKind::AgentDetach {
+                    child_id: child_id.to_string(),
+                    name,
+                    last_text,
+                },
             });
         }
     }
@@ -735,7 +1065,11 @@ impl Hosted {
             let event = agent.state_event();
             let parent = agent.parent_session.clone();
             drop(g);
-            self.send_notice(Notice { parent_session: parent, child_id: child_id.to_string(), event });
+            self.send_notice(Notice {
+                parent_session: parent,
+                child_id: child_id.to_string(),
+                event,
+            });
         }
     }
 
@@ -753,6 +1087,7 @@ impl Hosted {
         mut stdin: tokio::process::ChildStdin,
         mut rx: mpsc::UnboundedReceiver<String>,
         mut child: tokio::process::Child,
+        #[cfg(unix)] status_read: std::os::fd::OwnedFd,
     ) {
         let hosted = self.clone();
         let out_id = child_id.clone();
@@ -777,7 +1112,10 @@ impl Hosted {
                 if hosted_in.generation_of(&in_id) != Some(generation) {
                     break;
                 }
-                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.write_all(b"\n").await.is_err() || stdin.flush().await.is_err() {
+                if stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                    || stdin.flush().await.is_err()
+                {
                     break;
                 }
             }
@@ -785,17 +1123,26 @@ impl Hosted {
         });
         let hosted_wait = self.clone();
         tokio::spawn(async move {
+            #[cfg(unix)]
+            let _keep_status_read = status_read;
             let status = child.wait().await;
             hosted_wait.on_exit(&child_id, generation, status.ok().and_then(|s| s.code()));
         });
     }
 
     fn generation_of(&self, child_id: &str) -> Option<u64> {
-        self.inner.lock().unwrap().agents.get(child_id).map(|a| a.generation)
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .get(child_id)
+            .map(|a| a.generation)
     }
 
     fn on_line(&self, child_id: &str, generation: u64, line: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else { return };
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
         let mut completed: Option<oneshot::Sender<Value>> = None;
         #[allow(unused_assignments)]
         let mut parent = None;
@@ -805,7 +1152,9 @@ impl Hosted {
         let mut persist_settle = false;
         {
             let mut g = self.inner.lock().unwrap();
-            let Some(agent) = g.agents.get_mut(child_id) else { return };
+            let Some(agent) = g.agents.get_mut(child_id) else {
+                return;
+            };
             if agent.generation != generation {
                 return;
             }
@@ -843,14 +1192,18 @@ impl Hosted {
                     }
                     "message_end" => {
                         if let Some(text) = assistant_text(&value) {
-                            agent.last_text = text;
+                            agent.last_text =
+                                proto::truncate_utf8_bytes(&text, proto::MAX_LAST_TEXT_BYTES);
                         }
                     }
                     "extension_ui_request" => {
                         let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
                         let dialog = matches!(method, "select" | "confirm" | "input" | "editor");
                         if dialog && agent.watchers.is_empty() {
-                            ui_cancel = value.get("id").and_then(|i| i.as_str()).map(|s| s.to_string());
+                            ui_cancel = value
+                                .get("id")
+                                .and_then(|i| i.as_str())
+                                .map(|s| s.to_string());
                             forward = false;
                         }
                     }
@@ -871,18 +1224,35 @@ impl Hosted {
         if let Some(rpc_id) = ui_cancel {
             let _ = self.ui_response(child_id, &rpc_id, &json!({"cancelled": true}), true);
             let home = self.inner.lock().unwrap().home.clone();
-            crate::events::emit(&home, parent.as_deref(), "agent.ui_cancelled", Some(child_id), json!({ "rpc_id": rpc_id }));
+            crate::events::emit(
+                &home,
+                parent.as_deref(),
+                "agent.ui_cancelled",
+                Some(child_id),
+                json!({ "rpc_id": rpc_id }),
+            );
         }
         for id in capped {
             let _ = self.park_inner(&id, "warm-cap");
         }
         if forward {
-            let event = if value.get("type").and_then(|t| t.as_str()) == Some("extension_ui_request") {
-                EventKind::AgentUi { child_id: child_id.to_string(), request: value }
-            } else {
-                EventKind::AgentRpc { child_id: child_id.to_string(), record: value }
-            };
-            self.send_notice(Notice { parent_session: parent.unwrap_or_default(), child_id: child_id.to_string(), event });
+            let event =
+                if value.get("type").and_then(|t| t.as_str()) == Some("extension_ui_request") {
+                    EventKind::AgentUi {
+                        child_id: child_id.to_string(),
+                        request: value,
+                    }
+                } else {
+                    EventKind::AgentRpc {
+                        child_id: child_id.to_string(),
+                        record: value,
+                    }
+                };
+            self.send_notice(Notice {
+                parent_session: parent.unwrap_or_default(),
+                child_id: child_id.to_string(),
+                event,
+            });
             self.emit_state(child_id);
         }
     }
@@ -894,7 +1264,11 @@ impl Hosted {
                 agent.stderr.push_str(line);
                 agent.stderr.push('\n');
                 if agent.stderr.len() > 4000 {
-                    agent.stderr = agent.stderr.split_off(agent.stderr.len() - 4000);
+                    let mut cut = agent.stderr.len() - 4000;
+                    while cut < agent.stderr.len() && !agent.stderr.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    agent.stderr = agent.stderr.split_off(cut);
                 }
             }
         }
@@ -905,7 +1279,9 @@ impl Hosted {
         let parent = {
             let mut g = self.inner.lock().unwrap();
             let home = g.home.clone();
-            let Some(agent) = g.agents.get_mut(child_id) else { return };
+            let Some(agent) = g.agents.get_mut(child_id) else {
+                return;
+            };
             if agent.generation != generation {
                 return;
             }
@@ -918,24 +1294,48 @@ impl Hosted {
                     agent.activity = "idle".into();
                 }
             } else if code == Some(0) {
-                agent.residency = if agent.session_file.is_some() { "parked".into() } else { "none".into() };
+                agent.residency = if agent.session_file.is_some() {
+                    "parked".into()
+                } else {
+                    "none".into()
+                };
                 agent.activity = "idle".into();
             } else {
                 agent.activity = "failed".into();
-                agent.residency = if agent.session_file.is_some() { "parked".into() } else { "none".into() };
+                agent.residency = if agent.session_file.is_some() {
+                    "parked".into()
+                } else {
+                    "none".into()
+                };
                 failed = true;
             }
             agent.idle_since = Some(now_ms());
             for (_, tx) in agent.pending.drain() {
                 let _ = tx.send(json!({"success": false, "error": "process exited"}));
             }
+            for (_, tx) in agent.comms.drain() {
+                let _ = tx.send("Hosted child exited before supervisor replied.".into());
+            }
             agent.persist(&home);
             parent
         };
         if failed {
-            let err = self.inner.lock().unwrap().agents.get(child_id).map(|a| a.stderr.clone()).unwrap_or_default();
+            let err = self
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get(child_id)
+                .map(|a| a.stderr.clone())
+                .unwrap_or_default();
             let home = self.inner.lock().unwrap().home.clone();
-            crate::events::emit(&home, Some(&parent), "agent.exit", Some(child_id), json!({ "error": err, "exit_code": code }));
+            crate::events::emit(
+                &home,
+                Some(&parent),
+                "agent.exit",
+                Some(child_id),
+                json!({ "error": err, "exit_code": code }),
+            );
         }
         self.emit_state(child_id);
     }
@@ -943,17 +1343,61 @@ impl Hosted {
     fn load(&self) {
         let home = self.inner.lock().unwrap().home.clone();
         let dir = home.join("agents");
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let retention_ms = crate::gc::parked_agent_retention_ms(&home)
+            .unwrap_or(crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS);
+        let now = now_ms();
+        // Sort newest-first by file mtime so a directory with thousands of
+        // historical parked records only loads recent entries within the cap
+        // (older expired records are swept asynchronously by `run_agent_gc`).
+        let mut files: Vec<(u64, PathBuf)> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    return None;
+                }
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                Some((mtime, path))
+            })
+            .collect();
+        files.sort_by_key(|b| std::cmp::Reverse(b.0));
+        let mut loaded_parked = 0usize;
+        for (mtime, path) in files {
+            // Fast skip: once we already loaded MAX_PARKED_AGENTS newer files,
+            // only inspect older files if they were modified within retention
+            // (and still skip parked ones beyond cap).
+            let expired = mtime > 0 && now.saturating_sub(mtime) >= retention_ms;
+            if expired && loaded_parked >= crate::gc::MAX_PARKED_AGENTS {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else { continue };
-            let Ok(disk) = serde_json::from_slice::<DiskAgent>(&bytes) else { continue };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(disk) = serde_json::from_slice::<DiskAgent>(&bytes) else {
+                continue;
+            };
+            let dirty =
+                disk.residency != "parked" || disk.activity != "idle" || disk.driver != "parent";
+            if !dirty && (expired || loaded_parked >= crate::gc::MAX_PARKED_AGENTS) {
+                continue;
+            }
             let mut agent = Agent::new(
-                &disk.child_id, &disk.parent_session, &disk.run_id, &disk.name, &disk.token,
-                disk.argv, disk.cwd,
+                &disk.child_id,
+                &disk.parent_session,
+                &disk.run_id,
+                &disk.name,
+                &disk.token,
+                disk.argv,
+                disk.cwd,
             );
             agent.residency = "parked".into();
             agent.activity = "idle".into();
@@ -963,10 +1407,18 @@ impl Hosted {
             agent.cache_expires_at = disk.cache_expires_at;
             agent.cache_lifetime_ms = disk.cache_lifetime_ms;
             agent.pi_version = disk.pi_version;
-            agent.last_text = disk.last_text;
+            agent.last_text =
+                proto::truncate_utf8_bytes(&disk.last_text, proto::MAX_LAST_TEXT_BYTES);
             agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
-            agent.persist(&home);
+            agent.idle_since = Some(if mtime > 0 { mtime } else { now });
+            // Only rewrite on disk when state actually changed (e.g. a crashed
+            // daemon left residency == "warm"); avoids rewriting thousands of
+            // unchanged parked files on every handover/startup.
+            if dirty {
+                agent.persist(&home);
+            }
+            loaded_parked += 1;
             let mut g = self.inner.lock().unwrap();
             if let Some(file) = agent.session_file.clone() {
                 g.by_file.insert(file, agent.child_id.clone());
@@ -978,7 +1430,9 @@ impl Hosted {
 
 fn over_cap_ids(g: &Inner) -> Vec<String> {
     let limits = limits_of(&g.home);
-    let mut idle: Vec<(String, u64)> = g.agents.values()
+    let mut idle: Vec<(String, u64)> = g
+        .agents
+        .values()
         .filter(|a| a.residency == "warm" && a.activity != "running" && a.activity != "starting")
         .map(|a| (a.child_id.clone(), a.idle_since.unwrap_or(0)))
         .collect();
@@ -995,7 +1449,12 @@ fn resolve_id(g: &Inner, session_id: Option<&str>, session_file: Option<&str>) -
         if g.agents.contains_key(s) {
             return Some(s.to_string());
         }
-        if let Some(id) = g.agents.values().find(|a| a.pi_session_id.as_deref() == Some(s)).map(|a| a.child_id.clone()) {
+        if let Some(id) = g
+            .agents
+            .values()
+            .find(|a| a.pi_session_id.as_deref() == Some(s))
+            .map(|a| a.child_id.clone())
+        {
             return Some(id);
         }
     }
@@ -1020,7 +1479,15 @@ async fn wait_pid_gone(pid: u32) {
 }
 
 impl Agent {
-    fn new(child_id: &str, parent: &str, run_id: &str, name: &str, token: &str, argv: Vec<String>, cwd: String) -> Self {
+    fn new(
+        child_id: &str,
+        parent: &str,
+        run_id: &str,
+        name: &str,
+        token: &str,
+        argv: Vec<String>,
+        cwd: String,
+    ) -> Self {
         Agent {
             child_id: child_id.to_string(),
             parent_session: parent.to_string(),
@@ -1135,13 +1602,35 @@ impl Agent {
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
             let path = dir.join(format!("{}.json", self.child_id));
-            if std::fs::write(&path, bytes).is_ok() {
-                // The record holds provider credentials. Only the owner should read it.
+            let tmp = dir.join(format!(
+                ".{}.json.tmp.{}",
+                self.child_id,
+                std::process::id()
+            ));
+            // The record holds provider credentials. Create atomically with 0600 so
+            // it is never readable by other users or half-written on crash.
+            let write_ok = {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&tmp)
+                        .and_then(|mut f| f.write_all(&bytes))
                 }
+                #[cfg(not(unix))]
+                {
+                    std::fs::write(&tmp, &bytes)
+                }
+            };
+            if write_ok.is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
@@ -1165,9 +1654,17 @@ struct Spawned {
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
     pid: u32,
+    /// Kept open for the child's lifetime so writes on the runner's status pipe
+    /// do not EPIPE, then closed automatically when the child exits.
+    #[cfg(unix)]
+    status_read: std::os::fd::OwnedFd,
 }
 
-async fn spawn_rpc(argv: &[String], cwd: &str, env: &HashMap<String, String>) -> std::io::Result<Spawned> {
+async fn spawn_rpc(
+    argv: &[String],
+    cwd: &str,
+    env: &HashMap<String, String>,
+) -> std::io::Result<Spawned> {
     let runner = task::runner_exe()?;
     let mut cmd = crate::sys::command_tokio(runner);
     cmd.arg("__rpc");
@@ -1179,14 +1676,16 @@ async fn spawn_rpc(argv: &[String], cwd: &str, env: &HashMap<String, String>) ->
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     #[cfg(unix)]
-    let status_write = {
+    let (status_read, status_write) = {
         let life = task::lifeline()?;
         let (status_read, status_write) = crate::sys::pipe_cloexec()?;
         let status_write = crate::sys::dup_cloexec_high(&status_write)?;
-        crate::sys::apply_runner_setup_tokio(&mut cmd, life.read.as_raw_fd(), status_write.as_raw_fd());
-        // Keep the read end alive so a write on the status pipe does not die with EPIPE.
-        std::mem::forget(status_read);
-        status_write
+        crate::sys::apply_runner_setup_tokio(
+            &mut cmd,
+            life.read.as_raw_fd(),
+            status_write.as_raw_fd(),
+        );
+        (status_read, status_write)
     };
     let mut child = cmd.spawn()?;
     #[cfg(unix)]
@@ -1196,17 +1695,38 @@ async fn spawn_rpc(argv: &[String], cwd: &str, env: &HashMap<String, String>) ->
     if let Some(handle) = child.raw_handle() {
         let _ = crate::sys::assign_job(pid, handle);
     }
-    let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("stdin"))?;
-    let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("stdout"))?;
-    let stderr = child.stderr.take().ok_or_else(|| std::io::Error::other("stderr"))?;
-    Ok(Spawned { child, stdin, stdout, stderr, pid })
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("stderr"))?;
+    Ok(Spawned {
+        child,
+        stdin,
+        stdout,
+        stderr,
+        pid,
+        #[cfg(unix)]
+        status_read,
+    })
 }
 
 fn rpc_line(id: &str, op: &str, text: &str, since: Option<&str>) -> String {
     let body = match op {
         "prompt" => json!({"id": id, "type": "prompt", "message": text}),
-        "prompt_steer" => json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": "steer"}),
-        "prompt_follow" => json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": "followUp"}),
+        "prompt_steer" => {
+            json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": "steer"})
+        }
+        "prompt_follow" => {
+            json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": "followUp"})
+        }
         "abort" => json!({"id": id, "type": "abort"}),
         "clear_queue" => json!({"id": id, "type": "clear_queue"}),
         "get_state" => json!({"id": id, "type": "get_state"}),
@@ -1231,8 +1751,16 @@ fn assistant_text(value: &Value) -> Option<String> {
         return None;
     }
     let content = message.get("content")?.as_array()?;
-    let text: String = content.iter().filter_map(|c| c.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("");
-    if text.is_empty() { None } else { Some(text) }
+    let text: String = content
+        .iter()
+        .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 fn fresh_token() -> String {
@@ -1244,40 +1772,69 @@ fn fresh_token() -> String {
 /// How long a crashed parent may stay gone before running children are aborted.
 /// `hosted.parentDisconnectGraceMs` in config.json; 0 (default) aborts immediately.
 pub fn parent_disconnect_grace_ms(home: &Path) -> u64 {
-    let Ok(text) = std::fs::read_to_string(home.join("config.json")) else { return 0 };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return 0 };
-    if let Some(n) = v.get("hosted").and_then(|h| h.get("parentDisconnectGraceMs")).and_then(|n| n.as_u64()) {
+    let Ok(text) = std::fs::read_to_string(home.join("config.json")) else {
+        return 0;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    if let Some(n) = v
+        .get("hosted")
+        .and_then(|h| h.get("parentDisconnectGraceMs"))
+        .and_then(|n| n.as_u64())
+    {
         return n;
     }
     // Detach-on-shutdown claims children survive a socket close; that is only
     // true if abort is delayed. 15s matches the documented reconnect window.
-    let detach = v.get("session").and_then(|s| s.get("detachOnShutdown")).and_then(|n| n.as_bool()) == Some(true);
-    if detach { 15_000 } else { 0 }
+    let detach = v
+        .get("session")
+        .and_then(|s| s.get("detachOnShutdown"))
+        .and_then(|n| n.as_bool())
+        == Some(true);
+    if detach {
+        15_000
+    } else {
+        0
+    }
 }
 
 fn limits_of(home: &Path) -> Limits {
-    let mut limits = Limits { idle_min: 120_000, grace: 15_000, idle_max: 3_600_000, max_warm: 4 };
-    let Ok(text) = std::fs::read_to_string(home.join("config.json")) else { return limits };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return limits };
+    let mut limits = Limits {
+        idle_min: 120_000,
+        grace: 15_000,
+        idle_max: 3_600_000,
+        max_warm: 4,
+    };
+    let Some(v) = crate::lifecycle::cached_config_json(home) else {
+        return limits;
+    };
     if let Some(sub) = v.get("subagent") {
         limits.idle_min = u64_field(sub, "idleMinMs", limits.idle_min);
         limits.grace = u64_field(sub, "idleGraceMs", limits.grace);
         limits.idle_max = u64_field(sub, "idleMaxMs", limits.idle_max);
     }
     if let Some(n) = v.get("maxWarmAgents").and_then(|n| n.as_u64()) {
-        if n >= 1 { limits.max_warm = n as usize; }
+        if n >= 1 {
+            limits.max_warm = n as usize;
+        }
     }
     limits
 }
 
 fn u64_field(v: &Value, key: &str, default: u64) -> u64 {
-    v.get(key).and_then(|n| n.as_u64()).filter(|n| *n > 0).unwrap_or(default)
+    v.get(key)
+        .and_then(|n| n.as_u64())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
 }
 
 fn park_due_at(idle_since: u64, cache_expires_at: Option<u64>, limits: &Limits) -> u64 {
     let min = idle_since.saturating_add(limits.idle_min);
     let max = idle_since.saturating_add(limits.idle_max);
-    let cache = cache_expires_at.map(|e| e.saturating_add(limits.grace)).unwrap_or(min);
+    let cache = cache_expires_at
+        .map(|e| e.saturating_add(limits.grace))
+        .unwrap_or(min);
     min.max(cache).min(max.max(min))
 }
 
@@ -1306,12 +1863,16 @@ mod tests {
             .await
             .expect("the rpc wrapper must exit after stdin is closed")
             .expect("wait");
-        assert!(status.success(), "cat should exit 0 on stdin EOF, got {status}");
+        assert!(
+            status.success(),
+            "cat should exit 0 on stdin EOF, got {status}"
+        );
     }
 
     #[test]
     fn parent_close_grace_is_cancelled_or_expires() {
-        let dir = std::env::temp_dir().join(format!("pi-famulus-hosted-grace-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-grace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         let hosted = Hosted::new(dir.clone(), tx);
@@ -1328,15 +1889,74 @@ mod tests {
 
     #[test]
     fn parent_disconnect_grace_reads_hosted_section() {
-        let dir = std::env::temp_dir().join(format!("pi-famulus-hosted-grace-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "pi-famulus-hosted-grace-cfg-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(parent_disconnect_grace_ms(&dir), 0);
-        std::fs::write(dir.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#,
+        )
+        .unwrap();
         assert_eq!(parent_disconnect_grace_ms(&dir), 15000);
-        std::fs::write(dir.join("config.json"), r#"{"session":{"detachOnShutdown":true}}"#).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"session":{"detachOnShutdown":true}}"#,
+        )
+        .unwrap();
         assert_eq!(parent_disconnect_grace_ms(&dir), 15_000);
-        std::fs::write(dir.join("config.json"), r#"{"session":{"detachOnShutdown":true},"hosted":{"parentDisconnectGraceMs":0}}"#).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"session":{"detachOnShutdown":true},"hosted":{"parentDisconnectGraceMs":0}}"#,
+        )
+        .unwrap();
         assert_eq!(parent_disconnect_grace_ms(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_stderr_handles_multibyte_utf8_without_panic() {
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            let mut agent = Agent::new("ch_utf8", "s1", "r1", "n", "tok", vec![], "/tmp".into());
+            agent.generation = 1;
+            g.agents.insert("ch_utf8".into(), agent);
+        }
+        // Push >4000 bytes of 3-byte UTF-8 characters so len - 4000 lands mid-char.
+        let chunk = "中".repeat(1500);
+        hosted.push_stderr("ch_utf8", 1, &chunk);
+        let len = hosted.inner.lock().unwrap().agents["ch_utf8"].stderr.len();
+        assert!(len <= 4000 && len > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_skips_rewriting_already_parked_agent_files() {
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-load-{}", std::process::id()));
+        let agents_dir = dir.join("agents");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let path = agents_dir.join("ch_parked.json");
+        let raw = r#"{"child_id":"ch_parked","parent_session":"s1","run_id":"r1","name":"a","token":"t","argv":[],"cwd":"/tmp","env":{},"residency":"parked","activity":"idle","driver":"parent","session_file":null,"pi_session_id":null,"cache_expires_at":null,"last_text":"hi"}"#;
+        std::fs::write(&path, raw).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        assert!(hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .contains_key("ch_parked"));
+        // File content stays verbatim (not pretty-printed/rewritten) when state is unchanged.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
