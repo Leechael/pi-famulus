@@ -6410,6 +6410,57 @@ mod tests {
         );
     }
 
+    /// A record keeps at most `MAX_RECORD_COMMAND_BYTES` of its command, so
+    /// `list` and `TaskStarted` stay within a frame. Built through the queue,
+    /// which spawns nothing: Linux caps one argv entry at 128 KiB.
+    #[test]
+    fn record_command_is_clipped_on_a_character_boundary() {
+        let cap = crate::proto::MAX_RECORD_COMMAND_BYTES;
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-clip-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let out_path = registry::task_output_path(&home, "sess", "sh_clip");
+        std::fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        // A 3-byte character starting one byte before the cut ("…" is 3 bytes).
+        let kept = "a".repeat(cap - "…".len() - 1);
+        let command = format!("{kept}中{}", "b".repeat(1024));
+        enqueue_shell(
+            &state,
+            QueuedShell {
+                task_id: "sh_clip".into(),
+                session_id: "sess".into(),
+                conn_id: 1,
+                kind: TaskKind::Shell,
+                command,
+                cwd: "/tmp".into(),
+                env: HashMap::new(),
+                timeout_ms: None,
+                origin: None,
+                key: None,
+                label: None,
+                shell: None,
+                script_lease: None,
+                out_path,
+                queued_at_ms: now_ms(),
+            },
+        )
+        .unwrap();
+        let stored = state.lock().unwrap().registry.tasks["sh_clip"]
+            .record
+            .command
+            .clone();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(stored.len() <= cap, "{}", stored.len());
+        assert_eq!(stored, format!("{kept}…"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn queued_shell_wait_keeps_its_budget_if_the_channel_closes() {
         let home = std::env::temp_dir();

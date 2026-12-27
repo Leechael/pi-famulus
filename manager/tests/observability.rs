@@ -2741,26 +2741,22 @@ fn scale_status_and_session_limits() {
     let all_len = all["sessions"].as_array().unwrap().len();
     assert!(all_len > 2 && all_len <= 514, "all_len={all_len}");
 
-    // 4. A huge command (> 256 KiB) executes completely, while its TaskRecord.command
-    //    is clipped so paged `list` and `TaskStarted` stay safely within 4 MiB.
+    // 4. A large command executes completely. It stays below Linux's 128 KiB
+    //    limit for one argv entry; clipping past `MAX_RECORD_COMMAND_BYTES` is
+    //    covered by the daemon's unit tests.
     let marker = "END_MARKER_C10";
-    let huge_cmd = format!(": {}; echo {marker}", "a".repeat(300 * 1024));
-    let (huge_id, _) = start(&mut live, &huge_cmd, json!({}));
-    let w = live.request_ok(json!({"type": "wait", "task_id": huge_id, "budget_ms": 15000}));
+    let large_cmd = format!(": {}; echo {marker}", "a".repeat(96 * 1024));
+    let (large_id, _) = start(&mut live, &large_cmd, json!({}));
+    let w = live.request_ok(json!({"type": "wait", "task_id": large_id, "budget_ms": 15000}));
     assert_eq!(w["done"], json!(true));
     let out = live
-        .request_ok(json!({"type": "output", "task_id": huge_id, "cursor": 0, "max_bytes": 4096}));
+        .request_ok(json!({"type": "output", "task_id": large_id, "cursor": 0, "max_bytes": 4096}));
     assert!(
         out["chunk"].as_str().unwrap().contains(marker),
-        "runner must execute full unclipped command: {out}"
+        "runner must execute the full command: {out}"
     );
-    let listed = live.request_ok(json!({"type": "list", "paged": true, "task_ids": [huge_id]}));
-    let rec_cmd = listed["tasks"][0]["command"].as_str().unwrap();
-    assert!(
-        rec_cmd.len() <= 256 * 1024,
-        "TaskRecord.command must be capped at 256 KiB, got {}",
-        rec_cmd.len()
-    );
+    let listed = live.request_ok(json!({"type": "list", "paged": true, "task_ids": [large_id]}));
+    assert_eq!(listed["tasks"][0]["command"], json!(large_cmd));
 
     kill_group(busy_pid, 9);
     let _ = busy_task;
