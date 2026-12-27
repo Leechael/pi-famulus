@@ -205,7 +205,7 @@ impl Hosted {
             if agent.protected_from_gc() {
                 continue;
             }
-            let ts = agent.idle_since.unwrap_or(0);
+            let ts = agent.idle_since.unwrap_or(now);
             if now.saturating_sub(ts) >= retention_ms {
                 remove_ids.push(id.clone());
             } else {
@@ -1188,6 +1188,8 @@ impl Hosted {
             agent.last_settle = Some("failed".into());
             agent.stderr = error.to_string();
             agent.stdin.take();
+            // Retention counts from the failure (`spawn` cleared the stamp).
+            agent.idle_since = Some(now_ms());
         }
     }
 
@@ -1569,7 +1571,7 @@ fn over_cap_ids(g: &Inner) -> Vec<String> {
         .agents
         .values()
         .filter(|a| a.residency == "warm" && a.activity != "running" && a.activity != "starting")
-        .map(|a| (a.child_id.clone(), a.idle_since.unwrap_or(0)))
+        .map(|a| (a.child_id.clone(), a.idle_since.unwrap_or_else(now_ms)))
         .collect();
     if idle.len() <= limits.max_warm {
         return Vec::new();
@@ -2203,6 +2205,40 @@ mod tests {
         assert!(!remaining.contains("ch_fill0"));
         assert!(remaining.contains("ch_claimed"));
         assert!(hosted.active_session_files().contains(claimed_file));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_just_failed_agent_is_not_swept_as_infinitely_old() {
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        {
+            // `spawn` clears `idle_since` before it starts the process.
+            let mut g = hosted.inner.lock().unwrap();
+            for id in ["ch_failed", "ch_unstamped"] {
+                let a = Agent::new(id, "parent", "r1", id, "t", vec![], "/tmp".into());
+                g.agents.insert(id.into(), a);
+            }
+            g.agents.get_mut("ch_unstamped").unwrap().activity = "idle".into();
+        }
+        hosted.mark_failed("ch_failed", "spawn failed");
+        let failed_at = now_ms();
+        let hour = 3_600_000;
+        assert!(hosted
+            .evict_parked_for_gc(hour, 100, 100, failed_at)
+            .is_empty());
+        // Retention counts from the failure. An agent with no timestamp at
+        // all is never old.
+        let evicted: Vec<String> = hosted
+            .evict_parked_for_gc(hour, 100, 100, failed_at + hour)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(evicted, ["ch_failed"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
