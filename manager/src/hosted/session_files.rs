@@ -3,6 +3,7 @@
 
 use super::claims::{self, canonical};
 use super::{session_migration, Hosted, Inner};
+use crate::proto::{ProtoError, E_FORBIDDEN};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,43 @@ fn open_by_users(g: &Inner) -> HashSet<PathBuf> {
         .filter(|o| !o.by_child)
         .map(|o| canonical(&o.file))
         .collect()
+}
+
+/// The refusal of a start while a user's pi has open a file it could write:
+/// any of `names`, where it is or under the same name in the archive, or an
+/// archived file of the child, which pi opens by the child's id. Whether or not
+/// the file is there yet: one file has one writer.
+pub(super) fn refuse_if_open(
+    g: &Inner,
+    child_id: &str,
+    cwd: &str,
+    names: &[Option<&str>],
+) -> Result<(), ProtoError> {
+    let archive = archive_dir(&g.home);
+    let open = open_by_users(g);
+    let named = names.iter().flatten().flat_map(|name| {
+        let own = Path::new(cwd).join(name);
+        let moved = own.file_name().map(|base| archive.join(base));
+        [Some(own), moved].into_iter().flatten()
+    });
+    let mine = open
+        .iter()
+        .find(|file| child_id_of(file) == Some(child_id) && in_archive(&g.home, file))
+        .cloned();
+    match named
+        .map(|file| canonical(&file))
+        .find(|file| open.contains(file))
+        .or(mine)
+    {
+        Some(file) => Err(ProtoError::new(
+            E_FORBIDDEN,
+            format!(
+                "{} is open in a user's pi; ask the user or wait",
+                file.display()
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn sync_claims(g: &mut Inner, prune: bool) -> Result<(), String> {

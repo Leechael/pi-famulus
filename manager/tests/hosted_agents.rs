@@ -873,3 +873,74 @@ fn a_parked_process_that_does_not_exit_is_ended_after_30s() {
     });
     assert!(gone, "still counted as alive");
 }
+
+/// Start `child` as the fake pi would be, for `run`, with `flags`.
+fn spawn_of_run(home: &Home, conn: &mut Conn, child: &str, run: &str, flags: &[&str]) -> Value {
+    let script = home.path.join("fake-pi.py");
+    fs::write(&script, FAKE_PI).unwrap();
+    let mut env = task_env();
+    env["FAKE_SESSION_FILE"] = json!(home.path.join(format!("{child}.jsonl")));
+    let mut argv = vec!["python3".to_string(), script.display().to_string()];
+    argv.extend(flags.iter().map(|f| f.to_string()));
+    conn.request(
+        json!({"type": "agent_spawn", "child_id": child, "run_id": run,
+        "name": "worker", "argv": argv, "cwd": "/tmp", "env": env}),
+    )
+}
+
+#[test]
+fn a_child_of_one_run_is_not_started_for_another() {
+    let home = Home::new("hosted-other-run");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-run");
+    let child = "ch_0b000001";
+    spawn_fake(&home, &mut conn, child);
+
+    for parked in [false, true] {
+        if parked {
+            conn.request_ok(json!({"type": "agent_park", "child_id": child}));
+        }
+        let refused = spawn_of_run(&home, &mut conn, child, "run_other", &[]);
+        assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    }
+    let seen = looked_up(&mut conn, child);
+    assert_eq!(seen["residency"], "parked", "{seen}");
+}
+
+/// A pi of a user's that has a file open, taking no child: not an extension.
+fn open_in_a_users_pi(home: &Home, file: &std::path::Path) -> Conn {
+    let mut pi = home.connect();
+    pi.hello(
+        json!({"type": "hello", "client_kind": "cli", "session_id": "sess-user-cli",
+        "pi_pid": std::process::id(), "session_file": file}),
+    );
+    pi
+}
+
+#[test]
+fn a_file_open_in_a_users_pi_is_not_given_a_second_writer() {
+    let home = Home::new("hosted-open-file");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-open");
+    // Not written yet: pi names its file before it writes it.
+    let named = home.path.join("named.jsonl");
+    let child = "ch_0b000002";
+    let _named = open_in_a_users_pi(&home, &named);
+    let resume = ["--mode", "rpc", "--session", named.to_str().unwrap()];
+    let refused = spawn_of_run(&home, &mut conn, child, "r", &resume);
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    assert_eq!(looked_up(&mut conn, child), Value::Null);
+
+    // The archived file of the child, which pi opens by its id.
+    let child = "ch_0b000003";
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    let archived = archive.join(format!("2026-01-01_{child}.jsonl"));
+    fs::write(&archived, "the conversation").unwrap();
+    let _archived = open_in_a_users_pi(&home, &archived);
+    let by_id = ["--mode", "rpc", "--session-id", child];
+    let refused = spawn_of_run(&home, &mut conn, child, "r", &by_id);
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+}

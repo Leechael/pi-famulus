@@ -531,6 +531,12 @@ impl Hosted {
                             ),
                         ));
                     }
+                    if agent.run_id != run_id {
+                        return Err(ProtoError::new(
+                            E_FORBIDDEN,
+                            format!("child {child_id} belongs to another run"),
+                        ));
+                    }
                     if agent.residency == "warm" {
                         if agent.parent_session != parent_session {
                             return Err(ProtoError::new(
@@ -544,6 +550,12 @@ impl Hosted {
                         return Ok((agent.public_json(), agent.process));
                     }
                 }
+                let recorded = g
+                    .agents
+                    .get(child_id)
+                    .and_then(|a| a.session_file.as_deref());
+                let named = session_files::session_flag(&argv);
+                session_files::refuse_if_open(&g, child_id, &cwd, &[recorded, named])?;
                 let previous = g.agents.get(child_id).filter(|a| a.unexited);
                 match previous.map(|a| (a.process, a.pid)) {
                     Some(previous) => {
