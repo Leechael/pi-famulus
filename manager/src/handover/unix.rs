@@ -592,6 +592,11 @@ pub fn restore(path: &Path) -> Result<Restored, String> {
             Arc::new(Mutex::new(out))
         };
         let mut record = t.record.clone();
+        // An earlier image hands commands over whole.
+        record.command = crate::proto::truncate_utf8_bytes(
+            &record.command,
+            crate::proto::MAX_RECORD_COMMAND_BYTES,
+        );
         record.output_size = output.lock().unwrap().total_size;
         let mut e = TaskEntry::bare(record, output);
         e.kill_requested = t.kill_requested;

@@ -1222,6 +1222,25 @@ pub fn encode<T: Serialize>(v: &T) -> Vec<u8> {
 // id / randomness helpers
 // ---------------------------------------------------------------------------
 
+/// Most of a command a task record keeps and sends; the whole one still runs.
+pub const MAX_RECORD_COMMAND_BYTES: usize = 256 * 1024;
+
+/// Most of a child's last reply that is kept.
+pub const MAX_LAST_TEXT_BYTES: usize = 64 * 1024;
+
+/// `s` within `max` bytes, ending in `…` when cut.
+pub fn truncate_utf8_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    let mut end = max.saturating_sub(ELLIPSIS.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ELLIPSIS}", &s[..end])
+}
+
 impl RequestKind {
     /// `status` with everything it lists by default.
     pub fn status() -> Self {

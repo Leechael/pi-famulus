@@ -2694,7 +2694,7 @@ fn enqueue_shell(state: &Shared, q: QueuedShell) -> Result<(), ProtoError> {
         task_id: q.task_id.clone(),
         session_id: q.session_id.clone(),
         kind: q.kind,
-        command: q.command.clone(),
+        command: truncate_utf8_bytes(&q.command, MAX_RECORD_COMMAND_BYTES),
         cwd: q.cwd.clone(),
         pid: 0,
         status: TaskStatus::Running,
@@ -2767,7 +2767,7 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
         task_id: q.task_id.clone(),
         session_id: q.session_id.clone(),
         kind: q.kind,
-        command: q.command.clone(),
+        command: truncate_utf8_bytes(&q.command, MAX_RECORD_COMMAND_BYTES),
         cwd: q.cwd.clone(),
         pid,
         status: TaskStatus::Running,
@@ -2868,7 +2868,7 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
         EventKind::TaskStarted {
             task_id: q.task_id.clone(),
             kind: q.kind,
-            command: q.command.clone(),
+            command: truncate_utf8_bytes(&q.command, MAX_RECORD_COMMAND_BYTES),
             pid,
             ts: now,
             origin: q.origin.clone(),
@@ -6232,6 +6232,77 @@ mod tests {
         let st = state.lock().unwrap();
         assert_eq!(st.sessions.len(), cap);
         assert!(!st.sessions.contains_key("s0009"));
+    }
+
+    fn long_shell(state: &Shared, task_id: &str, command: String) {
+        let home = state.lock().unwrap().home.clone();
+        let out_path = registry::task_output_path(&home, "sess", task_id);
+        std::fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+        let shell = QueuedShell {
+            task_id: task_id.into(),
+            session_id: "sess".into(),
+            conn_id: 1,
+            kind: TaskKind::Shell,
+            command,
+            cwd: home.to_string_lossy().into_owned(),
+            env: HashMap::new(),
+            timeout_ms: None,
+            origin: None,
+            key: None,
+            label: None,
+            shell: None,
+            script_lease: None,
+            out_path,
+            queued_at_ms: now_ms(),
+        };
+        enqueue_shell(state, shell).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_long_command_is_cut_in_the_record_and_kept_whole_to_run() {
+        let state = memory_state();
+        let command = format!("echo {}", "x".repeat(MAX_RECORD_COMMAND_BYTES));
+        long_shell(&state, "sh_long_queued", command.clone());
+
+        let st = state.lock().unwrap();
+        let record = &st.registry.tasks["sh_long_queued"].record;
+        assert!(record.command.len() <= MAX_RECORD_COMMAND_BYTES);
+        assert!(record.command.starts_with("echo xxx"));
+        let path = registry::task_json_path(&st.home, "sess", "sh_long_queued");
+        let saved: TaskRecord = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.command, record.command);
+        assert_eq!(st.load_queue[0].command, command);
+    }
+
+    /// macOS only: Linux refuses any single argument over 128 KiB.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_long_command_runs_whole_and_is_announced_cut() {
+        let state = memory_state();
+        let (tx, mut rx) = mpsc::channel(64);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx, writer.abort_handle());
+        let filled = MAX_RECORD_COMMAND_BYTES + 1;
+        long_shell(
+            &state,
+            "sh_long_run",
+            format!("v={}; printf %s ${{#v}}", "x".repeat(filled)),
+        );
+        handle_admit_queued(&state, 1, "sh_long_run").unwrap();
+        handle_wait(&state, 1, "sh_long_run", 10_000).await.unwrap();
+
+        let output = handle_output(&state, 1, "sh_long_run", 0, 100).unwrap();
+        assert_eq!(output.chunk, filled.to_string());
+        let record = state.lock().unwrap().registry.tasks["sh_long_run"]
+            .record
+            .clone();
+        assert!(record.command.len() <= MAX_RECORD_COMMAND_BYTES);
+        let started = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|f| serde_json::from_slice::<serde_json::Value>(&f.bytes).unwrap())
+            .find(|e| e["event"] == "task_started")
+            .expect("task_started");
+        assert_eq!(started["command"], record.command.as_str());
+        writer.abort();
     }
 
     #[tokio::test(start_paused = true)]

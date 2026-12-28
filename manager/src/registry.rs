@@ -3,7 +3,10 @@
 //! `<home>/sessions/<session_id>/tasks/<task_id>.json` and are written
 //! atomically (tmp file + rename).
 
-use crate::proto::{ProtoError, TaskKind, TaskRecord, TaskStatus, E_FORBIDDEN, E_NOT_FOUND};
+use crate::proto::{
+    truncate_utf8_bytes, ProtoError, TaskKind, TaskRecord, TaskStatus, E_FORBIDDEN, E_NOT_FOUND,
+    MAX_RECORD_COMMAND_BYTES,
+};
 use crate::task::{OutputState, RunnerProc, StatusRx, TeeSource};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -347,7 +350,9 @@ pub fn load_all_records(home: &Path) -> Vec<TaskRecord> {
                 continue;
             }
             if let Ok(bytes) = fs::read(&path) {
-                if let Ok(rec) = serde_json::from_slice::<TaskRecord>(&bytes) {
+                if let Ok(mut rec) = serde_json::from_slice::<TaskRecord>(&bytes) {
+                    // Earlier versions saved commands whole.
+                    rec.command = truncate_utf8_bytes(&rec.command, MAX_RECORD_COMMAND_BYTES);
                     out.push(rec);
                 }
             }
@@ -409,6 +414,20 @@ mod tests {
             queue_ms: None,
             script_lease: None,
         }
+    }
+
+    #[test]
+    fn a_long_command_from_an_earlier_version_is_cut_when_loaded() {
+        let home = temp_home("long-command");
+        let mut record = sample_record(&home, "s1", "sh_long");
+        record.command = "x".repeat(crate::proto::MAX_RECORD_COMMAND_BYTES + 1);
+        persist_record(&home, &record).unwrap();
+
+        let loaded = load_all_records(&home);
+
+        assert!(loaded[0].command.len() <= crate::proto::MAX_RECORD_COMMAND_BYTES);
+        assert!(loaded[0].command.starts_with("xxx"));
+        std::fs::remove_dir_all(&home).ok();
     }
 
     /// A start must not cost a read of every session's directory.

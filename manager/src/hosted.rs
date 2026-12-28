@@ -1128,7 +1128,8 @@ impl Hosted {
                     }
                     "message_end" => {
                         if let Some(text) = assistant_text(&value) {
-                            agent.last_text = text;
+                            agent.last_text =
+                                proto::truncate_utf8_bytes(&text, proto::MAX_LAST_TEXT_BYTES);
                         }
                     }
                     "extension_ui_request" => {
@@ -1302,7 +1303,8 @@ impl Hosted {
             agent.cache_expires_at = disk.cache_expires_at;
             agent.cache_lifetime_ms = disk.cache_lifetime_ms;
             agent.pi_version = disk.pi_version;
-            agent.last_text = disk.last_text;
+            agent.last_text =
+                proto::truncate_utf8_bytes(&disk.last_text, proto::MAX_LAST_TEXT_BYTES);
             agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
             agent.persist(&home);
@@ -1778,5 +1780,44 @@ mod tests {
         .unwrap();
         assert_eq!(parent_disconnect_grace_ms(&dir), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod last_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_reply_is_cut_when_received_and_when_loaded() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-last-text-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let (notices, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(home.clone(), notices.clone());
+        hosted.insert_warm_for_test("ch_long", "parent");
+        let text = "x".repeat(proto::MAX_LAST_TEXT_BYTES + 1);
+        let line = json!({"type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": text}],
+        }});
+        hosted.on_line("ch_long", 0, &line.to_string());
+        let kept = |hosted: &Hosted| {
+            let g = hosted.inner.lock().unwrap();
+            g.agents["ch_long"].notice().last_text.unwrap()
+        };
+        let received = kept(&hosted);
+        assert!(received.len() <= proto::MAX_LAST_TEXT_BYTES);
+        assert!(received.starts_with("xxx"));
+
+        // A record written by an earlier version.
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            let agent = g.agents.get_mut("ch_long").unwrap();
+            agent.last_text = text;
+            agent.persist(&home);
+        }
+        assert!(kept(&Hosted::new(home.clone(), notices)).len() <= proto::MAX_LAST_TEXT_BYTES);
+        std::fs::remove_dir_all(&home).ok();
     }
 }
