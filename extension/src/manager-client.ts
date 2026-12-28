@@ -262,7 +262,6 @@ export interface LastUpgrade {
 }
 
 export interface ManagerStatusResponse {
-  sessions: SessionInfo[];
   generation?: number;
   last_upgrade?: LastUpgrade | null;
   /** The messaging bridge's mesh state; absent from older managers. */
@@ -278,15 +277,6 @@ export interface MessagingStatus {
   connected_peers?: number;
   /** Bridge startup or mesh identity/listener error. */
   error?: string;
-}
-
-export interface SessionInfo {
-  session_id: string;
-  pi_pid: number;
-  connected: boolean;
-  cwd?: string;
-  extension_version?: string;
-  protocol?: number;
 }
 
 type ClientState = "disconnected" | "connected" | "unavailable";
@@ -789,11 +779,11 @@ export class ManagerClient {
     return this.request({ type: "intercom", op });
   }
 
-  /** Daemon status, including optional in-place upgrade metadata. */
+  /** Daemon status, including optional in-place upgrade metadata. The session
+   * list is not asked for: nothing here reads it, and it grows with the daemon. */
   async status(): Promise<ManagerStatusResponse> {
-    const res = await this.request({ type: "status" });
+    const res = await this.request({ type: "status", include_sessions: false });
     return {
-      sessions: (res.sessions as SessionInfo[] | undefined) ?? [],
       ...(typeof res.generation === "number" ? { generation: res.generation } : {}),
       ...(res.last_upgrade && typeof res.last_upgrade === "object"
         ? { last_upgrade: res.last_upgrade as LastUpgrade }
@@ -817,11 +807,6 @@ export class ManagerClient {
   /** Hot-reload messaging/mesh/relay config in the running daemon. */
   async reloadMessaging(): Promise<ReloadMessagingOk> {
     return (await this.request({ type: "reload_messaging" })) as unknown as ReloadMessagingOk;
-  }
-
-  /** Connected sessions (status). Older managers may reject this for extension clients. */
-  async sessions(): Promise<SessionInfo[]> {
-    return (await this.status()).sessions;
   }
 
   async watch(taskId: string): Promise<void> {
