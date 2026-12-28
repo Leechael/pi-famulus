@@ -3,7 +3,7 @@
  * abort takes the whole process group down and does not wait for a pipe a
  * surviving descendant still holds.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -19,8 +19,14 @@ afterEach(() => {
   // Only what these tests started: a pid one recorded, still running our script.
   for (const name of ["pid", "a", "b"]) {
     const pid = recordedPid(name);
-    if (pid && alive(pid) && execFileSync("ps", ["-o", "command=", "-p", String(pid)]).toString().includes(dir)) {
+    if (!pid || !alive(pid)) continue;
+    // It can exit at any point from here: ps then fails, and kill finds no process.
+    const ps = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" });
+    if (ps.status !== 0 || !ps.stdout.includes(dir)) continue;
+    try {
       process.kill(pid, "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
   }
   rmSync(dir, { recursive: true, force: true });
