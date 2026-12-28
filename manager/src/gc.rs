@@ -440,7 +440,7 @@ pub(crate) const HELD_PREFIX: &str = "held-";
 /// The directories of the home that may be links of the user's making. What
 /// they lead to may not be the daemon's, so nothing is removed from one or
 /// moved into it while it is a link.
-const UNLINKED_DIRS: [&str; 2] = ["trash", "agents/prompts"];
+const UNLINKED_DIRS: [&str; 3] = ["trash", "agents/prompts", "agents/sessions"];
 
 /// Whether `dir` is a link, or cannot be looked at to tell.
 pub(crate) fn is_link(dir: &Path) -> bool {

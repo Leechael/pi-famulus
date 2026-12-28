@@ -82,7 +82,6 @@ impl Claims {
         self.files.insert(canonical(file));
     }
 
-    #[cfg(test)]
     pub(super) fn holds(&self, file: &Path) -> bool {
         self.files.contains(&canonical(file))
     }

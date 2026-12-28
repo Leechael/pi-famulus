@@ -1,9 +1,9 @@
 //! Who has a child's session file: what each connection says it has open, what
 //! a user's pi has claimed, and which parked child is in a user's pi.
 
-use super::claims::canonical;
+use super::claims::{self, canonical};
 use super::{Hosted, Inner};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// What one connection said, in its Hello, it has open.
@@ -65,6 +65,41 @@ fn open_by_users(g: &Inner) -> HashSet<PathBuf> {
 pub(super) fn sync_claims(g: &mut Inner, prune: bool) -> Result<(), String> {
     let open = open_by_users(g);
     g.claims.sync(&open, prune)
+}
+
+/// What is in use, by where each path leads.
+pub(super) struct InUse {
+    /// What connections have open, a hosted child's own included.
+    pub(super) open: HashSet<PathBuf>,
+    /// What records name, with the children naming it.
+    pub(super) referenced: HashMap<PathBuf, Vec<String>>,
+}
+
+/// Asked before anything is moved or deleted, under the same hold. `Err`: a
+/// path cannot be resolved, or the claims cannot be read or written, so no
+/// session file may be moved or deleted.
+pub(super) fn in_use(g: &mut Inner) -> Result<InUse, String> {
+    sync_claims(g, true)?;
+    let real = |file: &Path| {
+        claims::resolve(file).ok_or_else(|| format!("cannot tell what {} leads to", file.display()))
+    };
+    let mut used = InUse {
+        open: HashSet::new(),
+        referenced: HashMap::new(),
+    };
+    for o in g.open_files.values() {
+        used.open.insert(real(&o.file)?);
+    }
+    for agent in g.agents.values() {
+        if let Some(file) = &agent.session_file {
+            let file = real(&Path::new(&agent.cwd).join(file))?;
+            used.referenced
+                .entry(file)
+                .or_default()
+                .push(agent.child_id.clone());
+        }
+    }
+    Ok(used)
 }
 
 /// Give a parked child to the pi that opened its file: its parent cannot drive
@@ -229,6 +264,10 @@ pub(super) mod fixtures {
             v[field].as_str().unwrap().to_string()
         }
 
+        pub fn recorded(&self, id: &str) -> String {
+            self.on_record(id, "session_file")
+        }
+
         pub fn load(&self) -> Hosted {
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             Hosted::new(self.home.clone(), tx)
@@ -260,7 +299,6 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::super::claims;
     use super::fixtures::*;
     use super::*;
     use std::fs;

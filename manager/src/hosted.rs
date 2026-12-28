@@ -6,6 +6,7 @@
 
 mod claims;
 mod session_files;
+pub mod session_migration;
 
 use crate::proto::{self, now_ms, EventKind, ProtoError, E_BAD_REQUEST, E_FORBIDDEN, E_NOT_FOUND};
 use crate::task;
@@ -1380,6 +1381,7 @@ impl Hosted {
         let home = self.inner.lock().unwrap().home.clone();
         let dir = home.join("agents");
         let mut claimed = false;
+        let mut named = Vec::new();
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -1389,8 +1391,10 @@ impl Hosted {
                 continue;
             };
             let Ok(disk) = serde_json::from_slice::<DiskAgent>(&bytes) else {
+                named.extend(session_migration::recorded_file(&bytes));
                 continue;
             };
+            named.extend(disk.session_file.as_deref().map(PathBuf::from));
             let mut agent = Agent::new(
                 &disk.child_id,
                 &disk.parent_session,
@@ -1403,7 +1407,12 @@ impl Hosted {
             agent.residency = "parked".into();
             agent.activity = "idle".into();
             agent.env = disk.env;
-            agent.session_file = disk.session_file.clone();
+            // A move the daemon died in the middle of is finished here.
+            agent.session_file = disk
+                .session_file
+                .as_deref()
+                .and_then(|f| session_migration::repointed(&home, f))
+                .or_else(|| disk.session_file.clone());
             agent.pi_session_id = disk.pi_session_id;
             agent.cache_expires_at = disk.cache_expires_at;
             agent.cache_lifetime_ms = disk.cache_lifetime_ms;
@@ -1433,6 +1442,8 @@ impl Hosted {
             }
             g.agents.insert(agent.child_id.clone(), agent);
         }
+        // Before any record is reclaimed: they name the directories.
+        session_migration::note_directories(&home, named.into_iter());
         if claimed {
             let mut g = self.inner.lock().unwrap();
             if let Err(e) = session_files::sync_claims(&mut g, false) {
@@ -1566,6 +1577,13 @@ impl Agent {
     /// Warm, or with a process that has not exited.
     fn is_live(&self) -> bool {
         self.residency == "warm" || self.pid != 0
+    }
+
+    /// Alive, starting or in a user's hands.
+    fn may_be_using_its_file(&self) -> bool {
+        self.is_live()
+            || matches!(self.activity.as_str(), "running" | "starting")
+            || self.driver != "parent"
     }
 
     /// The record may go: no process, and no user's pi holding the child.
