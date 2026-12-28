@@ -154,10 +154,10 @@ describe("a target that is a session id names that session or none", () => {
     await h.emit("session_shutdown", {});
   });
 
-  it("completes a name that reads as another id on a machine with an @ with its own id", async () => {
+  it("completes a name that reads as another id on a machine with an @ with its own id and machine", async () => {
     const { h, complete } = await start(false, [{ id: "pi/impostor", name: "pi/older", harness: "pi", machine_id: "user@host" }]);
     const values = (await complete("impostor")).map((item: any) => item.value);
-    expect(values).toEqual([`@"pi/impostor"`]);
+    expect(values).toEqual([`@"pi/impostor@user@host"`]);
     await h.emit("session_shutdown", {});
   });
 
@@ -171,6 +171,27 @@ describe("a target that is a session id names that session or none", () => {
     expect(await cut.send("review@lab")).toContain("exact session id");
     expect(cut.sent()).toEqual([]);
     await cut.h.emit("session_shutdown", {});
+  });
+
+  it("completes a local session whose name routes its own id to another machine with the bare id", async () => {
+    const { h, complete } = await start(false, [{ id: "pi/impostor", name: "pi/impostor@other", harness: "pi" }]);
+    const values = (await complete("impostor")).map((item: any) => item.value);
+    expect(values).toEqual([`@"pi/impostor"`]);
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each([
+    ["desk", undefined, "pi/impostor@desk"],
+    ["user@desk", "desk", "pi/impostor@user@desk"],
+  ])("keeps a remote session on machine %s when it completes it with its id", async (machine_id, machine_name, address) => {
+    const row = { id: "pi/impostor", name: "pi/older", harness: "pi", machine_id, ...(machine_name ? { machine_name } : {}) };
+    const { h, complete, send, sent, note } = await start(false, [row]);
+    const values = (await complete("impostor")).map((item: any) => item.value);
+    expect(values).toEqual([`@"${address}"`]);
+    expect(await note(address)).toContain(`"id":"${address}"`);
+    expect(await send(address)).toContain("Queued");
+    expect(sent()).toEqual([address]);
+    await h.emit("session_shutdown", {});
   });
 
   it("completes a session named like another session's id with its own id", async () => {

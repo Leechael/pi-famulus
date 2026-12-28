@@ -110,10 +110,14 @@ export function filterAgentItems(
   const items: AutocompleteItem[] = [];
   for (const row of matched) {
     const description = displayText([truncated ? "[incomplete list]" : "", row.harness, row.status, hostOf(row), updatedLabel(row, now), row.id].filter(Boolean).join(" "));
-    // A name shaped like another session's id would be read as that id.
+    // A name shaped like a session id is read as that id, on the machine it
+    // names. The daemon routes `id@label` by the row's `machine_id`.
     const address = sessionAddress(row);
-    const posing = row.id !== undefined && parseSessionId(address) !== undefined && parseSessionId(address)!.id !== row.id;
-    const value = mentionText(posing ? row.id! : address);
+    const read = parseSessionId(address);
+    const label = row.machine_id || hostOf(row);
+    const posing = row.id !== undefined && read !== undefined && (read.id !== row.id || (read.machine ?? "") !== label);
+    const canonical = !label || isLocal(row) ? row.id! : `${row.id}@${label}`;
+    const value = mentionText(posing ? canonical : address);
     items.push({
       value,
       label: value,
