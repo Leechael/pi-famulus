@@ -138,6 +138,8 @@ export interface SubagentToolDeps {
   /** Selectable models for action:"models" (§4.6); absent → action errors. */
   /** Receives the watcher for turns started by agent_message send. */
   registerResumeWatch?: (watch: (childId: string) => void) => void;
+  /** Receives the sender of a run's completion report, for a run adopted after a restart. */
+  registerRunReport?: (report: (runId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string, plan?: RevivalPlan) => Promise<RunRecord | undefined>;
   /** Set for a child that never had a conversation; no side effects. */
@@ -405,6 +407,10 @@ export function createSubagentTool(
     void registry.getResult(childId)?.then(onResumeSettled, onResumeSettled);
   };
   deps.registerResumeWatch?.(armResumeWake);
+  deps.registerRunReport?.((runId) => {
+    const registry = deps.getRegistry();
+    if (registry) notifyRunCompleted(registry, runId);
+  });
 
   const startRun = async (
     params: SubagentParams,

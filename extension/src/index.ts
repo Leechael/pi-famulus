@@ -49,6 +49,7 @@ import { ChildShellTracker, createOverrunNotifier } from "./subagent/overrun";
 import {
   agentEndReason,
   headOf,
+  isAgentStatusActive,
   wholePrompt,
   loadAgentChildRecords,
   findAgentChildRecord,
@@ -69,7 +70,7 @@ import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operat
 import { pruneTaskMeta } from "./task-meta";
 import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "./work-index";
 import { fileURLToPath } from "node:url";
-import { AGENT_WORK_KINDS, type AgentWorkKind, type RevivalPlan } from "./subagent/types";
+import { AGENT_WORK_KINDS, type AgentDefinition, type AgentWorkKind, type RevivalPlan } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { childSessionExists, createHostedSessionFn, planRevival } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
@@ -981,6 +982,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   // instance lives at extension scope (mailbox is per-run namespaced; pending
   // waiters are resolved via dispose() on session_shutdown).
   let watchResume: (childId: string) => void = () => {};
+  /** The subagent tool's completion report, sent once per terminal state of a run. */
+  let reportRun: (runId: string) => void = () => {};
   const resolveChildAgent = (name: string | undefined) => {
     const loader = agentLoader;
     if (!loader) return resolveAgentDef([], name); // builtins-only fallback
@@ -1124,6 +1127,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       registerResumeWatch: (watch) => {
         watchResume = watch;
       },
+      registerRunReport: (report) => {
+        reportRun = report;
+      },
       resolveAgent: resolveChildAgent,
       planRevival: planRecordedRevival,
       ...recordSources,
@@ -1150,82 +1156,140 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const manager = client;
     const center = notifyCenter;
     if (!registry || !manager?.isAvailable() || manager.protocolLevel() < 6) return;
+    const replaced = (): boolean => client !== manager || subagentRegistry !== registry || notifyCenter !== center;
     const noticed = collectNoticedWakeIds(sessionFile ?? noticeSessionFile);
-    // Running/pending on disk only: a completed sync result is not a wake to replay.
-    const records = loadAgentChildRecords(home, { sessionId, includeTerminal: false });
-    for (const rec of records) {
-      if (registry.handle(rec.child_id)) continue;
-      try {
-        const turn = rec.turn && rec.turn > 1 ? rec.turn : 1;
-        const genKey = `${rec.run_id}:${rec.child_id}:${turn}`;
-        const runChildKey = `${rec.run_id}:${rec.child_id}`;
-        if (noticed.has(genKey) || (turn === 1 && (noticed.has(runChildKey) || noticed.has(rec.child_id)))) {
-          // Already in the session file: drop a flag that was never cleared.
-          acknowledgeWake(home, rec.session_id, rec.run_id, rec.child_id, turn);
-          continue;
-        }
-        if (replayedChildWakes.has(genKey) || (turn === 1 && replayedChildWakes.has(runChildKey))) continue;
-        const dueTerminal = rec.wake_due === true && rec.status !== "running" && rec.status !== "pending";
-        /** `stored` is what the record becomes: written ahead of the wake, never unfinished. */
-        const replayFromRecord = (childStatus: "completed" | "failed" | "interrupted", text: string, error?: string, stored: AgentChildRecord = rec) => {
-          writeAgentChildRecord(home, { ...stored, wake_due: true });
-          replayedChildWakes.add(genKey);
-          replayedChildWakes.add(runChildKey);
-          const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
-          const endedAt = rec.ended_at ?? clock.now();
-          center?.notify(formatSubagentNotification({
-            runId: rec.run_id,
-            status: runStatus,
-            durationMs: Math.max(0, endedAt - rec.started_at),
-            children: [{
-              childId: rec.child_id,
-              name: rec.name,
-              status: childStatus,
-              text,
-              turn,
-              ...(childStatus !== "completed" ? { error: error ?? rec.error ?? (childStatus === "failed" ? "hosted child process failed" : "parent session ended") } : {}),
-              ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
-            }],
-          }));
-        };
-        if (dueTerminal) {
-          const childStatus = rec.status === "failed" ? "failed" : rec.status === "completed" ? "completed" : "interrupted";
-          replayFromRecord(childStatus, rec.result_tail ?? "", rec.error);
-          continue;
-        }
-        const found = await lookupRecordedChild(manager, rec);
-        if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
-        // Output produced while no parent was watching.
-        if (found?.last_text) noteAgentConversation(home, rec.session_id, rec.child_id);
-        const activity = typeof found?.activity === "string" ? found.activity : "";
-        const running = Boolean(found && (activity === "running" || activity === "starting"));
-        const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
-          ? rec.work_kind as AgentWorkKind
-          : undefined;
-        if (running) {
-          let agent;
-          try {
-            const loader = agentLoader;
-            agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
-          } catch {
+    // A run is reported whole, so its finished children are read too.
+    const runs = new Map<string, AgentChildRecord[]>();
+    for (const rec of loadAgentChildRecords(home, { sessionId, includeTerminal: true })) {
+      runs.set(rec.run_id, [...(runs.get(rec.run_id) ?? []), rec]);
+    }
+    const warnRecovery = (rec: AgentChildRecord, err: unknown): void => {
+      recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });
+    };
+    /** What the record of a child that ended with no parent told becomes. */
+    const endedAs = (
+      rec: AgentChildRecord,
+      status: "completed" | "failed" | "interrupted",
+      text: string,
+      error = rec.error ?? (status === "failed" ? "hosted child process failed" : "parent session ended"),
+    ): AgentChildRecord => {
+      const failure = status === "completed" ? {} : { error };
+      const endReason = agentEndReason(status, failure);
+      return {
+        ...rec,
+        status,
+        ended_at: rec.ended_at ?? clock.now(),
+        ...failure,
+        ...(endReason && !rec.end_reason ? { end_reason: endReason } : {}),
+        ...(text ? { result_tail: tailOf(text) } : {}),
+      };
+    };
+    const markReplayed = (rec: AgentChildRecord): void => {
+      const turn = rec.turn ?? 1;
+      replayedChildWakes.add(`${rec.run_id}:${rec.child_id}:${turn}`);
+      replayedChildWakes.add(`${rec.run_id}:${rec.child_id}`);
+    };
+
+    for (const [runId, records] of runs) {
+      records.sort((a, b) => a.started_at - b.started_at);
+      const live = new Map<string, AgentDefinition>();
+      const ended = new Map<string, AgentChildRecord>();
+      for (const rec of records) {
+        // Running/pending on disk or still owed: a completed sync result is not a wake to replay.
+        if (!isAgentStatusActive(rec.status) && rec.wake_due !== true) continue;
+        if (registry.handle(rec.child_id)) continue;
+        try {
+          const turn = rec.turn && rec.turn > 1 ? rec.turn : 1;
+          const genKey = `${rec.run_id}:${rec.child_id}:${turn}`;
+          const runChildKey = `${rec.run_id}:${rec.child_id}`;
+          if (noticed.has(genKey) || (turn === 1 && (noticed.has(runChildKey) || noticed.has(rec.child_id)))) {
+            // Already in the session file: drop a flag that was never cleared.
+            acknowledgeWake(home, rec.session_id, rec.run_id, rec.child_id, turn);
             continue;
           }
+          if (replayedChildWakes.has(genKey) || (turn === 1 && replayedChildWakes.has(runChildKey))) continue;
+          if (!isAgentStatusActive(rec.status)) {
+            const status = rec.status === "failed" ? "failed" : rec.status === "completed" ? "completed" : "interrupted";
+            ended.set(rec.child_id, endedAs(rec, status, ""));
+            continue;
+          }
+          const found = await lookupRecordedChild(manager, rec);
+          if (replaced()) return;
+          // Output produced while no parent was watching.
+          if (found?.last_text) noteAgentConversation(home, rec.session_id, rec.child_id);
+          const activity = typeof found?.activity === "string" ? found.activity : "";
+          if (found && (activity === "running" || activity === "starting")) {
+            try {
+              const loader = agentLoader;
+              live.set(rec.child_id, resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent));
+            } catch (err) {
+              warnRecovery(rec, err);
+              // deferred: a child the daemon still runs is not aborted here | impact: it is shown interrupted while its process may finish a turn nobody is told about | trigger: a report of an interrupted child that kept working
+              const error = `could not reattach: ${err instanceof Error ? err.message : String(err)}`;
+              ended.set(rec.child_id, endedAs(rec, "interrupted", "", error));
+            }
+            continue;
+          }
+          if (!found) continue; // settleDeadHostedChildren reports a true loss
+          const lastSettle = typeof found.last_settle === "string" ? found.last_settle : "";
+          let text = typeof found.last_text === "string" ? found.last_text : "";
+          if (!text && !rec.result_tail) {
+            try {
+              const disk = JSON.parse(await readFile(join(home, "agents", `${rec.child_id}.json`), "utf8")) as { last_text?: string };
+              if (typeof disk.last_text === "string") text = disk.last_text;
+            } catch { /* no daemon persist */ }
+          }
+          const status =
+            lastSettle === "aborted" ? "interrupted"
+            : lastSettle === "failed" || activity === "failed" ? "failed"
+            : lastSettle === "completed" ? "completed"
+            : "interrupted";
+          ended.set(rec.child_id, endedAs(rec, status, text));
+        } catch (err) {
+          // One bad record must not skip shell/monitor recovery.
+          warnRecovery(rec, err);
+        }
+      }
+      if (replaced()) return;
+      if (live.size === 0 && ended.size === 0) continue;
+      try {
+        // Written ahead of the report, which may wait for a live sibling.
+        for (const rec of ended.values()) {
+          writeAgentChildRecord(home, { ...rec, wake_due: true });
+          markReplayed(rec);
+        }
+        // Every child is registered before any is attached, so that one
+        // that fails does not leave the run looking finished.
+        for (const rec of records) {
+          const gone = ended.get(rec.child_id);
+          const attaching = live.has(rec.child_id);
+          // The others only complete the run's report.
+          if (!gone && !attaching && isAgentStatusActive(rec.status)) continue;
           registry.adoptExisting({
-            runId: rec.run_id,
+            runId,
             childId: rec.child_id,
             name: rec.name,
             agent: rec.agent,
-            workKind,
+            workKind: AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind) ? rec.work_kind as AgentWorkKind : undefined,
             startedAt: rec.started_at,
             prompt: rec.prompt_head,
-            live: true,
-            // The new handle counts from zero; the record has the rest.
-            prior: priorStateOf(rec),
+            live: attaching,
+            owed: true,
+            // A new handle counts from zero; the record has the rest.
+            prior: priorStateOf(gone ?? rec),
           });
+        }
+        const attached: string[] = [];
+        for (const rec of records) {
+          const agent = live.get(rec.child_id);
+          if (!agent) continue;
+          const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
+            ? rec.work_kind as AgentWorkKind
+            : undefined;
           try {
             await registry.attachLiveChild({
               childId: rec.child_id,
-              runId: rec.run_id,
+              runId,
               name: rec.name,
               prompt: rec.prompt_head ?? "",
               agent,
@@ -1234,51 +1298,23 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
               resume: { sessionFile: rec.session_file },
               ...(workKind ? { workKind } : {}),
             });
+            attached.push(rec.child_id);
           } catch (err) {
-            if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
-            recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });
+            if (replaced()) return;
+            warnRecovery(rec, err);
             // The registry has settled it; the parent is still owed the news.
             // deferred: a child the daemon still runs is not aborted here | impact: it is shown interrupted while its process may finish a turn nobody is told about | trigger: a report of an interrupted child that kept working
             const stored = findAgentChildRecord(home, rec.child_id, rec.session_id) ?? rec;
-            replayFromRecord("interrupted", stored.result_tail ?? "", stored.error, { ...stored, status: "interrupted" });
-            registry.markDelivered(rec.run_id);
-            continue;
+            writeAgentChildRecord(home, { ...stored, status: "interrupted", wake_due: true });
+            markReplayed(rec);
           }
-          if (client !== manager || subagentRegistry !== registry) return;
-          watchResume(rec.child_id);
-          continue;
+          if (replaced()) return;
         }
-        const finishedWhileGone = rec.status === "running" || rec.status === "pending";
-        if (!finishedWhileGone) continue;
-        if (!found) continue; // settleDeadHostedChildren reports a true loss
-        const lastSettle = typeof found.last_settle === "string" ? found.last_settle : "";
-        let text = typeof found.last_text === "string" ? found.last_text : rec.result_tail ?? "";
-        if (!text) {
-          try {
-            const disk = JSON.parse(await readFile(join(home, "agents", `${rec.child_id}.json`), "utf8")) as { last_text?: string };
-            if (typeof disk.last_text === "string") text = disk.last_text;
-          } catch { /* no daemon persist */ }
-        }
-        const childStatus =
-          lastSettle === "aborted" ? "interrupted"
-          : lastSettle === "failed" || activity === "failed" ? "failed"
-          : lastSettle === "completed" ? "completed"
-          : "interrupted";
-        const error = childStatus === "completed"
-          ? undefined
-          : rec.error ?? (childStatus === "failed" ? "hosted child process failed" : "parent session ended");
-        const endReason = agentEndReason(childStatus, { ...(error ? { error } : {}) });
-        replayFromRecord(childStatus, text, error, {
-          ...rec,
-          status: childStatus,
-          ended_at: rec.ended_at ?? clock.now(),
-          ...(error ? { error } : {}),
-          ...(endReason ? { end_reason: endReason } : {}),
-          ...(text ? { result_tail: tailOf(text) } : {}),
-        });
+        for (const childId of attached) watchResume(childId);
+        // Nothing is sent while a child of the run is still live.
+        reportRun(runId);
       } catch (err) {
-        // One bad record must not skip shell/monitor recovery.
-        recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });
+        warnRecovery(records[0], err);
       }
     }
   };

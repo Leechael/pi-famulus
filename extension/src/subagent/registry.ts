@@ -394,6 +394,8 @@ export class SubagentRegistry implements RunRegistry {
     startedAt?: number;
     prompt?: string;
     live?: boolean;
+    /** The run has a report the parent has yet to get. */
+    owed?: boolean;
     prior?: PriorChildState;
   }): void {
     if (this.children.has(info.childId)) return;
@@ -410,6 +412,7 @@ export class SubagentRegistry implements RunRegistry {
       };
       this.runs.set(info.runId, run);
     }
+    if (info.owed) this.holdForDelivery(run);
     const child: InternalChild = {
       childId: info.childId,
       runId: info.runId,
@@ -423,11 +426,14 @@ export class SubagentRegistry implements RunRegistry {
       queueMs: 0,
       prompt: info.prompt,
       ...(info.prior ? { prior: { ...info.prior } } : {}),
+      // Kept on the handle's behalf, so that a rewrite of the record keeps them.
+      ...(info.prior?.model !== undefined ? { model: info.prior.model } : {}),
+      ...(info.prior?.conversationGone ? { conversationGone: true } : {}),
       ...(!info.live && info.prior?.result ? { result: info.prior.result } : {}),
     };
     run.children.push(child);
     this.children.set(child.childId, child);
-    if (!info.live) this.recomputeRunStatus(run);
+    this.recomputeRunStatus(run);
     this.emit(run);
   }
 

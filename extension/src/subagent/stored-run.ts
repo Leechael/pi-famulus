@@ -18,6 +18,8 @@ export interface PriorChildState {
   wallUsage: ChildWallUsage;
   toolCalls?: number;
   transcript?: string;
+  model?: string;
+  conversationGone?: boolean;
 }
 
 export function priorStateOf(rec: AgentChildRecord): PriorChildState {
@@ -56,6 +58,8 @@ export function priorStateOf(rec: AgentChildRecord): PriorChildState {
     },
     ...(rec.tool_calls !== undefined ? { toolCalls: rec.tool_calls } : {}),
     ...(rec.transcript !== undefined ? { transcript: rec.transcript } : {}),
+    ...(rec.model !== undefined ? { model: rec.model } : {}),
+    ...(rec.conversation_gone ? { conversationGone: true } : {}),
   };
 }
 
