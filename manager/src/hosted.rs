@@ -27,6 +27,8 @@ const DECISION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the output of a process that has exited is read for.
 const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
+/// How long a parked child's process has to exit on its closed stdin.
+const PARK_EXIT_MS: u64 = 30_000;
 /// Most control records removed per hold of the agents lock.
 const RECLAIM_BATCH: usize = 64;
 /// Numbers the processes started for children. One counter for all of them,
@@ -108,6 +110,11 @@ struct Agent {
     /// That process has not yet exited and had its output read. No other is
     /// started for this child until it has.
     unexited: bool,
+    /// Sent: that process's group is to be ended.
+    end: Option<oneshot::Sender<()>>,
+    /// Parked: when, on the daemon clock, the process is ended if it is still
+    /// there.
+    end_due: Option<u64>,
     /// Connections that earlier processes of this child opened.
     retired_conns: HashSet<u64>,
     park_scheduled: bool,
@@ -570,6 +577,8 @@ impl Hosted {
                         agent.process = process;
                         agent.process_since = now_ms();
                         agent.unexited = true;
+                        agent.end = None;
+                        agent.end_due = None;
                         agent.stdin = Some(stdin_tx);
                         agent.park_scheduled = false;
                         agent.idle_since = None;
@@ -615,7 +624,7 @@ impl Hosted {
                 agent.pid = pid;
             }
         }
-        let give_up = self.pump(
+        let end = self.pump(
             child_id.to_string(),
             process,
             proc.stdout,
@@ -624,6 +633,11 @@ impl Hosted {
             stdin_rx,
             proc.child,
         );
+        if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+            if agent.process == process {
+                agent.end = Some(end);
+            }
+        }
         let state = match self
             .rpc_ready(child_id, "get_state", "", "daemon", None, process)
             .await
@@ -632,7 +646,7 @@ impl Hosted {
             Err(e) => {
                 self.mark_failed(child_id, process, &e.message);
                 // The process started here, whatever the child has become.
-                let _ = give_up.send(());
+                self.end_process(child_id, process);
                 return Err(e);
             }
         };
@@ -1077,6 +1091,19 @@ impl Hosted {
                 }
             }
         }
+        // A parked process that does not exit on its closed stdin is ended.
+        let mut stuck = Vec::new();
+        for agent in self.inner.lock().unwrap().agents.values_mut() {
+            if agent.unexited
+                && agent.residency == "parked"
+                && now >= *agent.end_due.get_or_insert(now + PARK_EXIT_MS)
+            {
+                stuck.push((agent.child_id.clone(), agent.process));
+            }
+        }
+        for (id, process) in stuck {
+            self.end_process(&id, process);
+        }
         for (id, reason) in park {
             let _ = self.park_inner(&id, reason);
         }
@@ -1281,8 +1308,8 @@ impl Hosted {
         mut stdin: tokio::process::ChildStdin,
         mut rx: mpsc::UnboundedReceiver<String>,
         mut child: tokio::process::Child,
-        // Sent: the start was given up, and the process is to be ended. Only
-        // the task that reaps it signals it, so never once its pid is free.
+        // Sent: the process is to be ended. Only the task that reaps it signals
+        // it, so never once its pid is free.
     ) -> oneshot::Sender<()> {
         let hosted = self.clone();
         let out_id = child_id.clone();
@@ -1317,12 +1344,12 @@ impl Hosted {
             drop(stdin);
         });
         let hosted_wait = self.clone();
-        let (give_up, given_up) = oneshot::channel::<()>();
+        let (end, ended) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let status = tokio::select! {
                 status = child.wait() => status,
-                // A start that succeeds drops the sender.
-                Ok(()) = given_up => {
+                // A sender dropped unused asks for nothing.
+                Ok(()) = ended => {
                     // Its own process group: the runner leads it.
                     if let Some(pid) = child.id() {
                         let _ = task::signal_group(pid, task::SIGKILL);
@@ -1339,7 +1366,16 @@ impl Hosted {
             }
             hosted_wait.on_exit(&child_id, process, status.ok().and_then(|s| s.code()));
         });
-        give_up
+        end
+    }
+
+    /// End the group of `process`, if it is still the child's and running.
+    fn end_process(&self, child_id: &str, process: u64) {
+        let mut g = self.inner.lock().unwrap();
+        let current = g.agents.get_mut(child_id).filter(|a| a.process == process);
+        if let Some(end) = current.and_then(|a| a.end.take()) {
+            let _ = end.send(());
+        }
     }
 
     pub(crate) fn process_of(&self, child_id: &str) -> Option<u64> {
@@ -1503,6 +1539,8 @@ impl Hosted {
             agent.stdin.take();
             agent.pid = 0;
             agent.unexited = false;
+            agent.end = None;
+            agent.end_due = None;
             let parent = agent.parent_session.clone();
             if agent.park_scheduled || agent.residency == "parked" {
                 agent.residency = "parked".into();
@@ -1745,6 +1783,8 @@ impl Agent {
             process: 0,
             process_since: 0,
             unexited: false,
+            end: None,
+            end_due: None,
             retired_conns: HashSet::new(),
             park_scheduled: false,
         }
@@ -2398,6 +2438,38 @@ mod process_tests {
         assert_eq!(state(&hosted).0, "parked", "the park was undone");
         let pinned = hosted.inner.lock().unwrap().agents["ch_a"].pinned.clone();
         assert_eq!(pinned, None, "a start that failed still holds its file");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn only_a_parked_process_that_outstays_its_time_is_ended() {
+        let (home, hosted, _sent) = warm_child("outstay", 5);
+        let watch = |hosted: &Hosted| {
+            let (end, ended) = oneshot::channel();
+            let mut g = hosted.inner.lock().unwrap();
+            let agent = g.agents.get_mut("ch_a").unwrap();
+            agent.unexited = true;
+            agent.end = Some(end);
+            ended
+        };
+        let mut ended = watch(&hosted);
+        hosted.park("ch_a", "test").unwrap();
+        hosted.tick(1_000);
+        hosted.tick(1_000 + PARK_EXIT_MS - 1);
+        assert!(ended.try_recv().is_err(), "ended before its time");
+        hosted.tick(1_000 + PARK_EXIT_MS);
+        assert!(ended.try_recv().is_ok(), "not ended");
+        assert!(hosted.reclaim_records(Some(0)).is_empty(), "not yet exited");
+
+        // One that exits by itself is never signalled.
+        let mut ended = watch(&hosted);
+        hosted.on_exit("ch_a", 5, Some(0));
+        hosted.tick(1_000 + 3 * PARK_EXIT_MS);
+        assert!(matches!(
+            ended.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert_eq!(hosted.reclaim_records(Some(0)), ["ch_a"]);
         std::fs::remove_dir_all(&home).ok();
     }
 }

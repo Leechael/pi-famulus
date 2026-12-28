@@ -773,3 +773,39 @@ fn a_start_that_fails_ends_its_own_process_and_no_other() {
     assert_eq!(child["residency"], "none", "{child}");
     assert!(pid_running(launches(&home, "ch_0000000f")[0].0));
 }
+
+/// The children `status` holds as alive.
+fn alive_children(conn: &mut Conn) -> Value {
+    conn.request_ok(json!({"type": "status", "include_sessions": false}))["warm_agents"].clone()
+}
+
+#[test]
+fn a_parked_process_that_does_not_exit_is_ended_after_30s() {
+    let home = Home::new("hosted-one-stuck");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-stuck");
+    let id = "ch_00000013";
+    parked_lingering(&home, &mut conn, id);
+    let pid = launches(&home, id)[0].0;
+    // Two ticks of the daemon's own clock: the park is seen by then.
+    home.advance("agent-retention", 250);
+    home.advance("agent-retention", 250);
+    home.advance("agent-retention", 250);
+    home.advance_now(29_000);
+    home.settle();
+    assert!(pid_running(pid), "ended before its 30 seconds");
+    assert_eq!(alive_children(&mut conn), json!([id]));
+
+    home.advance_now(1_000);
+    home.settle();
+
+    assert!(
+        poll_true(Duration::from_secs(5), || !pid_running(pid)),
+        "the parked process is still there"
+    );
+    let gone = poll_true(Duration::from_secs(5), || {
+        alive_children(&mut conn) == json!([])
+    });
+    assert!(gone, "still counted as alive");
+}
