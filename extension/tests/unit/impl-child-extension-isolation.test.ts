@@ -35,6 +35,7 @@ function request(childId: string, systemPrompt: string): ChildRunRequest {
     runId: "run_isolate",
     name: childId,
     prompt: "unused",
+    conversation: "fresh",
     timeoutMs: 10_000,
     depth: 1,
     agent: { name: "worker", description: "isolation probe", systemPrompt, source: "builtin" },

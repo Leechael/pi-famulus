@@ -13,6 +13,7 @@ import type {
   ChildSessionAdapter,
   ChildSessionEvent,
   ChildTokenUsage,
+  Conversation,
   CreateSessionFn,
 } from "./types";
 
@@ -89,7 +90,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     const argv = [
       ...pi.argv,
       "--mode", "rpc",
-      "--session-id", req.childId,
+      ...(req.sessionFile ? ["--session", req.sessionFile] : ["--session-id", req.childId]),
       "--name", `${req.agent.name}: ${req.name}`,
       ...inherited,
       ...(alreadyLoadsUs ? [] : ["-e", deps.extensionEntry]),
@@ -116,6 +117,8 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       argv,
       cwd,
       env,
+      conversation: req.conversation ?? "required",
+      sessionFile: req.sessionFile,
     });
     const warning = model.warning;
     await client.agentWatch(req.childId);
@@ -123,7 +126,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       warning,
       resolvedModel: model.model ? `${model.model.provider}/${model.model.id}` : undefined,
       effectiveThinkingLevel: typeof thinking === "string" ? thinking : undefined,
-      sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : undefined,
+      sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : req.sessionFile,
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
     });
@@ -209,7 +212,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     return { ...this.hostingView, ...(this.liveTurn ? { following: true } : {}) };
   }
 
-  async prompt(text: string): Promise<void> {
+  async prompt(text: string, conversation: Conversation): Promise<void> {
     this.liveTurn = null;
     // A run already in flight is not ours: a user/UI attach or a sibling drove
     // it. Steering delivers this prompt into that run, and its settle is this
@@ -221,12 +224,14 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (this.activeTurn) this.finishTurn(this.activeTurn);
     const turn = this.beginTurn(joinedRun);
     try {
-      const response = await this.client.agentInput(
+      const send = () => this.client.agentInput(
         this.childId,
         joinedRun ? "prompt_steer" : "prompt",
         text,
         "parent",
+        conversation,
       );
+      const response = await send();
       this.acceptPrompt(turn, response);
     } catch (err) {
       this.finishTurn(turn);
@@ -236,16 +241,16 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async steer(text: string): Promise<void> {
-    await this.client.agentInput(this.childId, "prompt_steer", text, "parent");
+    await this.client.agentInput(this.childId, "prompt_steer", text, "parent", "required");
   }
 
   async followUp(text: string): Promise<void> {
-    await this.client.agentInput(this.childId, "prompt_follow", text, "parent");
+    await this.client.agentInput(this.childId, "prompt_follow", text, "parent", "required");
   }
 
   async abort(): Promise<void> {
     try {
-      await this.client.agentInput(this.childId, "abort", "", "parent");
+      await this.client.agentInput(this.childId, "abort", "", "parent", "required");
     } finally {
       // The abort response is sent after the child became idle, so the turn can
       // end now; its `agent_settled` is already drained or no longer relevant.

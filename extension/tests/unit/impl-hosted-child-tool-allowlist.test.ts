@@ -57,6 +57,7 @@ async function hostedChildLaunch(home: string, tools: string[]): Promise<{ tools
     runId: "run_allow",
     name: "reader",
     prompt: "unused",
+    conversation: "fresh",
     timeoutMs: 10_000,
     depth: 1,
     agent: { name: "reader", description: "read-only agent", tools, systemPrompt: "", source: "user" },

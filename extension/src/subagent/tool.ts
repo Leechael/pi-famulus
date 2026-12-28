@@ -26,6 +26,7 @@ import { scrubTty } from "../tui/conversation-view";
 import type { WorkIndex } from "../work-index";
 import { fill, PROMPTS } from "../prompts.generated";
 import { runChain, runTasks, validateChainSteps } from "./pool";
+import { launchPrompt } from "./revival";
 import type { RunRecord, SubagentRegistry } from "./registry";
 import type { AgentDefinition, ChildHandle, ChildResult, ChildRunRequest } from "./types";
 
@@ -178,12 +179,6 @@ function defaultResolveAgent(name: string | undefined): AgentDefinition {
 
 function errorText(message: string): never {
   throw new Error(message);
-}
-
-function buildPrompt(agent: AgentDefinition, prompt: string): string {
-  const system = agent.systemPrompt.trim();
-  if (!system) return prompt;
-  return `${system}\n\n---\n\n${prompt}`;
 }
 
 function clampTimeout(timeoutMs: number | undefined, fallback: number): number {
@@ -456,7 +451,7 @@ export function createSubagentTool(
       childId: childIds[ordinal],
       runId: run.runId,
       name: resolved[ordinal].name,
-      prompt: buildPrompt(resolved[ordinal].agent, prompt),
+      ...(({ text, conversation }) => ({ prompt: text, conversation }))(launchPrompt(resolved[ordinal].agent, prompt)),
       taskPrompt: prompt,
       agent: resolved[ordinal].agent,
       model: params.model,

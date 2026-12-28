@@ -68,6 +68,25 @@ export interface ConversationTurn {
   text: string;
 }
 
+/**
+ * What a text sent to a hosted child assumes, stated on every `agent_spawn` and
+ * `agent_input`. `required`: the child's conversation exists. `fresh`: the text
+ * carries the child's whole task and there is no conversation yet. The daemon
+ * refuses a request that assumes wrongly and delivers nothing.
+ */
+export type Conversation = "required" | "fresh";
+
+/** A text for a child with what it assumes, decided by whatever composed it. */
+export interface ComposedPrompt {
+  text: string;
+  conversation: Conversation;
+}
+
+/** A bare string is a message alone, which assumes the conversation. */
+export function composed(message: string | ComposedPrompt): ComposedPrompt {
+  return typeof message === "string" ? { text: message, conversation: "required" } : message;
+}
+
 export interface ChildRunRequest {
   childId: string; // assigned by the registry: "ch_" + 8
   runId: string; // "run_" + 8
@@ -76,6 +95,10 @@ export interface ChildRunRequest {
   /** User-authored task prompt without agent or model preamble. */
   taskPrompt?: string;
   agent: AgentDefinition; // already resolved
+  /** What `prompt` assumes; absent is `required`. */
+  conversation?: Conversation;
+  /** The conversation a re-created child reopens. */
+  sessionFile?: string;
   model?: string; // subagent() parameter-level override
   /** Explicit planned workload class; natural-language prompts are not classified. */
   workKind?: AgentWorkKind;
@@ -121,7 +144,7 @@ export interface ChildHandle {
   steer(message: string): Promise<void>; // while running; terminal -> throw
   followUp(message: string): Promise<void>; // same, queued delivery
   /** terminal -> continue running; opts.timeoutMs is the new turn's soft budget (default: spawn budget). */
-  resume(message: string, opts?: { timeoutMs?: number }): Promise<void>;
+  resume(prompt: string | ComposedPrompt, opts?: { timeoutMs?: number }): Promise<void>;
   /**
    * running -> soft deadline = now + timeoutMs (default: spawn budget);
    * otherwise throws. Returns the new deadline and the unmoved hard ceiling.
@@ -160,7 +183,7 @@ export interface ChildSessionAdapter {
   readonly resolvedModel?: string;
   /** Effective thinking level passed to createAgentSession, after model fallbacks. */
   readonly effectiveThinkingLevel?: string;
-  prompt(text: string): Promise<void>;
+  prompt(text: string, conversation: Conversation): Promise<void>;
   steer(text: string): Promise<void>;
   followUp(text: string): Promise<void>;
   abort(): Promise<void>;

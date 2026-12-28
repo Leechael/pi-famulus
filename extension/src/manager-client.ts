@@ -9,6 +9,7 @@
  *   re-hello after reconnect. If all attempts fail the client is marked unavailable
  *   and callers are expected to degrade (bash falls back to local execution).
  */
+import type { Conversation } from "./subagent/types";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -233,6 +234,22 @@ export class ManagerError extends Error {
     this.name = "ManagerError";
     this.code = code;
   }
+}
+
+/**
+ * A daemon's refusal of what a request assumed about the child's conversation,
+ * said so that the reader knows nothing arrived; any other error as it is.
+ */
+export function explainRefusal(childId: string, error: unknown): unknown {
+  if (!(error instanceof ManagerError)) return error;
+  const why = error.code === "E_NO_SESSION" ? "there is no conversation of it to continue"
+    : error.code === "E_SESSION_EXISTS" ? "it may already have a conversation, so its task was not sent again"
+    : undefined;
+  if (!why) return error;
+  return new ManagerError(
+    error.code,
+    `nothing was delivered to subagent ${childId}: ${why} (${error.code}: ${error.message}). Resume it to try again from its current state.`,
+  );
 }
 
 export interface ManagerClientOptions {
@@ -702,6 +719,8 @@ export class ManagerClient {
     argv: string[];
     cwd: string;
     env: Record<string, string>;
+    conversation: Conversation;
+    sessionFile?: string;
   }): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     return this.request({
@@ -712,10 +731,14 @@ export class ManagerClient {
       argv: input.argv,
       cwd: input.cwd,
       env: input.env,
-    }, 20_000);
+      conversation: input.conversation,
+      ...(input.sessionFile ? { session_file: input.sessionFile } : {}),
+    }, 20_000).catch((error: unknown) => {
+      throw explainRefusal(input.childId, error);
+    });
   }
 
-  async agentInput(childId: string, op: string, text: string, source = "parent", since?: string): Promise<Record<string, unknown>> {
+  async agentInput(childId: string, op: string, text: string, source: string, conversation: Conversation, since?: string): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     return this.request({
       type: "agent_input",
@@ -723,8 +746,11 @@ export class ManagerClient {
       op,
       text,
       source,
+      conversation,
       ...(since ? { since } : {}),
-    }, 20_000);
+    }, 20_000).catch((error: unknown) => {
+      throw explainRefusal(childId, error);
+    });
   }
 
   async agentWatch(childId: string): Promise<void> {

@@ -8,6 +8,9 @@
  * State lives on globalThis: tests that call vi.resetModules() load a new
  * copy of this module through the mock, and both copies must share it.
  */
+import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export interface SpawnCall {
@@ -17,6 +20,8 @@ export interface SpawnCall {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
+  conversation: string;
+  sessionFile?: string;
 }
 
 export interface InputCall {
@@ -24,6 +29,14 @@ export interface InputCall {
   op: string;
   text: string;
   source: string;
+  conversation: string;
+}
+
+/** The daemon's account of one child's process. */
+interface FakeChild {
+  running: boolean;
+  /** pi accepted an input, or the process was started on a conversation. */
+  conversation: boolean;
 }
 
 export interface UiResponseCall {
@@ -47,6 +60,11 @@ interface HostedFakeState {
   lookups: Map<string, Record<string, unknown>>;
   /** When set, shutdownSession() rejects. */
   shutdownError: Error | null;
+  children: Map<string, FakeChild>;
+  /** Children whose record the daemon dropped. */
+  forgotten: Set<string>;
+  /** Inputs are taken but pi never gets as far as a conversation. */
+  silent: boolean;
 }
 
 const KEY = Symbol.for("pi-famulus.test.hosted-fakes");
@@ -61,7 +79,12 @@ export function hostedFakeState(): HostedFakeState {
     available: true,
     lookups: new Map(),
     shutdownError: null,
+    children: new Map(),
+    forgotten: new Set(),
+    silent: false,
   };
+  scope[KEY].children ??= new Map();
+  scope[KEY].forgotten ??= new Set();
   scope[KEY].lookups ??= new Map();
   scope[KEY].listError ??= null;
   scope[KEY].shutdownError ??= null;
@@ -77,6 +100,59 @@ export function resetHostedFakes(): void {
   state.available = true;
   state.lookups.clear();
   state.shutdownError = null;
+  state.children.clear();
+  state.forgotten.clear();
+  state.silent = false;
+}
+
+/** Where the daemon keeps a child's conversation. */
+export function archiveDir(): string {
+  return join(process.env.PI_FAMULUS_HOME ?? join(homedir(), ".pi", "agent", "pi-famulus"), "agents", "sessions");
+}
+
+/** The child's conversation file in the archive, if it has one with content. */
+export function sessionFileOf(childId: string): string | undefined {
+  let names: string[];
+  try {
+    names = readdirSync(archiveDir()).filter((name) => name.endsWith(`_${childId}.jsonl`));
+  } catch {
+    return undefined;
+  }
+  return names.map((name) => join(archiveDir(), name)).find(hasContent);
+}
+
+function hasContent(path: string): boolean {
+  try {
+    const stat = statSync(path);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** pi writes the file once the conversation starts. */
+export function writeSessionFile(childId: string): string {
+  mkdirSync(archiveDir(), { recursive: true });
+  const path = join(archiveDir(), `2026-01-01T00-00-00-000Z_${childId}.jsonl`);
+  writeFileSync(path, `{"type":"session","id":"${childId}"}\n`);
+  return path;
+}
+
+async function refuse(childId: string, code: string): Promise<never> {
+  const { explainRefusal, ManagerError } = await import("../../src/manager-client");
+  throw explainRefusal(childId, new ManagerError(code, "refused by the daemon"));
+}
+
+/** The `conversation` contract (scale design §9.3): a refusal changes nothing. */
+async function admit(childId: string, conversation: string, has: boolean): Promise<void> {
+  if (conversation === "required" && !has) await refuse(childId, "E_NO_SESSION");
+  if (conversation === "fresh" && has) await refuse(childId, "E_SESSION_EXISTS");
+}
+
+function requireField(conversation: string): void {
+  if (conversation !== "required" && conversation !== "fresh") {
+    throw new Error(`fake daemon: a request without a conversation field (${String(conversation)})`);
+  }
 }
 
 export class FakeHostedManager {
@@ -255,15 +331,42 @@ export class FakeHostedManager {
   async agentSpawn(input: SpawnCall): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     this.spawns.push(input);
+    requireField(input.conversation);
+    const flag = input.argv.indexOf("--session");
+    if ((flag >= 0 ? input.argv[flag + 1] : undefined) !== input.sessionFile || (flag >= 0 && input.argv.includes("--session-id"))) {
+      throw new Error("fake daemon: session_file and --session disagree");
+    }
+    const daemon = hostedFakeState();
+    const child = daemon.children.get(input.childId);
+    const file = input.sessionFile !== undefined && hasContent(input.sessionFile)
+      ? input.sessionFile
+      : sessionFileOf(input.childId);
+    const has = child?.running ? child.conversation || file !== undefined : file !== undefined;
+    await admit(input.childId, input.conversation, has);
+    daemon.forgotten.delete(input.childId);
+    daemon.children.set(input.childId, { running: true, conversation: has });
     const found = hostedFakeState().lookups.get(input.childId);
     const activity = typeof found?.activity === "string" ? found.activity : "idle";
     const residency = typeof found?.residency === "string" ? found.residency : "warm";
     return { child_id: input.childId, residency, activity, session_id: input.childId };
   }
 
-  async agentInput(childId: string, op: string, text: string, source = "parent"): Promise<Record<string, unknown>> {
+  async agentInput(childId: string, op: string, text: string, source: string, conversation: string): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
-    this.inputs.push({ childId, op, text, source });
+    requireField(conversation);
+    const daemon = hostedFakeState();
+    if (daemon.forgotten.has(childId)) {
+      const { ManagerError } = await import("../../src/manager-client");
+      throw new ManagerError("E_NOT_FOUND", "unknown child");
+    }
+    if (op.startsWith("prompt")) {
+      const child = daemon.children.get(childId);
+      const file = sessionFileOf(childId) !== undefined;
+      await admit(childId, conversation, child?.running ? child.conversation || file : file);
+      daemon.children.set(childId, { running: true, conversation: !daemon.silent });
+      if (!daemon.silent && !file) writeSessionFile(childId);
+    }
+    this.inputs.push({ childId, op, text, source, conversation });
     return {};
   }
 
@@ -271,7 +374,20 @@ export class FakeHostedManager {
 
   async agentUnwatch(): Promise<void> {}
 
-  async agentPark(): Promise<void> {}
+  async agentPark(childId: string): Promise<void> {
+    this.park(childId);
+  }
+
+  /** The process is gone; what it had is only what is on disk. */
+  park(childId: string): void {
+    hostedFakeState().children.set(childId, { running: false, conversation: false });
+  }
+
+  /** The daemon drops its record of a parked child (retention). */
+  forget(childId: string): void {
+    hostedFakeState().forgotten.add(childId);
+    hostedFakeState().children.delete(childId);
+  }
 
   async agentPeers(): Promise<unknown[]> {
     return [];

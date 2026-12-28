@@ -17,6 +17,7 @@ import { ManagerClient } from "./manager-client";
 import { realClock } from "./clock";
 import { registerCodemodeAdapter } from "./codemode-adapter";
 import { resolveSessionPolicy, ScriptCallTracker } from "./session-policy";
+import { composed } from "./subagent/types";
 
 const MARKER = Symbol.for("pi-famulus.child-mode");
 
@@ -90,10 +91,10 @@ export function registerChildMode(pi: ExtensionAPI): void {
   const handleFor = (peer: Peer): ChildHandle => ({
     childId: peer.childId,
     result: Promise.resolve({ status: "completed", text: "", durationMs: 0 }),
-    steer: async (message: string) => { await client?.agentInput(peer.childId, "prompt_steer", message, childId); },
-    followUp: async (message: string) => { await client?.agentInput(peer.childId, "prompt_follow", message, childId); },
-    resume: async (message: string) => { await client?.agentInput(peer.childId, "prompt", message, childId); },
-    interrupt: async () => { await client?.agentInput(peer.childId, "abort", "", childId); },
+    steer: async (message: string) => { await client?.agentInput(peer.childId, "prompt_steer", message, childId, "required"); },
+    followUp: async (message: string) => { await client?.agentInput(peer.childId, "prompt_follow", message, childId, "required"); },
+    resume: async (prompt) => { const { text, conversation } = composed(prompt); await client?.agentInput(peer.childId, "prompt", text, childId, conversation); },
+    interrupt: async () => { await client?.agentInput(peer.childId, "abort", "", childId, "required"); },
     status: () => peerStatus(peer),
     lastEventAt: () => Date.now(),
   });
@@ -135,7 +136,7 @@ export function registerChildMode(pi: ExtensionAPI): void {
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
       try {
-        await client.agentInput(id, "prompt", message, childId);
+        await client.agentInput(id, "prompt", message, childId, "required");
       } catch (err) {
         await client.releaseAgent(id).catch(() => {});
         throw err;
