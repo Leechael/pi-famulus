@@ -27,6 +27,7 @@ function makeStack(
     onTerminalWake?: (run: { runId: string }) => void;
     onWakeUndelivered?: (info: { runId: string; error: string; attempts: number }) => void;
     notifyImpl?: () => void;
+    blocking?: boolean;
   } = {},
 ) {
   const clock = new ManualClock();
@@ -63,6 +64,7 @@ function makeStack(
     getNotifyCenter: () => ({ notify }),
     onTerminalWake: opts.onTerminalWake,
     onWakeUndelivered: opts.onWakeUndelivered,
+    blocking: () => opts.blocking === true,
     budgetMs: () => opts.budgetMs ?? 45_000,
     defaultTimeoutMs: 600_000,
     rampStart: opts.rampStart,
@@ -806,5 +808,59 @@ describe("subagent tool — resume starts without a session slot cap", () => {
     factory.sessions[0].complete("second done");
     await flushMicrotasks();
     expect(registry.list()[0].children[0].status).toBe("completed");
+  });
+});
+
+describe("subagent tool — one-shot (blocking)", () => {
+  const text = (result: { content: unknown[] }) => (result.content[0] as { text: string }).text;
+
+  it.each([false, true])("returns only when the child has finished, long past the budget (async: %s)", async (async) => {
+    const { exec, factory, clock, notify } = makeStack({ blocking: true, budgetMs: 45_000, autoComplete: null });
+    let settled = false;
+    const call = exec({ async, tasks: [{ prompt: "slow", name: "kid" }] }).finally(() => {
+      settled = true;
+    });
+    await flushMicrotasks();
+    clock.advanceBy(10 * 45_000);
+    await flushMicrotasks();
+    expect(settled).toBe(false);
+    factory.sessions[0].complete("the final answer");
+    const result = await call;
+    expect(text(result)).toContain("the final answer");
+    expect(result.details).toMatchObject({ status: "completed" });
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("interrupts the children on abort and returns once they have stopped", async () => {
+    const { exec, factory } = makeStack({ blocking: true, autoComplete: null });
+    const abort = new AbortController();
+    const call = exec({ chain: [{ prompt: "one" }, { prompt: "two" }] }, abort.signal);
+    await flushMicrotasks();
+    abort.abort();
+    const result = await call;
+    expect(factory.sessions).toHaveLength(1);
+    expect(factory.sessions[0].aborts).toBe(1);
+    expect(result.details).not.toMatchObject({ status: "backgrounded" });
+  });
+
+  it("starts no child for an already aborted call", async () => {
+    const { exec, factory } = makeStack({ blocking: true });
+    const abort = new AbortController();
+    abort.abort();
+    await exec({ tasks: [{ prompt: "one" }] }, abort.signal);
+    await exec({ chain: [{ prompt: "one" }] }, abort.signal);
+    expect(factory.sessions).toHaveLength(0);
+  });
+
+  it.each(["resume", "steer", "extend"])("refuses action %s", async (action) => {
+    const { exec, factory } = makeStack({ blocking: true });
+    const run = await exec({ tasks: [{ prompt: "one", name: "kid" }] });
+    const runId = (run.details as { run_id: string }).run_id;
+    await expect(exec({ action, run_id: runId, message: "more" })).rejects.toThrow(
+      `action "${action}" is not available in a one-shot (print/json) session`,
+    );
+    expect(factory.sessions[0].prompts).toHaveLength(1);
+    const listed = await exec({ action: "list" });
+    expect(text(listed)).not.toContain("resumable");
   });
 });
