@@ -240,6 +240,9 @@ const START_KEYS_MAX: usize = 512;
 /// Bytes the `status` session list may take of the 4 MiB frame.
 const STATUS_SESSIONS_BUDGET: usize = 2 * 1024 * 1024;
 
+/// Longest error message a reply carries.
+const ERROR_MESSAGE_MAX_BYTES: usize = 64 * 1024;
+
 /// Disconnected sessions without work kept in memory.
 const DISCONNECTED_SESSIONS_MEM_MAX: usize = 512;
 /// Bound on remembered revoked script leases.
@@ -2330,15 +2333,10 @@ fn parent_session(state: &Shared, conn_id: u64) -> Result<String, ProtoError> {
 }
 
 async fn respond<T: Serialize>(tx: &OutTx, id: &str, result: Result<T, ProtoError>) {
-    let mut frame = match result {
+    let frame = match result {
         Ok(body) => encode_ok(id, &body),
         Err(e) => encode_error(id, &e.code, &e.message),
     };
-    // Every request gets an answer: a response that does not fit a frame
-    // becomes an error instead of silently disappearing.
-    if frame.bytes.len() > MAX_FRAME_SIZE as usize {
-        frame = encode_error(id, E_INTERNAL, "response exceeds the 4 MiB frame limit");
-    }
     #[cfg(debug_assertions)]
     mark_test_writer_queue_full(tx, id);
     let _ = tx.send(frame).await;
@@ -2354,22 +2352,30 @@ fn mark_test_writer_queue_full(tx: &OutTx, id: &str) {
     }
 }
 
+/// Every success reply is built here: one that does not fit a frame becomes
+/// an error, so the request is still answered.
 fn encode_ok<T: Serialize>(id: &str, body: &T) -> OutFrame {
-    OutFrame::plain(Arc::new(encode(&Response {
+    let bytes = encode(&Response {
         v: PROTO_VERSION,
         id: id.to_string(),
         ok: true,
         body,
-    })))
+    });
+    if bytes.len() > MAX_FRAME_SIZE as usize {
+        return encode_error(id, E_INTERNAL, "response exceeds the 4 MiB frame limit");
+    }
+    OutFrame::plain(Arc::new(bytes))
 }
 
+/// Every error reply is built here. A message can quote the request, so it is
+/// cut to a size that fits.
 fn encode_error(id: &str, code: &str, message: &str) -> OutFrame {
     OutFrame::plain(Arc::new(encode(&Response {
         v: PROTO_VERSION,
         id: id.to_string(),
         ok: false,
         body: ErrorBody {
-            error: ProtoError::new(code, message),
+            error: ProtoError::new(code, truncate_utf8_bytes(message, ERROR_MESSAGE_MAX_BYTES)),
         },
     })))
 }
@@ -4727,7 +4733,7 @@ async fn intercom_worker(
             result = port.handle(&op.req) => result,
         };
         let frame = match &result {
-            Ok(value) => encode_ok_value(&op.id, value),
+            Ok(value) => encode_ok(&op.id, value),
             Err(error) => encode_error(&op.id, E_BAD_REQUEST, error),
         };
         if out.send(frame).await.is_err() {
@@ -4777,16 +4783,6 @@ async fn intercom_worker(
 /// The bridge runtime currently published for intercom, if any.
 fn current_intercom_rt(state: &Shared) -> Option<crate::intercom::Shared> {
     state.lock().unwrap().intercom_rt.lock().unwrap().clone()
-}
-
-/// A success response whose body is the op's JSON result.
-fn encode_ok_value(id: &str, body: &serde_json::Value) -> OutFrame {
-    OutFrame::plain(Arc::new(encode(&Response {
-        v: PROTO_VERSION,
-        id: id.to_string(),
-        ok: true,
-        body,
-    })))
 }
 
 /// The structured bridge-down error: `disabled` is a bridge that is off on
@@ -6303,6 +6299,46 @@ mod tests {
             .expect("task_started");
         assert_eq!(started["command"], record.command.as_str());
         writer.abort();
+    }
+
+    /// What a client reads when these frames are written to its connection.
+    async fn written(frames: Vec<OutFrame>) -> Vec<serde_json::Value> {
+        let (tx, rx) = mpsc::channel(frames.len());
+        for frame in frames {
+            assert!(tx.try_send(frame).is_ok());
+        }
+        drop(tx);
+        let (mut client, daemon) = tokio::io::duplex(64 * 1024);
+        let live = CountGuard::new(&Default::default());
+        let writer = tokio::spawn(writer_task(daemon, rx, Default::default(), live));
+        let mut read = Vec::new();
+        while let Some(bytes) = read_frame(&mut client).await.unwrap() {
+            read.push(serde_json::from_slice(&bytes).unwrap());
+        }
+        writer.await.unwrap();
+        read
+    }
+
+    #[tokio::test]
+    async fn a_reply_too_large_for_a_frame_is_answered_with_an_error() {
+        let big = "x".repeat(MAX_FRAME_SIZE as usize);
+
+        let read = written(vec![
+            encode_ok("1", &serde_json::json!({ "rows": big })),
+            encode_error("2", E_BAD_REQUEST, &format!("unknown session {big}")),
+            encode_ok("3", &UnitOk {}),
+        ])
+        .await;
+
+        let ids: Vec<&str> = read.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["1", "2", "3"]);
+        assert_eq!(read[0]["error"]["code"], E_INTERNAL);
+        assert_eq!(read[1]["error"]["code"], E_BAD_REQUEST);
+        assert!(read[1]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("unknown session xxx"));
+        assert_eq!(read[2]["ok"], true);
     }
 
     #[tokio::test(start_paused = true)]
