@@ -654,8 +654,21 @@ impl Hosted {
                 .get(child_id)
                 .map(|a| a.generation + 1)
                 .unwrap_or(1);
+            // For a child built from its record: the persists that follow
+            // must not write less than it says, even if pi exits before it
+            // names its file. A claim is kept, not released: it spares the
+            // file from GC and, as for a child in memory, blocks no start
+            // once the pi that made it is gone.
+            let had_turn = record.as_ref().is_some_and(|r| r.had_turn);
+            let claimed = record.as_ref().is_some_and(|r| r.claimed);
+            let carried_file = recorded.map(str::to_string);
+            if let Some(file) = carried_file.as_ref() {
+                if !g.agents.contains_key(child_id) {
+                    g.by_file.insert(file.clone(), child_id.to_string());
+                }
+            }
             let agent = g.agents.entry(child_id.to_string()).or_insert_with(|| {
-                Agent::new(
+                let mut agent = Agent::new(
                     child_id,
                     parent_session,
                     run_id,
@@ -663,7 +676,11 @@ impl Hosted {
                     &token,
                     argv.clone(),
                     cwd.clone(),
-                )
+                );
+                agent.had_turn = had_turn;
+                agent.claimed = claimed;
+                agent.session_file = carried_file;
+                agent
             });
             agent.parent_session = parent_session.to_string();
             agent.claimed_from = None;
@@ -1836,6 +1853,7 @@ struct Recorded {
     run_id: String,
     session_file: Option<String>,
     had_turn: bool,
+    claimed: bool,
 }
 
 /// The control record of `child_id`, loaded or not.
@@ -1845,6 +1863,7 @@ fn record_of(g: &Inner, child_id: &str) -> Option<Recorded> {
             run_id: a.run_id.clone(),
             session_file: a.session_file.clone(),
             had_turn: a.had_turn,
+            claimed: a.claimed,
         });
     }
     let path = g.home.join("agents").join(format!("{child_id}.json"));
@@ -1855,6 +1874,8 @@ fn record_of(g: &Inner, child_id: &str) -> Option<Recorded> {
                 || !disk.last_text.is_empty()
                 || disk.cache_expires_at.is_some()
         }),
+        // Records claimed by an earlier daemon carry only the driver.
+        claimed: disk.claimed || disk.driver == "external",
         run_id: disk.run_id,
         session_file: disk.session_file,
     })

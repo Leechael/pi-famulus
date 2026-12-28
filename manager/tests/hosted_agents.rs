@@ -795,6 +795,92 @@ fn a_child_that_replied_is_not_started_empty_after_a_restart() {
     assert_eq!(started_with(&log).len(), 1);
 }
 
+/// A record the daemon did not load, as `id`'s under `run_id` r, with
+/// `fields` set. Returns the session file it names.
+fn unloaded_record(home: &Home, id: &str, fields: Value) -> std::path::PathBuf {
+    let session = home.path.join(format!("{id}.jsonl"));
+    fs::write(&session, "{}\n").unwrap();
+    let mut record = json!({
+        "child_id": id, "parent_session": "sess-unloaded", "run_id": "r",
+        "name": "worker", "token": "t", "argv": ["pi"], "cwd": "/tmp",
+        "residency": "parked", "activity": "idle", "driver": "parent",
+        "session_file": session, "pi_session_id": null,
+        "cache_expires_at": null, "last_text": "",
+    });
+    for (key, value) in fields.as_object().unwrap() {
+        record[key] = value.clone();
+    }
+    fs::create_dir_all(home.path.join("agents")).unwrap();
+    fs::write(
+        home.path.join(format!("agents/{id}.json")),
+        record.to_string(),
+    )
+    .unwrap();
+    session
+}
+
+fn record_of(home: &Home, id: &str) -> Value {
+    let record = fs::read(home.path.join(format!("agents/{id}.json"))).unwrap();
+    serde_json::from_slice(&record).unwrap()
+}
+
+/// Spawning a child the daemon had not loaded keeps what its record says, so
+/// the daemon that comes next resumes it too.
+#[test]
+fn a_child_spawned_from_its_record_keeps_what_the_record_says() {
+    for (id, field) in [("ch_00000a02", "claimed"), ("ch_00000a01", "had_turn")] {
+        let home = Home::new("hosted-unloaded");
+        let mut daemon = home.start_daemon();
+        let session = unloaded_record(&home, id, json!({"had_turn": true, field: true}));
+        let mut conn = home.connect();
+        conn.hello_ext("sess-unloaded");
+        let flags = ["--session-id", id];
+        let resume = ["--session", session.to_str().unwrap()];
+
+        let (reply, log) = spawn_with(&home, &mut conn, id, "r", &flags);
+
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(started_with(&log), [resume]);
+        assert_eq!(record_of(&home, id)[field], json!(true), "{field}");
+
+        conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+        drop(conn);
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let _restarted = home.start_daemon();
+        let mut conn = home.connect();
+        conn.hello_ext("sess-unloaded");
+        let (reply, _) = spawn_with(&home, &mut conn, id, "r", &flags);
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(started_with(&log), [resume, resume]);
+        assert_eq!(record_of(&home, id)[field], json!(true), "{field}");
+    }
+}
+
+/// pi may be gone before it has said which file it opened.
+#[test]
+fn a_child_spawned_from_its_record_keeps_its_file_when_pi_dies_at_once() {
+    let home = Home::new("hosted-lost");
+    let _daemon = home.start_daemon();
+    let session = unloaded_record(&home, "ch_00000a03", json!({"had_turn": true}));
+    let mut conn = home.connect();
+    conn.hello_ext("sess-unloaded");
+
+    let reply = conn.request(json!({
+        "type": "agent_spawn", "child_id": "ch_00000a03", "run_id": "r",
+        "name": "worker", "argv": ["python3", "-c", "raise SystemExit(1)"],
+        "cwd": "/tmp", "env": task_env(),
+    }));
+
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    let failed = poll_until(Duration::from_secs(5), || {
+        let record = record_of(&home, "ch_00000a03");
+        (record["activity"] == "failed").then_some(record)
+    });
+    let record = failed.expect("the exit was never recorded");
+    assert_eq!(record["session_file"], json!(session), "{record}");
+}
+
 /// At start no client has had time to say what it has open, so the first
 /// archive sweep is the first tick's.
 #[test]
