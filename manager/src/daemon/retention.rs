@@ -1731,4 +1731,54 @@ mod tests {
         assert!(!fx.state.lock().unwrap().upgrading);
         assert!(pass(&fx.state).is_some());
     }
+
+    /// The idle timer on its way out, held in its sweep.
+    #[tokio::test]
+    async fn activity_during_the_idle_sweep_leaves_a_later_idle_period_to_exit() {
+        let fx = Fixture::new("idle-activity");
+        let clock = crate::clock::Clock::manual_for_test();
+        let sweeper = Arc::new(Sweeper::new(Retentions::read(&fx.home), 0));
+        {
+            let mut st = fx.state.lock().unwrap();
+            st.clock = clock.clone();
+            st.sweeper = Some(sweeper.clone());
+        }
+        let step_until = |what: &'static str, ready: fn(&DaemonState) -> bool| {
+            let (state, clock) = (fx.state.clone(), clock.clone());
+            async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !ready(&state.lock().unwrap()) {
+                    assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                    clock.manual().unwrap().advance(5_000);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        };
+        let held = sweeper.idle.lock().await;
+        maybe_arm_idle_timer(&fx.state);
+        // The sweep holds the sweeper once it is waiting for this lock.
+        step_until("the sweep", |st| {
+            st.sweeper
+                .as_ref()
+                .is_some_and(|s| Arc::strong_count(s) > 2)
+        })
+        .await;
+        fx.state
+            .lock()
+            .unwrap()
+            .hosted
+            .insert_warm_for_test("ch_new", "p");
+        drop(held);
+        step_until("the end of the timer", |st| st.idle_timer.is_none()).await;
+        assert!(!fx.state.lock().unwrap().shutdown);
+
+        fx.state
+            .lock()
+            .unwrap()
+            .hosted
+            .park("ch_new", "request")
+            .unwrap();
+        maybe_arm_idle_timer(&fx.state);
+        step_until("the idle exit", |st| st.shutdown).await;
+    }
 }

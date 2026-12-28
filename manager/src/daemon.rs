@@ -1710,6 +1710,8 @@ fn start_agent_loops(state: &Shared) {
                 }
                 st.home.clone()
             };
+            // A child stops being alive without any connection closing.
+            maybe_arm_idle_timer(&state);
             crate::lifecycle::rotate_home_logs(&home);
         }
     });
