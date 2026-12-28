@@ -20,6 +20,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CHILD_BEHAVIOR_GUIDELINES } from "../../src/behavior-guidelines";
 import { famulusPaths } from "../../src/config";
+import { writeAgentChildRecord } from "../../src/subagent/agent-records";
 import famulus from "../../src/index";
 import { EXTENSION_VERSION } from "../../src/manager-client";
 
@@ -53,8 +54,8 @@ interface FakeDaemon {
   close(): Promise<void>;
 }
 
-/** Answers hello; every other request fails, so no caller waits on it. */
-async function listen(socketPath: string): Promise<FakeDaemon> {
+/** Answers hello, and `status` when given a reply; every other request fails, so no caller waits on it. */
+async function listen(socketPath: string, status?: Record<string, unknown>): Promise<FakeDaemon> {
   const sockets = new Set<net.Socket>();
   const daemon: FakeDaemon = {
     connections: 0,
@@ -84,7 +85,9 @@ async function listen(socketPath: string): Promise<FakeDaemon> {
         const payload = Buffer.from(JSON.stringify(
           request.type === "hello"
             ? { id: request.id, ok: true, protocol: 7, version: "fake", pid: process.pid }
-            : { id: request.id, ok: false, error: { code: "E_INTERNAL", message: "fake daemon" } },
+            : request.type === "status" && status
+              ? { id: request.id, ok: true, ...status }
+              : { id: request.id, ok: false, error: { code: "E_INTERNAL", message: "fake daemon" } },
         ));
         const header = Buffer.alloc(4);
         header.writeUInt32BE(payload.length, 0);
@@ -120,7 +123,7 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-async function startPi(mode: "tui" | "rpc" | "json" | "print") {
+async function startPi(mode: "tui" | "rpc" | "json" | "print", beforeStart?: (sessionId: string) => void) {
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const faux = fauxProvider();
   const modelRuntime = await ModelRuntime.create({
@@ -154,6 +157,7 @@ async function startPi(mode: "tui" | "rpc" | "json" | "print") {
     settingsManager,
   });
   const errors: string[] = [];
+  beforeStart?.(session.sessionManager.getSessionId());
   await session.bindExtensions({ mode, onError: (error) => errors.push(error.error) });
   const stop = async () => {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -224,6 +228,51 @@ describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () =
       expect(results[4].text).toContain("1/1 subagents completed");
       expect(childPrompt).toContain(CHILD_BEHAVIOR_GUIDELINES);
     } finally {
+      await daemon.close();
+    }
+  });
+
+  /** A record long past its retention, which a connected session trims. */
+  const seedExpired = (sessionId: string, childId: string) =>
+    writeAgentChildRecord(home, {
+      v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name: childId,
+      agent: "worker", status: "completed", started_at: 1, ended_at: 2,
+    });
+
+  it.each(["print", "json"] as const)("%s mode writes no owner marker and trims no record", async (mode) => {
+    const daemon = await listen(famulusPaths(home).socket, { warm_agents: [] });
+    let sessionId = "";
+    const pi = await startPi(mode, (id) => seedExpired((sessionId = id), "ch_old"));
+    try {
+      pi.faux.setResponses([say("done")]);
+      await pi.session.prompt("go");
+    } finally {
+      await pi.stop();
+      await daemon.close();
+    }
+    expect(daemon.requests).toEqual([]);
+    expect(readdirSync(join(home, "sessions", sessionId), { recursive: true }).sort())
+      .toEqual(["agents", join("agents", "ch_old.json")]);
+  });
+
+  it.each([
+    ["lists the live children", { warm_agents: ["ch_warm"] }, ["ch_warm.json"]],
+    ["omits warm_agents, as an older daemon does", {}, ["ch_old.json", "ch_warm.json"]],
+  ])("trims on registering when the daemon's status %s", async (_label, status, left) => {
+    const daemon = await listen(famulusPaths(home).socket, status);
+    let sessionId = "";
+    const pi = await startPi("tui", (id) => {
+      sessionId = id;
+      seedExpired(id, "ch_old");
+      seedExpired(id, "ch_warm");
+    });
+    const agents = () => readdirSync(join(home, "sessions", sessionId, "agents")).sort();
+    try {
+      await vi.waitFor(() => expect(daemon.requests.map((request) => request.type)).toContain("status"));
+      await vi.waitFor(() => expect(agents()).toEqual(left));
+      expect(daemon.requests.find((request) => request.type === "status")).toMatchObject({ include_sessions: false });
+    } finally {
+      await pi.stop();
       await daemon.close();
     }
   });

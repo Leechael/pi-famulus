@@ -70,6 +70,7 @@ import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
 import { openAttachView, registerAttachCommand } from "./tui/attach-command";
 import { SubagentRegistry } from "./subagent/registry";
+import { createRecordTrimmer } from "./subagent/record-trim";
 import { removeSessionOwner, writeSessionOwner } from "./subagent/session-owner";
 import { InProcessRunner } from "./subagent/runner";
 import { createSubagentTool } from "./subagent/tool";
@@ -254,6 +255,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let herdrStatus: HerdrStatusReporter | null = null;
   let osc7501: Osc7501StatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
+  let recordTrimmer: ReturnType<typeof createRecordTrimmer> | null = null;
   /** Session this process wrote `owner.json` for. */
   let ownedSessionId: string | null = null;
   const releaseSessionOwner = (): void => {
@@ -1345,6 +1347,16 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     subagentRegistry = null;
 
     const registeredSessionId = startCtx.sessionManager.getSessionId();
+    recordTrimmer?.stop();
+    const trimmer = createRecordTrimmer({
+      home,
+      sessionId: registeredSessionId,
+      now: () => clock.now(),
+      mayTrim: () => client === sessionClient && sessionClient.isAvailable() && !sessionClient.isRebound(),
+      holdsRun: (runId) => subagentRegistry?.get(runId) !== undefined,
+      warmChildren: async () => (await sessionClient.status()).warm_agents,
+    }, clock);
+    recordTrimmer = trimmer;
     client = new ManagerClient({
       home,
       sessionId: registeredSessionId,
@@ -1361,6 +1373,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         } catch (error) {
           logEvent("session.owner-unwritten", { error: error instanceof Error ? error.message : String(error) });
         }
+        trimmer.start();
       },
       clock,
       log: () => {}, // keep quiet; degradation is surfaced via tools
@@ -1870,6 +1883,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     if (notice) await emitMonitorTeardownNotice(notice.reason, notice.dest);
     compactRecovery.dispose();
     deliverPendingMonitorTerminals(notice?.dest ?? "live");
+    recordTrimmer?.stop();
     exitWatchdog.dispose();
     fleetWidget?.dispose();
     fleetWidget = null;
@@ -1962,6 +1976,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       fleetWidget = null;
       compactRecovery.dispose();
       exitWatchdog.dispose();
+      recordTrimmer?.stop();
       notifyCenter = null;
       binding.detach();
       ctx = null;

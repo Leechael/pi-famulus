@@ -270,6 +270,8 @@ export interface ManagerStatusResponse {
   last_upgrade?: LastUpgrade | null;
   /** The messaging bridge's mesh state; absent from older managers. */
   messaging?: MessagingStatus;
+  /** Ids of the live hosted children; absent means unknown (an older manager), not none. */
+  warm_agents?: string[];
 }
 
 export interface MessagingStatus {
@@ -805,6 +807,9 @@ export class ManagerClient {
         : {}),
       ...(res.messaging && typeof res.messaging === "object"
         ? { messaging: res.messaging as MessagingStatus }
+        : {}),
+      ...(Array.isArray(res.warm_agents) && res.warm_agents.every((id) => typeof id === "string")
+        ? { warm_agents: res.warm_agents as string[] }
         : {}),
     };
   }

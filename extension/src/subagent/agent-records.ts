@@ -56,6 +56,8 @@ export interface AgentChildRecord {
   wall_approximate?: boolean;
   /** Absolute path of the live `<child_id>.jsonl` transcript. */
   transcript?: string;
+  /** Process that last wrote this record; absent from older extensions. */
+  writer_pid?: number;
   /** A subagent-done wake still needs to land in the session file. */
   wake_due?: boolean;
   /** Last coded reconcile/delivery warning for this child, if any. */
@@ -115,7 +117,7 @@ export function writeAgentChildRecord(home: string, record: AgentChildRecord): v
   const dir = agentRecordsDir(home, record.session_id);
   mkdirSync(dir, { recursive: true });
   const path = agentRecordPath(home, record.session_id, record.child_id);
-  let next = record;
+  let next: AgentChildRecord = { ...record, writer_pid: process.pid };
   try {
     const prev = parseRecord(readFileSync(path, "utf8"));
     if (record.wake_due !== false && prev?.wake_due === true) next = { ...next, wake_due: true };
