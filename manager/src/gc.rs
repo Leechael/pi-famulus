@@ -716,7 +716,8 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 /// `retention_ms`, then whatever [`over_parked_caps`] selects among all records
 /// on disk, loaded or not. A record's age is its persisted `idle_since`, else
 /// its mtime. Records in `keep_ids` stay. `now` is when `keep_ids` was taken:
-/// neither rule removes a record written since. Without `claims_saved` a
+/// neither rule removes a record written since. A record that cannot be read
+/// stays. Without `claims_saved` a
 /// record carrying a user's claim is the only copy of it, and stays.
 pub fn scan_agent_records_at(
     home: &Path,
@@ -733,6 +734,7 @@ pub fn scan_agent_records_at(
     };
     let mut records = Vec::new();
     let mut seen: HashMap<String, RecordRemoval> = HashMap::new();
+    let (mut unread, mut first_unread) = (0, None);
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -753,8 +755,16 @@ pub fn scan_agent_records_at(
             .unwrap_or(0);
         // Before the read: a change after this is seen at the commit.
         let removal = RecordRemoval::of(home, stem);
-        let stamp: RecordStamp = fs::read(&path)
-            .ok()
+        let bytes = match if_present(fs::read(&path)) {
+            Ok(bytes) => bytes,
+            // It may carry a claim: stays, and counts toward no cap.
+            Err(e) => {
+                unread += 1;
+                first_unread.get_or_insert_with(|| (stem.to_string(), e));
+                continue;
+            }
+        };
+        let stamp: RecordStamp = bytes
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let idle_since = stamp.idle_since.unwrap_or(mtime);
@@ -775,6 +785,12 @@ pub fn scan_agent_records_at(
             parent: stamp.claimed_from.or(stamp.parent_session),
             held,
         });
+    }
+    if let Some((id, error)) = first_unread {
+        crate::lifecycle::log_line(
+            home,
+            &format!("gc: kept {unread} agent record(s) it could not read, first {id}: {error}"),
+        );
     }
     let over = over_parked_caps(records, max_per_parent, max_parked);
     chosen.extend(over.iter().filter_map(|id| seen.remove(id)));
@@ -1387,6 +1403,49 @@ mod tests {
         // Kept only until it is an old orphan.
         sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms() + 3_600_000, true);
         assert!(!prompts.join("ch_fresh.md").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    /// Whether it carries a claim cannot be told.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_agents_disk_keeps_a_record_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let h = home("agents-unreadable");
+        let prompts = h.join("agents").join("prompts");
+        fs::create_dir_all(&prompts).unwrap();
+        for id in ["ch_a", "ch_b", "ch_open"] {
+            fs::write(h.join(format!("agents/{id}.json")), "{}").unwrap();
+            fs::write(prompts.join(format!("{id}.md")), "sys").unwrap();
+        }
+        let mode = |id: &str, mode| {
+            let path = h.join(format!("agents/{id}.json"));
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode("ch_a", 0o000);
+        mode("ch_b", 0o000);
+        let later = now_ms() + ORPHAN_PROMPT_GRACE_MS + 1_000;
+        let none = HashSet::new();
+
+        // Expired; and over caps of none. The unreadable count toward neither.
+        for (retention, cap) in [(0, 10), (86_400_000, 0)] {
+            let removed = sweep_agents_disk_at(&h, &none, retention, cap, cap, later, true);
+            let expected: &[&str] = if retention == 0 { &["ch_open"] } else { &[] };
+            assert_eq!(removed, expected);
+            for kept in ["ch_a", "ch_b"] {
+                assert!(h.join(format!("agents/{kept}.json")).exists(), "{kept}");
+                assert!(prompts.join(format!("{kept}.md")).exists(), "{kept}");
+            }
+        }
+        let log = fs::read_to_string(h.join("manager.log")).unwrap();
+        assert_eq!(log.matches("could not read").count(), 2, "{log}");
+        assert!(log.contains("kept 2 agent record(s)"), "{log}");
+        mode("ch_a", 0o600);
+        mode("ch_b", 0o600);
         fs::remove_dir_all(&h).ok();
     }
 
