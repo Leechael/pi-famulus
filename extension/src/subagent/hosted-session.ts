@@ -345,6 +345,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       effectiveThinkingLevel: typeof thinking === "string" ? thinking : undefined,
       sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : undefined,
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
+      hadTurn: spawned.had_turn === true,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
       launch: req.resume === undefined,
       onConversation: () => deps.noteConversation?.(req.childId) ?? true,
@@ -393,7 +394,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     private readonly client: ManagerClient,
     private readonly childId: string,
     private readonly spawn: (again: Recreation) => Promise<Record<string, unknown>>,
-    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; launch: boolean; onConversation: () => boolean },
+    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; hadTurn: boolean; launch: boolean; onConversation: () => boolean },
   ) {
     this.onConversation = init.onConversation;
     this.unsentTask = init.launch;
@@ -409,6 +410,7 @@ class HostedRpcSession implements ChildSessionAdapter {
       sessionId: init.sessionId,
     };
     if (activity === "running") this.streaming = true;
+    this.noteAnswer(init.hadTurn, true);
     this.unsubscribe = this.client.onEvent((event) => this.onManagerEvent(event as ManagerEvent & Record<string, unknown>));
   }
 
@@ -489,6 +491,7 @@ class HostedRpcSession implements ChildSessionAdapter {
       try {
         const again: Recreation = { lastFile: this.hostingView.sessionFile, plan: this.revival, carriesTask };
         const spawned = await this.spawn(again);
+        this.noteAnswer(spawned.had_turn === true, true);
         this.stateReports++;
         this.lost = false;
         this.gone = false;
@@ -601,6 +604,16 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (this.activeTurn) this.finishTurn(this.activeTurn);
   }
 
+  /**
+   * Put a sign that the child has answered on its record, from whatever carries
+   * it. Until that write works, `retry` says whether to try again now.
+   */
+  private noteAnswer(sign: boolean, retry: boolean): void {
+    const first = sign && !this.answerSeen;
+    this.answerSeen ||= sign;
+    if (this.answerSeen && !this.answerRecorded && (first || retry)) this.answerRecorded = this.onConversation();
+  }
+
   private beginTurn(joinedRun: boolean): ActiveTurn {
     let resolve!: () => void;
     const done = new Promise<void>((res) => {
@@ -669,6 +682,12 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (event.child_id !== this.childId) return;
     if (event.event === "agent_state") {
       this.stateReports++;
+      // The daemon repeats its state after every record, so a failed write
+      // waits for the state to change.
+      this.noteAnswer(
+        event.had_turn === true,
+        event.activity !== this.hostingView.activity || event.residency !== this.hostingView.residency,
+      );
       this.hostingView = {
         residency: String(event.residency ?? this.hostingView.residency),
         activity: String(event.activity ?? this.hostingView.activity),
@@ -746,11 +765,11 @@ class HostedRpcSession implements ChildSessionAdapter {
     const answer = type === "message_end" && record.message?.role === "assistant" &&
       (record.payload_truncated === true ||
         (record.message.content ?? []).some((part) => part.type === "toolCall" || Boolean(part.text)));
-    this.answerSeen ||= answer || unidentified || type === "tool_execution_start" || type === "tool_execution_end";
     // A failed write is retried on a later event, but not on every delta.
-    if (this.answerSeen && !this.answerRecorded && !type.endsWith("_update")) {
-      this.answerRecorded = this.onConversation();
-    }
+    this.noteAnswer(
+      answer || unidentified || type === "tool_execution_start" || type === "tool_execution_end",
+      !type.endsWith("_update"),
+    );
     // Content bookkeeping belongs only to work the parent is supervising: a
     // late record from a drained generation must not rewrite this turn.
     const owned = this.streaming || this.activeTurn?.sawStart === true;

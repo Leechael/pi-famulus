@@ -103,6 +103,7 @@ async function promptIfHostedSession(
     ...(query.sessionId ? { sessionId: query.sessionId } : {}),
     ...(query.sessionFile ? { sessionFile: query.sessionFile } : {}),
   }).catch(() => null);
+  // deferred: this lookup's had_turn is not recorded: the child belongs to another parent session, whose record its own process writes | impact: if that parent never heard of the reply and the daemon evicts the child, a resume may hand a child that had spoken its task again | trigger: such a report after a takeover
   if (!found || found.residency !== "warm" || typeof found.child_id !== "string") return "none";
   const uiCtx = live();
   if (!uiCtx) return "none";
