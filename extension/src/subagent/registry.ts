@@ -473,7 +473,10 @@ export class SubagentRegistry implements RunRegistry {
     return handle;
   }
 
-  /** Bind a live hosted turn so its settle becomes this child's result. */
+  /**
+   * Bind a live hosted turn so its settle becomes this child's result. A child
+   * that cannot be bound is left interrupted, for a resume to pick up.
+   */
   async attachLiveChild(req: ChildRunRequest): Promise<ChildHandle> {
     const child = this.children.get(req.childId);
     if (!child) throw new Error(`unknown child ${req.childId} (adoptExisting first)`);
@@ -496,6 +499,12 @@ export class SubagentRegistry implements RunRegistry {
       child.handle = undefined;
       await failed?.dispose?.();
       this.noteAttachFailure(child, error);
+      this.settleChild(child.childId, {
+        status: "interrupted",
+        text: child.prior?.resultText ?? "",
+        error: `could not reattach: ${error instanceof Error ? error.message : String(error)}`,
+        durationMs: Math.max(0, this.now() - child.startedAt),
+      });
       throw error;
     }
     if (!this.children.has(child.childId)) return handle;
@@ -998,7 +1007,8 @@ function snapshot(run: InternalRun, now: number): RunRecord {
         llmMs: 0,
         toolMs: 0,
         queueMs: c.queueMs + (c.queueStartedAt === undefined ? 0 : Math.max(0, now - c.queueStartedAt)),
-        otherMs: c.status === "running" ? Math.max(0, now - c.startedAt) : 0,
+        // An adopted child's time so far is in `prior`.
+        otherMs: c.status === "running" && !c.prior ? Math.max(0, now - c.startedAt) : 0,
         approximate: c.status === "running",
       }),
     })),

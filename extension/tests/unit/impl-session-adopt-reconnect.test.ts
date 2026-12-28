@@ -3,19 +3,21 @@
  * are reattached, and finished work that never made it into the session file
  * is delivered once.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { writeAgentChildRecord } from "../../src/subagent/agent-records";
+import { agentRecordPath, writeAgentChildRecord } from "../../src/subagent/agent-records";
 import { FAMULUS_WAKE_CUSTOM_TYPE } from "../../src/wake";
 import { collectNoticedWakeIds } from "../../src/noticed-wakes";
 import {
+  FakeHostedManager,
   hostedFakeState,
   resetHostedFakes,
   settleAsync,
   startHostedExtension,
+  textOf,
   until,
   wakeDetails,
   writeSessionFile,
@@ -72,6 +74,54 @@ describe("reconnect adoption", () => {
       expect(done).toHaveLength(1);
       expect(JSON.stringify(done[0])).toContain(childId);
     } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("shows a child it cannot reattach as interrupted and resumable, with its time counted once", async () => {
+    const sessionId = "sess-adopt-fail";
+    const childId = "ch_fail0001";
+    const file = persistSession(sessionId);
+    writeAgentChildRecord(home, {
+      v: 1,
+      kind: "agent",
+      child_id: childId,
+      run_id: "run_fail01",
+      session_id: sessionId,
+      name: "worker",
+      agent: "worker",
+      status: "running",
+      started_at: Date.now() - 60_000,
+      wall_other_ms: 5_000,
+      result_tail: "so far",
+      prompt_head: "work",
+    });
+    const record = () => JSON.parse(readFileSync(agentRecordPath(home, sessionId, childId), "utf8"));
+    hostedFakeState().lookups.set(childId, { activity: "running", residency: "warm" });
+    let whileAttaching: { wall_other_ms?: number } | undefined;
+    const watch = vi.spyOn(FakeHostedManager.prototype, "agentWatch").mockImplementationOnce(async () => {
+      whileAttaching = record();
+      throw new Error("watch refused");
+    });
+    const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await until(() => wakeDetails(ext.pi.sent, "subagent-done").length > 0, "the report of the failed attach");
+      await settleAsync(10);
+      expect(whileAttaching?.wall_other_ms).toBe(5_000);
+      expect(record()).toMatchObject({ status: "interrupted", end_reason: "interrupted", wall_other_ms: 5_000, result_tail: "so far" });
+      expect(record().error).toContain("watch refused");
+      expect(record().ended_at).toBeGreaterThan(0);
+      const status = textOf(await ext.run({ action: "status", child_id: childId }));
+      expect(status).toContain("interrupted");
+      expect(status).not.toContain("running");
+      const done = wakeDetails(ext.pi.sent, "subagent-done");
+      expect(done).toHaveLength(1);
+      expect(JSON.stringify(done[0])).toContain("interrupted");
+
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await until(() => ext.manager.inputs.some((input) => input.childId === childId && input.text.includes("more")), "the resumed prompt");
+    } finally {
+      watch.mockRestore();
       await ext.shutdown();
     }
   });

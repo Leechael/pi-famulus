@@ -1339,6 +1339,8 @@ export class ManagerClient {
       try {
         this.sendPending(entry);
       } catch (err) {
+        // Told as failed, so it must not be there to send on a later reconnect.
+        if (entry.requestId) this.pending.delete(entry.requestId);
         if (entry.timer !== undefined) this.clock.clearTimeout(entry.timer);
         if (entry.retryTimer !== undefined) this.clock.clearInterval(entry.retryTimer);
         entry.removeAbortListener?.();

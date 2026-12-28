@@ -1244,7 +1244,14 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
               resume: { sessionFile: rec.session_file },
               ...(workKind ? { workKind } : {}),
             });
-          } catch {
+          } catch (err) {
+            if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
+            recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });
+            // The registry has settled it; the parent is still owed the news.
+            // deferred: a child the daemon still runs is not aborted here | impact: it is shown interrupted while its process may finish a turn nobody is told about | trigger: a report of an interrupted child that kept working
+            const stored = findAgentChildRecord(home, rec.child_id, rec.session_id) ?? rec;
+            replayFromRecord("interrupted", stored.result_tail ?? "", stored.error, { ...stored, status: "interrupted" });
+            registry.markDelivered(rec.run_id);
             continue;
           }
           if (client !== manager || subagentRegistry !== registry) return;

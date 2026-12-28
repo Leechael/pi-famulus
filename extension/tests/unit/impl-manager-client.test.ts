@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../../src/clock";
 import {
   ManagerClient,
@@ -556,6 +556,35 @@ describe("ManagerClient (integration, fake manager)", () => {
     await expect(grown).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
     expect(fake.received.find((m) => m.command === "echo grown")?.env).toEqual({});
     expect(pendingCount()).toBe(0);
+  }, 10000);
+
+  it("never writes a request again once its resend failed and it was rejected", async () => {
+    await client.connect();
+    const restored = fake.refuseFor(300);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const write = net.Socket.prototype.write;
+    let failures = 0;
+    const spy = vi.spyOn(net.Socket.prototype, "write").mockImplementation(function (this: net.Socket, ...args: any[]) {
+      if (failures === 0 && Buffer.isBuffer(args[0]) && args[0].includes("echo refused")) {
+        failures++;
+        throw new Error("write failed");
+      }
+      return (write as (...a: any[]) => boolean).apply(this, args);
+    });
+    try {
+      const outcome = settledWithin(startOf("echo refused"), 3000);
+      await restored;
+      await expect(outcome).resolves.toMatchObject({ error: "write failed" });
+      expect(pendingCount()).toBe(0);
+      const reconnected = new Promise<void>((resolve) => client.onReconnect(resolve));
+      for (const socket of fake.sockets) socket.destroy();
+      await reconnected;
+      // A later request has been answered, so anything resent has arrived too.
+      await client.list(true);
+      expect(fake.received.filter((m) => m.command === "echo refused")).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
   }, 10000);
 
   it("retries a wait after a dropped connection and reconnects immediately", async () => {
