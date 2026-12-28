@@ -775,6 +775,40 @@ fn a_start_that_fails_ends_its_own_process_and_no_other() {
 }
 
 #[test]
+fn a_parked_child_still_in_its_turn_keeps_the_daemon() {
+    let home = Home::new("hosted-one-winding");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-winding");
+    let id = "ch_00000011";
+    gate(&home, id, "hold");
+    gate(&home, id, "linger");
+    conn.request_ok(gated_spawn(&home, id));
+    input(&mut conn, id, "prompt", "parent");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    drop(conn);
+    let gone = poll_until(Duration::from_secs(5), || {
+        let log = fs::read_to_string(home.path.join("sessions/sess-winding/events.jsonl")).ok()?;
+        log.contains("session.disconnect").then_some(())
+    });
+    assert!(gone.is_some(), "parent disconnect was never recorded");
+    // Past the 5s idle grace on the daemon's own clock.
+    for _ in 0..3 {
+        home.settle();
+        home.advance_now(6_000);
+    }
+    home.settle();
+    let mut again = home.connect();
+    let hello = again.hello_cli();
+    assert_eq!(
+        hello["ok"],
+        json!(true),
+        "daemon exited under a turn: {hello}"
+    );
+    gate(&home, id, "go-1");
+}
+
+#[test]
 fn a_look_or_a_refused_prompt_attaches_no_user() {
     let home = Home::new("hosted-one-look");
     let _daemon = home.start_daemon();
