@@ -1127,6 +1127,10 @@ pub enum EventKind {
         /// framing is active but no logical record is ready yet.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         monitor_records: Option<Vec<crate::monitor::MonitorOutputRecord>>,
+        /// How many records did not fit the frame and were left out, with
+        /// `monitor_records` then missing: `chunk` still holds the bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor_records_dropped: Option<u64>,
     },
     /// Always pushed to the owning session.
     TaskExited {

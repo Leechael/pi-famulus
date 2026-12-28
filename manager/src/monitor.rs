@@ -517,6 +517,7 @@ mod tests {
             chunk: "\n".repeat(4096),
             next_cursor: 4096,
             monitor_records: Some(records),
+            monitor_records_dropped: None,
         });
         assert!(serde_json::to_vec(&event).unwrap().len() < crate::proto::MAX_FRAME_SIZE as usize);
     }
@@ -537,6 +538,7 @@ mod tests {
             chunk: "hello".into(),
             next_cursor: 5,
             monitor_records: Some(Vec::new()),
+            monitor_records_dropped: None,
         })
         .unwrap();
         assert_eq!(value["monitor_records"], serde_json::json!([]));
