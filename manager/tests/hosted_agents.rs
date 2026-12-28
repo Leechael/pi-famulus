@@ -2580,3 +2580,66 @@ fn a_claim_on_an_unwritten_file_survives_a_restart_until_the_first_tick() {
     });
     assert!(pruned.is_some(), "{:?}", claimed_set(&home));
 }
+
+/// What a sweep by name pattern must not reach, all long expired: a file
+/// behind a linked directory, a directory named like a session file, and a
+/// link to a file elsewhere. Returns what must survive.
+fn strangers_in_the_archive(home: &Home) -> Vec<std::path::PathBuf> {
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    let outside = home.path.join("unrelated");
+    let behind = outside.join("ordinary.jsonl");
+    write_expired(&behind);
+    std::os::unix::fs::symlink("../../unrelated/", archive.join("alias")).unwrap();
+    let dir = archive.join("dir/subdir.jsonl");
+    let held = dir.join("unrelated.txt");
+    write_expired(&held);
+    fs::File::open(&dir)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(61 * 86_400))
+        .unwrap();
+    let elsewhere = home.path.join("elsewhere.jsonl");
+    write_expired(&elsewhere);
+    let link = archive.join("2026_ch_0500000a.jsonl");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    vec![behind, held, elsewhere, link]
+}
+
+#[test]
+fn the_regular_archive_sweep_removes_only_the_archives_own_files() {
+    let home = Home::new("sweep-own");
+    let _daemon = home.start_daemon();
+    let mut cli = home.connect();
+    cli.hello_cli();
+    home.wait_timer("gc", 10_000);
+    let strangers = strangers_in_the_archive(&home);
+    let unused = home.path.join("agents/sessions/2026_ch_0500000b.jsonl");
+    write_expired(&unused);
+
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+
+    assert!(!unused.exists(), "no sweep ran");
+    for kept in strangers {
+        assert!(fs::symlink_metadata(&kept).is_ok(), "{}", kept.display());
+    }
+}
+
+#[test]
+fn the_idle_archive_sweep_removes_only_the_archives_own_files() {
+    let home = Home::new("sweep-own-idle");
+    let mut daemon = home.start_daemon();
+    home.wait_timer("gc", 10_000);
+    let strangers = strangers_in_the_archive(&home);
+    let unused = home.path.join("agents/sessions/2026_ch_0500000c.jsonl");
+    write_expired(&unused);
+
+    home.advance("idle", 5_000);
+    let exit = wait_child(&mut daemon, Duration::from_secs(30));
+
+    assert!(exit.is_some(), "no idle exit");
+    assert!(!unused.exists(), "no sweep ran");
+    for kept in strangers {
+        assert!(fs::symlink_metadata(&kept).is_ok(), "{}", kept.display());
+    }
+}

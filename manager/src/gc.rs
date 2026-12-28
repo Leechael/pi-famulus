@@ -799,31 +799,20 @@ pub fn scan_subagent_sessions(home: &Path, retention_ms: u64) -> Vec<PathBuf> {
 }
 
 pub fn scan_subagent_sessions_at(home: &Path, retention_ms: u64, now: u64) -> Vec<PathBuf> {
-    let root = home.join("agents").join("sessions");
-    let Ok(rd) = fs::read_dir(&root) else {
+    let Ok(rd) = fs::read_dir(home.join("agents").join("sessions")) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    let mut visit_file = |path: PathBuf| {
-        if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-            && archive_expired(&path, retention_ms, now)
-        {
-            found.push(path);
-        }
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Ok(inner) = fs::read_dir(&path) {
-                for f in inner.flatten() {
-                    visit_file(f.path());
-                }
-            }
-            let _ = fs::remove_dir(&path); // only succeeds when empty
-        } else {
-            visit_file(path);
-        }
-    }
+    // The archive's own regular files. pi with `--session-dir` and the
+    // migration make no directory there, and a link may lead anywhere.
+    let mut found: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|path| {
+            path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && archive_expired(path, retention_ms, now)
+        })
+        .collect();
     found.sort();
     found
 }

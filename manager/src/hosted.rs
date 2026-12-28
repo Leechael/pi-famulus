@@ -275,6 +275,7 @@ impl Hosted {
                 .map(|f| canonical(Path::new(f)))
                 .collect();
             let open: HashSet<&PathBuf> = g.open_files.values().map(|o| &o.file).collect();
+            let archive = canonical(&session_migration::archive_dir(&g.home));
             let trash = crate::gc::trash_dir(&g.home);
             std::fs::create_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
             for file in batch {
@@ -287,7 +288,11 @@ impl Hosted {
                     || open.contains(&real)
                     || session_migration::child_id_of(file)
                         .is_some_and(|id| g.agents.contains_key(id));
-                if in_use || !crate::gc::archive_expired(file, retention_ms, now_ms()) {
+                // Still what the scan saw: a regular file in the archive
+                // itself, not a link or a directory by that name since.
+                let own = std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
+                    && file.parent().is_some_and(|dir| canonical(dir) == archive);
+                if in_use || !own || !crate::gc::archive_expired(file, retention_ms, now_ms()) {
                     continue;
                 }
                 let target = trash.join(format!("{}-{}.jsonl", now_ms(), fresh_token()));
@@ -2844,6 +2849,38 @@ mod tests {
 
             assert!(refused.message.contains("restarted"), "{refused:?}");
             assert!(sent.try_recv().is_err(), "{conversation:?} was sent");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The scan's answer is looked at again at the removal.
+    #[cfg(unix)]
+    #[test]
+    fn what_stopped_being_a_file_of_the_archive_is_left() {
+        let home =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let archive = session_migration::archive_dir(&home);
+        std::fs::create_dir_all(&archive).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(home.clone(), tx);
+        let [dir, link, outside, plain] =
+            ["dir.jsonl", "link.jsonl", "../outside.jsonl", "plain.jsonl"].map(|n| archive.join(n));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("held"), "x").unwrap();
+        std::fs::write(&outside, "{}").unwrap();
+        std::fs::write(&plain, "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let candidates = [dir.clone(), link.clone(), outside.clone(), plain.clone()];
+        // Past the retention and the slack for a file just written.
+        std::thread::sleep(Duration::from_millis(2_100));
+
+        let removed = hosted.commit_archive_removals(&candidates, 0, usize::MAX);
+
+        assert_eq!(removed, Ok(1));
+        assert!(!plain.exists());
+        for kept in [dir.join("held"), link, outside] {
+            assert!(std::fs::symlink_metadata(&kept).is_ok(), "{kept:?}");
         }
         let _ = std::fs::remove_dir_all(&home);
     }
