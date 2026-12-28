@@ -117,6 +117,8 @@ pub struct SessionEntry {
     pub protocol: Option<u32>,
     pub connected_at: u64,
     pub last_seen: u64,
+    /// `DaemonState::activity_seq` at its latest connect or disconnect.
+    pub activity: u64,
     /// Set by shutdown_session so a later socket close is not a crash.
     pub ended_clean: bool,
 }
@@ -158,6 +160,17 @@ pub struct DaemonState {
     pub idle_timer: Option<tokio::task::JoinHandle<()>>,
     pub shutdown: bool,
     pub shutdown_notify: Arc<Notify>,
+    /// Counts session connects and disconnects: a session sweep spares a
+    /// session active since its scan began.
+    activity_seq: u64,
+    /// The latest `activity` of the sessions pruned from memory.
+    evicted_activity: u64,
+    /// Test hooks of the session sweep: the size of each batch committed, and
+    /// a call around each rename into the trash.
+    #[cfg(test)]
+    gc_batches: Vec<usize>,
+    #[cfg(test)]
+    gc_hook: Option<fn(retention::GcPoint, &Path)>,
     /// Time source for the daemon's own timers (see `clock.rs`).
     pub clock: crate::clock::Clock,
     /// Turned true to park every task's pumps and exit watch between two
@@ -236,7 +249,7 @@ struct IntercomOp {
 
 mod retention;
 
-use retention::run_task_gc;
+use retention::{run_session_gc, run_task_gc};
 
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
@@ -271,6 +284,12 @@ impl DaemonState {
             sessions: HashMap::new(),
             next_conn_id: 1,
             idle_timer: None,
+            activity_seq: 0,
+            evicted_activity: 0,
+            #[cfg(test)]
+            gc_batches: Vec::new(),
+            #[cfg(test)]
+            gc_hook: None,
             shutdown: false,
             shutdown_notify: Arc::new(Notify::new()),
             clock: crate::clock::Clock::from_env(),
@@ -478,6 +497,7 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
                 protocol: s.protocol,
                 connected_at: s.connected_at,
                 last_seen: s.last_seen,
+                activity: 0,
                 ended_clean: false,
             },
         );
@@ -1359,6 +1379,8 @@ fn register_conn(
             }),
         );
         st.hosted.cancel_parent_close(&sid);
+        st.activity_seq += 1;
+        let activity = st.activity_seq;
         st.sessions.insert(
             sid,
             SessionEntry {
@@ -1369,6 +1391,7 @@ fn register_conn(
                 protocol: info.protocol,
                 connected_at,
                 last_seen: now,
+                activity,
                 ended_clean: false,
             },
         );
@@ -1436,6 +1459,8 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                 if s.conn_id == Some(conn_id) {
                     s.conn_id = None; // session now disconnected (§3.2)
                     s.last_seen = now_ms();
+                    st.activity_seq += 1;
+                    s.activity = st.activity_seq;
                     let reason = disconnect_reason(why, s);
                     s.ended_clean = false;
                     crate::events::emit(
@@ -1579,7 +1604,7 @@ fn spawn_session_gc(state: &Shared) {
     let read = |r: Result<u64, String>, default: u64| match r {
         Ok(ms) => ms,
         Err(e) => {
-            lifecycle::log_line(&home, &format!("config: {e}; using the default 24h"));
+            lifecycle::log_line(&home, &format!("config: {e}; using the default"));
             default
         }
     };
@@ -1587,66 +1612,29 @@ fn spawn_session_gc(state: &Shared) {
         crate::gc::retention_ms(&home),
         crate::gc::DEFAULT_RETENTION_MS,
     );
+    let empty_retention = read(
+        crate::gc::empty_retention_ms(&home),
+        crate::gc::DEFAULT_EMPTY_RETENTION_MS,
+    );
     let task_retention = read(
         crate::gc::task_retention_ms(&home),
         crate::gc::DEFAULT_TASK_RETENTION_MS,
     );
-    run_session_gc(state, retention);
+    run_session_gc(state, retention, empty_retention);
     run_task_gc(state, task_retention);
     let state2 = state.clone();
     tokio::spawn(async move {
-        let every = Duration::from_millis(crate::gc::interval_ms(retention.min(task_retention)));
+        let shortest = retention.min(empty_retention).min(task_retention);
+        let every = Duration::from_millis(crate::gc::interval_ms(shortest));
         loop {
             clock.sleep("gc", every).await;
             if state2.lock().unwrap().shutdown {
                 break;
             }
-            run_session_gc(&state2, retention);
+            run_session_gc(&state2, retention, empty_retention);
             run_task_gc(&state2, task_retention);
         }
     });
-}
-
-fn run_session_gc(state: &Shared, retention_ms: u64) {
-    let mut st = state.lock().unwrap();
-    prune_sessions(&mut st);
-    // Never sweep a session that is connected or still owns live processes.
-    let mut keep: HashSet<String> = st
-        .sessions
-        .iter()
-        .filter(|(_, s)| s.conn_id.is_some())
-        .map(|(sid, _)| sid.clone())
-        .collect();
-    for e in st.registry.tasks.values() {
-        if e.record.status == TaskStatus::Running || e.owns_live_group() {
-            keep.insert(e.record.session_id.clone());
-        }
-    }
-    let home = st.home.clone();
-    let removed = crate::gc::sweep(&home, &keep, retention_ms);
-    if removed.is_empty() {
-        return;
-    }
-    let gone: HashSet<&String> = removed.iter().collect();
-    st.registry
-        .tasks
-        .retain(|_, e| !gone.contains(&e.record.session_id));
-    st.sessions.retain(|sid, _| !gone.contains(sid));
-    lifecycle::log_line(
-        &home,
-        &format!(
-            "gc: removed {} gone session(s): {}",
-            removed.len(),
-            crate::gc::log_ids(&removed)
-        ),
-    );
-    crate::events::emit(
-        &home,
-        None,
-        "session.gc",
-        None,
-        serde_json::json!({ "removed": removed, "retention_ms": retention_ms }),
-    );
 }
 
 fn release_settled_sibling_permit(st: &mut DaemonState, notice: &crate::hosted::Notice) {
@@ -4191,7 +4179,9 @@ fn prune_sessions(st: &mut DaemonState) {
     let excess = idle.len().saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
     idle.sort_unstable();
     for (_, sid) in idle.into_iter().take(excess) {
-        st.sessions.remove(&sid);
+        if let Some(gone) = st.sessions.remove(&sid) {
+            st.evicted_activity = st.evicted_activity.max(gone.activity);
+        }
     }
 }
 
@@ -6204,6 +6194,7 @@ mod tests {
                 protocol: Some(7),
                 connected_at: 1,
                 last_seen: 1,
+                activity: 0,
                 ended_clean: false,
             },
         );
@@ -6218,6 +6209,7 @@ mod tests {
             protocol: Some(PROTOCOL),
             connected_at: 1,
             last_seen,
+            activity: 0,
             ended_clean: false,
         }
     }
@@ -6401,7 +6393,7 @@ mod tests {
                     .insert(format!("s{i:04}"), memory_session(None, i as u64));
             }
         }
-        run_session_gc(&state, u64::MAX);
+        run_session_gc(&state, u64::MAX, u64::MAX);
         let st = state.lock().unwrap();
         assert_eq!(st.sessions.len(), cap);
         assert!(!st.sessions.contains_key("s0009"));
