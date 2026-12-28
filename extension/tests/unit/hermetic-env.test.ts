@@ -41,6 +41,11 @@ describe("hermetic test environment", () => {
     expect(new Date(0).getHours()).toBe(0);
   });
 
+  it("drops inherited variables it does not know, credentials among them", () => {
+    // Set by tests/setup/global-env.ts in the parent process.
+    expect(Object.hasOwn(process.env, "PF_INHERITED_PROBE")).toBe(false);
+  });
+
   it("children inherit the sandbox and a PATH without the host's tools", () => {
     const tools = ["pi-famulus", "pi", "claude", "codex", "herdr"];
     const probe = `

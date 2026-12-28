@@ -8,9 +8,10 @@
  *   pi's agent dir and the native package cache never reach the real ones
  *   (or the real daemon's socket under ~/.pi/agent/pi-famulus). So does
  *   XDG_RUNTIME_DIR, where the default messaging client socket lives.
- * - Inherited PI_* settings, proxies, colour/terminal and multiplexer vars
- *   are dropped; a test that needs one sets it itself. Opt-in test inputs
- *   (PI_FAMULUS_INTEG and friends, see global-env.ts) survive.
+ * - Inherited variables are dropped unless listed in KEEP below (credentials,
+ *   PI_* settings, proxies, colour/terminal and multiplexer vars among them);
+ *   a test that needs one sets it itself. Opt-in test inputs (PI_FAMULUS_INTEG
+ *   and friends, see global-env.ts) survive.
  * - PATH keeps everything except pi-famulus, pi, claude, codex and herdr.
  * - TZ is fixed.
  *
@@ -24,12 +25,20 @@ import { tmpdir } from "node:os";
 import { join, relative, isAbsolute, resolve } from "node:path";
 import { afterEach, expect, inject } from "vitest";
 
-const DROP_PREFIXES = ["PI_", "HERDR_", "KITTY_", "ITERM_", "WEZTERM_", "GHOSTTY_", "TERM_PROGRAM", "XDG_"];
-const DROP = [
-  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
-  "NO_COLOR", "FORCE_COLOR", "NODE_DISABLE_COLORS", "COLORTERM", "COLUMNS", "LINES", "TERMINFO",
-  "TMUX", "TMUX_PANE", "STY", "WT_SESSION", "VTE_VERSION", "EDITOR", "VISUAL",
+// Everything else the host has is dropped, so that no credential in the
+// developer's or CI's environment can end up in a failure message or a log:
+// recorded calls and spies hold whole environments, and vitest prints them.
+const KEEP = [
+  "PATH", "SHELL", "USER", "LOGNAME", "USERNAME", "LANG", "LANGUAGE", "TMPDIR", "TMP", "TEMP", "CI",
+  "RUST_LOG", "RUST_BACKTRACE",
+  // Vitest and vite.
+  "NODE_ENV", "NODE_V8_COVERAGE", "TEST", "MODE", "DEV", "PROD", "SSR", "BASE_URL",
+  // Windows needs these to start processes and find system directories.
+  "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "OS", "COMPUTERNAME", "HOMEDRIVE", "HOMEPATH",
+  "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+  "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PSMODULEPATH",
 ];
+const KEEP_PREFIXES = ["LC_", "VITEST", "TINYPOOL_"];
 
 const host = inject("hermeticEnv");
 const sandbox = mkdtempSync(join(host.root, "f-"));
@@ -53,7 +62,7 @@ for (const dir of Object.values(isolated).filter((value) => value.startsWith(san
 
 for (const key of Object.keys(process.env)) {
   const upper = key.toUpperCase();
-  if (DROP.includes(upper) || DROP_PREFIXES.some((prefix) => upper.startsWith(prefix))) delete process.env[key];
+  if (!KEEP.includes(upper) && !KEEP_PREFIXES.some((prefix) => upper.startsWith(prefix))) delete process.env[key];
 }
 Object.assign(process.env, host.keep, isolated);
 const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";

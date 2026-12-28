@@ -12,15 +12,37 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+/**
+ * A recorded spawn environment. The values sit in a private field, which
+ * assertion diffs, JSON.stringify, util.inspect and error serialisation cannot
+ * reach, so a failing assertion on a recorded call prints no environment.
+ * Read one variable at a time with get(). Comparing two of these with toEqual
+ * proves nothing: assert on the variables.
+ */
+export class RecordedEnv {
+  readonly #values: Readonly<Record<string, string>>;
+
+  constructor(values: Record<string, string>) {
+    this.#values = { ...values };
+  }
+
+  get(name: string): string | undefined {
+    return Object.hasOwn(this.#values, name) ? this.#values[name] : undefined;
+  }
+}
+
 export interface SpawnCall {
   childId: string;
   runId: string;
   name: string;
   argv: string[];
   cwd: string;
-  env: Record<string, string>;
+  env: RecordedEnv;
   sessionFile?: string;
 }
+
+/** What the extension passes to agentSpawn, before the fake records it. */
+export type SpawnInput = Omit<SpawnCall, "env"> & { env: Record<string, string> };
 
 export interface InputCall {
   childId: string;
@@ -259,10 +281,12 @@ export class FakeHostedManager {
 
   async releaseAgent(): Promise<void> {}
 
-  async agentSpawn(input: SpawnCall): Promise<Record<string, unknown>> {
+  async agentSpawn(input: SpawnInput): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
-    this.spawns.push(input);
-    writeLaunchedSession(input);
+    // In place, so that a spy's mock.calls, which holds this object, is covered too.
+    const call: SpawnCall = Object.assign(input, { env: new RecordedEnv(input.env) });
+    this.spawns.push(call);
+    writeLaunchedSession(call);
     const found = hostedFakeState().lookups.get(input.childId);
     const activity = typeof found?.activity === "string" ? found.activity : "idle";
     const residency = typeof found?.residency === "string" ? found.residency : "warm";

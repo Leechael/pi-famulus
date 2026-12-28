@@ -60,10 +60,10 @@ describe("hosted child environment", () => {
     });
     session.dispose();
     const { env } = manager.spawns[0];
-    expect(env.HERDR_ENV).toBeUndefined();
-    expect(env.HERDR_SOCKET_PATH).toBeUndefined();
-    expect(env.HERDR_PANE_ID).toBeUndefined();
+    expect(env.get("HERDR_ENV")).toBeUndefined();
+    expect(env.get("HERDR_SOCKET_PATH")).toBeUndefined();
+    expect(env.get("HERDR_PANE_ID")).toBeUndefined();
     // The child's own famulus identity is still passed down.
-    expect(env.PI_FAMULUS_CHILD_RUN).toBe("run_env");
+    expect(env.get("PI_FAMULUS_CHILD_RUN")).toBe("run_env");
   });
 });

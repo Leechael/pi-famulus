@@ -32,6 +32,8 @@ export default function setup(project: TestProject): () => void {
   // Short: the default messaging socket path under it must fit sun_path.
   const root = mkdtempSync(join(tmpdir(), "pf-env-"));
   const env = process.env;
+  // Workers inherit it; hermetic-env.test.ts checks that isolation drops it.
+  env.PF_INHERITED_PROBE = "inherited";
   const keep: Record<string, string> = {};
   for (const key of ["PI_FAMULUS_INTEG", "PI_FAMULUS_TEST_ARTIFACTS"]) if (env[key] !== undefined) keep[key] = env[key];
   // It names the binary under test there; in a daily shell it names the user's install.
@@ -44,7 +46,10 @@ export default function setup(project: TestProject): () => void {
     realHomes: [...new Set(realHomes)],
     keep,
   });
-  return () => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  return () => {
+    delete env.PF_INHERITED_PROBE;
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  };
 }
 
 function userHome(): string | undefined {

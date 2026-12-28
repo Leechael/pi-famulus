@@ -18,7 +18,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { ManagerClient } from "../../src/manager-client";
 import { createHostedSessionFn } from "../../src/subagent/hosted-session";
-import { FakeHostedManager, resetHostedFakes } from "./hosted-fakes";
+import { FakeHostedManager, resetHostedFakes, type RecordedEnv } from "./hosted-fakes";
 
 const EXTENSION_ENTRY = join(__dirname, "../../src/index.ts");
 const tempDirs: string[] = [];
@@ -40,7 +40,7 @@ afterEach(async () => {
 });
 
 /** The `--tools` list and environment of the hosted child's command line. */
-async function hostedChildLaunch(home: string, tools: string[]): Promise<{ tools: string[] | undefined; env: Record<string, string> }> {
+async function hostedChildLaunch(home: string, tools: string[]): Promise<{ tools: string[] | undefined; env: RecordedEnv }> {
   const manager = new FakeHostedManager();
   setEnv("PI_FAMULUS_PI", JSON.stringify(["pi"]));
   const createSession = createHostedSessionFn({
@@ -84,7 +84,8 @@ describe("a tool allowlist keeps the supervisor tools", () => {
     setEnv("PI_FAMULUS_HOME", home);
     setEnv("PI_FAMULUS_CHILD_ID", "ch_allow");
     setEnv("PI_FAMULUS_CHILD_TOKEN", "test-token");
-    if (env.PI_FAMULUS_CHILD_TOOLS !== undefined) setEnv("PI_FAMULUS_CHILD_TOOLS", env.PI_FAMULUS_CHILD_TOOLS);
+    const childTools = env.get("PI_FAMULUS_CHILD_TOOLS");
+    if (childTools !== undefined) setEnv("PI_FAMULUS_CHILD_TOOLS", childTools);
     const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
     const resourceLoader = new DefaultResourceLoader({
       cwd,

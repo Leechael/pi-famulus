@@ -81,7 +81,7 @@ describe("hosted child isolation: what the parent hands the daemon", () => {
           sessionId: flag(spawn.argv, "--session-id"),
           sessionDir: flag(spawn.argv, "--session-dir"),
           prompt,
-          envName: spawn.env.PI_FAMULUS_CHILD_NAME,
+          envName: spawn.env.get("PI_FAMULUS_CHILD_NAME"),
         };
       }));
       expect(seen.sort((a, b) => a.childId.localeCompare(b.childId))).toEqual([
