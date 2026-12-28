@@ -22,6 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Default retention for a finished task's files.
 pub const DEFAULT_TASK_RETENTION_MS: u64 = 24 * 3_600_000;
+/// Finished tasks kept per session and in all; over either the oldest go.
+pub const MAX_FINISHED_TASKS_PER_SESSION: usize = 500;
+pub const MAX_FINISHED_TASKS: usize = 2_000;
 /// Sweep cadence bounds: short retentions are honoured within a second,
 /// long ones are checked at least hourly.
 const MIN_INTERVAL_MS: u64 = 1_000;
