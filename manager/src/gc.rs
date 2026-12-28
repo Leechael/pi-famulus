@@ -25,11 +25,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Default retention for a gone session with no task and no agent record.
 pub const DEFAULT_EMPTY_RETENTION_MS: u64 = 5 * 60_000;
+/// Default retention for the control record of a parked hosted child.
+pub const DEFAULT_PARKED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Default retention for a finished task's files.
 pub const DEFAULT_TASK_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Finished tasks kept per session and in all; over either the oldest go.
 pub const MAX_FINISHED_TASKS_PER_SESSION: usize = 500;
 pub const MAX_FINISHED_TASKS: usize = 2_000;
+/// Control records of parked children kept per parent session and in all.
+pub const MAX_PARKED_AGENTS_PER_SESSION: usize = 64;
+pub const MAX_PARKED_AGENTS: usize = 256;
+/// A prompt younger than this is never removed: the extension writes it
+/// before `agent_spawn`, and the record appears only after pi has answered.
+const PROMPT_GRACE_MS: u64 = 10 * 60_000;
 /// Gone session directories kept, empty and with content.
 pub const MAX_EMPTY_SESSIONS: usize = 256;
 pub const MAX_RETAINED_SESSIONS: usize = 2_000;
@@ -53,6 +61,15 @@ pub fn retention_ms(home: &Path) -> Result<u64, String> {
 /// `emptySessionRetention` from `<home>/config.json`, like [`retention_ms`].
 pub fn empty_retention_ms(home: &Path) -> Result<u64, String> {
     config_duration(home, "emptySessionRetention", DEFAULT_EMPTY_RETENTION_MS)
+}
+
+/// `parkedAgentRetention` from `<home>/config.json`, like [`retention_ms`].
+pub fn parked_agent_retention_ms(home: &Path) -> Result<u64, String> {
+    config_duration(
+        home,
+        "parkedAgentRetention",
+        DEFAULT_PARKED_AGENT_RETENTION_MS,
+    )
 }
 
 /// `finishedTaskRetention` from `<home>/config.json`, like [`retention_ms`].
@@ -397,6 +414,15 @@ pub fn scan_sessions(
     }
     unread.log(home);
     chosen
+}
+
+/// Whether the prompt at `path` is old enough to be removed.
+pub(crate) fn prompt_is_old(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|at| now_ms().saturating_sub(at.as_millis() as u64) >= PROMPT_GRACE_MS)
 }
 
 /// Where committed session directories are renamed to. Outside `sessions/`,

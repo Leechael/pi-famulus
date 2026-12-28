@@ -20,6 +20,8 @@ use tokio::sync::{mpsc, oneshot};
 const USER_DRIVER_MS: u64 = 10 * 60 * 1000;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Most control records removed per hold of the agents lock.
+const RECLAIM_BATCH: usize = 64;
 
 #[derive(Clone)]
 pub struct Hosted {
@@ -105,6 +107,10 @@ struct DiskAgent {
     cache_lifetime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi_version: Option<String>,
+    /// When the child was last parked or finished a turn. Missing from a
+    /// record written by an earlier version: its mtime stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_since: Option<u64>,
     last_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_settle: Option<String>,
@@ -147,6 +153,17 @@ impl Hosted {
             .collect()
     }
 
+    /// The children with a warm residency.
+    #[cfg(test)]
+    pub(crate) fn all_warm_for_test(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.agents
+            .values()
+            .filter(|a| a.residency == "warm")
+            .map(|a| a.child_id.clone())
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_warm_for_test(&self, child_id: &str, parent: &str) {
         let mut agent = Agent::new(
@@ -174,6 +191,66 @@ impl Hosted {
             .values()
             .filter(|a| a.residency == "warm")
             .count()
+    }
+
+    /// Drop up to [`RECLAIM_BATCH`] control records, from memory and then from
+    /// disk under the same hold, so nothing can bring one back in between:
+    /// those parked for `retention_ms`, else the oldest over the caps. A child
+    /// with a process, or in a user's pi, is never chosen. A record that
+    /// could not be read is not in memory and so stays. Conversation files
+    /// are not touched. Returns the child ids; empty when nothing is left to
+    /// drop.
+    pub fn reclaim_records(&self, retention_ms: Option<u64>) -> Vec<String> {
+        let mut g = self.inner.lock().unwrap();
+        let now = now_ms();
+        let mut chosen: Vec<String> = retention_ms.map_or_else(Vec::new, |retention| {
+            g.agents
+                .values()
+                .filter(|a| a.is_reclaimable())
+                .filter(|a| {
+                    a.idle_since
+                        .is_some_and(|at| now.saturating_sub(at) >= retention)
+                })
+                .map(|a| a.child_id.clone())
+                .collect()
+        });
+        if chosen.is_empty() {
+            chosen = over_record_caps(&g);
+        }
+        chosen.truncate(RECLAIM_BATCH);
+        let dir = g.home.join("agents");
+        for id in &chosen {
+            let Some(agent) = g.agents.remove(id) else {
+                continue;
+            };
+            if let Some(file) = agent.session_file {
+                if g.by_file.get(&file) == Some(id) {
+                    g.by_file.remove(&file);
+                }
+            }
+            // A failure leaves the record for the next start to load.
+            let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+            let prompt = dir.join("prompts").join(format!("{id}.md"));
+            if crate::gc::prompt_is_old(&prompt) {
+                let _ = std::fs::remove_file(prompt);
+            }
+        }
+        chosen
+    }
+
+    /// Remove the prompt of `child_id` if it is old and no record, in memory
+    /// or on disk, goes with it: left by a spawn that failed, or by a record
+    /// that was reclaimed while the prompt was still new.
+    pub fn remove_orphan_prompt(&self, child_id: &str) {
+        let g = self.inner.lock().unwrap();
+        let dir = g.home.join("agents");
+        let prompt = dir.join("prompts").join(format!("{child_id}.md"));
+        if !g.agents.contains_key(child_id)
+            && !dir.join(format!("{child_id}.json")).exists()
+            && crate::gc::prompt_is_old(&prompt)
+        {
+            let _ = std::fs::remove_file(prompt);
+        }
     }
 
     pub fn auth_child(&self, child_id: &str, token: &str) -> Result<String, ProtoError> {
@@ -923,6 +1000,9 @@ impl Hosted {
                 .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
             agent.park_scheduled = true;
             agent.stdin.take();
+            if agent.residency != "parked" {
+                agent.idle_since = Some(now_ms());
+            }
             agent.residency = "parked".into();
             if agent.activity == "running" || agent.activity == "starting" {
                 agent.activity = "idle".into();
@@ -993,6 +1073,7 @@ impl Hosted {
             agent.activity = "failed".into();
             agent.residency = "none".into();
             agent.last_settle = Some("failed".into());
+            agent.idle_since = Some(now_ms());
             agent.stderr = error.to_string();
             agent.stdin.take();
         }
@@ -1307,6 +1388,12 @@ impl Hosted {
                 proto::truncate_utf8_bytes(&disk.last_text, proto::MAX_LAST_TEXT_BYTES);
             agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
+            // Before the rewrite below, which moves the mtime.
+            agent.idle_since = disk.idle_since.or_else(|| {
+                let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+                let at = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+                Some(at.as_millis() as u64)
+            });
             agent.persist(&home);
             let mut g = self.inner.lock().unwrap();
             if let Some(file) = agent.session_file.clone() {
@@ -1315,6 +1402,30 @@ impl Hosted {
             g.agents.insert(agent.child_id.clone(), agent);
         }
     }
+}
+
+/// The reclaimable records over the caps, the longest parked first: each
+/// parent session's down to its cap, then all of them down to the global one.
+fn over_record_caps(g: &Inner) -> Vec<String> {
+    let mut parked: Vec<&Agent> = g.agents.values().filter(|a| a.is_reclaimable()).collect();
+    parked.sort_by_key(|a| (a.idle_since, &a.child_id));
+    let mut per_parent: HashMap<&str, usize> = HashMap::new();
+    for a in &parked {
+        *per_parent.entry(&a.parent_session).or_default() += 1;
+    }
+    let mut over = Vec::new();
+    parked.retain(|a| {
+        let count = per_parent.entry(&a.parent_session).or_default();
+        let excess = *count > crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
+        if excess {
+            *count -= 1;
+            over.push(a.child_id.clone());
+        }
+        !excess
+    });
+    let excess = parked.len().saturating_sub(crate::gc::MAX_PARKED_AGENTS);
+    over.extend(parked.iter().take(excess).map(|a| a.child_id.clone()));
+    over
 }
 
 fn over_cap_ids(g: &Inner) -> Vec<String> {
@@ -1412,6 +1523,11 @@ impl Agent {
         }
     }
 
+    /// The record may go: no process, and no user's pi holding the child.
+    fn is_reclaimable(&self) -> bool {
+        self.residency != "warm" && self.pid == 0 && self.driver != "external"
+    }
+
     fn parent_session_claimed_externally(&self) -> bool {
         self.residency == "parked" && self.driver == "external"
     }
@@ -1486,6 +1602,7 @@ impl Agent {
             cache_expires_at: self.cache_expires_at,
             cache_lifetime_ms: self.cache_lifetime_ms,
             pi_version: self.pi_version.clone(),
+            idle_since: self.idle_since,
             last_text: self.last_text.clone(),
             last_settle: self.last_settle.clone(),
         };

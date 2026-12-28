@@ -249,7 +249,7 @@ struct IntercomOp {
 
 mod retention;
 
-use retention::spawn_sweeps;
+use retention::{run_record_gc, spawn_sweeps};
 
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
@@ -1623,6 +1623,13 @@ fn start_agent_loops(state: &Shared) {
                         }
                     }
                 };
+                // The caps hold as soon as a child is parked or exits.
+                if matches!(
+                    &notice.event,
+                    EventKind::AgentState { residency, .. } if residency != "warm"
+                ) {
+                    run_record_gc(&state, None);
+                }
                 if matches!(
                     &notice.event,
                     EventKind::AgentState { activity, .. } if activity == "failed"

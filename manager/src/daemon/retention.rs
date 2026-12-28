@@ -16,6 +16,7 @@ struct Retentions {
     gone: u64,
     empty: u64,
     task: u64,
+    parked: u64,
 }
 
 impl Retentions {
@@ -39,17 +40,22 @@ impl Retentions {
                 crate::gc::task_retention_ms(home),
                 crate::gc::DEFAULT_TASK_RETENTION_MS,
             ),
+            parked: read(
+                crate::gc::parked_agent_retention_ms(home),
+                crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS,
+            ),
         }
     }
 
     fn shortest(&self) -> u64 {
-        self.gone.min(self.empty).min(self.task)
+        self.gone.min(self.empty).min(self.task).min(self.parked)
     }
 }
 
-/// Run the sweeps: at once the trash and tasks; every tick session
-/// directories, then tasks. Session directories wait for the first tick
-/// because the pis of a daemon just started have not reconnected.
+/// Run the sweeps: at once the trash, tasks and control records; every tick
+/// session directories, then tasks, then control records. Session directories
+/// wait for the first tick because the pis of a daemon just started have not
+/// reconnected.
 pub(super) fn spawn_sweeps(state: &Shared) {
     let (home, clock) = {
         let st = state.lock().unwrap();
@@ -64,6 +70,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
             let home = state.lock().unwrap().home.clone();
             crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
             run_task_gc(state, keep.task);
+            run_record_gc(state, Some(keep.parked));
         })
         .await;
         let mut wait = first;
@@ -76,6 +83,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
             sweeping(&state, move |state| {
                 run_session_gc(state, keep.gone, keep.empty);
                 run_task_gc(state, keep.task);
+                run_record_gc(state, Some(keep.parked));
             })
             .await;
         }
@@ -199,6 +207,47 @@ fn run_task_gc(state: &Shared, retention_ms: u64) {
             crate::gc::log_ids(&removed)
         ),
     );
+}
+
+/// Drop the control records past `retention_ms` or over the caps. With no
+/// retention, only the caps: as a child is parked or exits.
+pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
+    let (home, hosted) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), st.hosted.clone())
+    };
+    let mut removed = Vec::new();
+    while removals_allowed(&state.lock().unwrap()) {
+        let batch = hosted.reclaim_records(retention_ms);
+        if batch.is_empty() {
+            break;
+        }
+        removed.extend(batch);
+    }
+    // The walk of the prompts is left to the sweeps.
+    if retention_ms.is_some() {
+        let prompts = std::fs::read_dir(home.join("agents").join("prompts"));
+        for entry in prompts.into_iter().flatten().flatten() {
+            let path = entry.path();
+            let id = path.file_stem().and_then(|s| s.to_str());
+            let Some(id) = id.filter(|_| path.extension().is_some_and(|e| e == "md")) else {
+                continue;
+            };
+            if crate::gc::prompt_is_old(&path) && removals_allowed(&state.lock().unwrap()) {
+                hosted.remove_orphan_prompt(id);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: removed {} parked agent(s): {}",
+                removed.len(),
+                crate::gc::log_ids(&removed)
+            ),
+        );
+    }
 }
 
 /// Remove a file, treating "already gone" as success.
@@ -855,6 +904,192 @@ mod tests {
         assert!(fx.commit(&found, since).is_empty());
         fx.sweep();
         assert_eq!(fx.sessions(), ["s"]);
+    }
+
+    /// A home with `write`'s records in it, then a daemon state loading them.
+    fn with_records(tag: &str, write: impl FnOnce(&Path)) -> Fixture {
+        let mut fx = Fixture::new(tag);
+        std::fs::create_dir_all(fx.home.join("agents/prompts")).unwrap();
+        write(&fx.home);
+        fx.restart();
+        fx
+    }
+
+    /// A control record parked `age_ms` ago.
+    fn record(home: &Path, id: &str, parent: &str, age_ms: u64) {
+        let record = serde_json::json!({
+            "child_id": id, "parent_session": parent, "run_id": "r", "name": id,
+            "token": "t", "argv": ["pi"], "cwd": "/", "residency": "parked",
+            "activity": "idle", "driver": "parent", "session_file": null,
+            "pi_session_id": null, "cache_expires_at": null, "last_text": "",
+            "idle_since": now_ms() - age_ms,
+        });
+        std::fs::write(
+            home.join("agents").join(format!("{id}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn prompt(home: &Path, id: &str, age_ms: u64) {
+        let path = home.join("agents/prompts").join(format!("{id}.md"));
+        std::fs::write(&path, "p").unwrap();
+        set_age(&path, age_ms);
+    }
+
+    impl Fixture {
+        /// Start over on the same home, as a new daemon does.
+        fn restart(&mut self) {
+            self.state = Arc::new(Mutex::new(DaemonState::new(
+                self.home.clone(),
+                Registry::new(self.home.clone()),
+                false,
+            )));
+        }
+
+        fn records(&self) -> Vec<String> {
+            self.listed("agents", ".json")
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.listed("agents/prompts", ".md")
+        }
+
+        fn listed(&self, dir: &str, ext: &str) -> Vec<String> {
+            let mut ids: Vec<String> = std::fs::read_dir(self.home.join(dir))
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                    name.strip_suffix(ext).map(str::to_string)
+                })
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        fn record_sweep(&self) {
+            run_record_gc(&self.state, Some(24 * HOUR));
+        }
+    }
+
+    #[test]
+    fn one_sweep_brings_the_control_records_within_the_caps_and_retention() {
+        let fx = with_records("records", |home| {
+            // 70 of one parent, over its 64; with 50 each of four others,
+            // 264 in all, over 256. The higher the number the older.
+            for i in 0..70u64 {
+                record(home, &format!("ch_a{i:03}"), "a", HOUR + i * 1_000);
+            }
+            for p in 0..4u64 {
+                for i in 0..50u64 {
+                    let age = 2 * HOUR + p * 100_000 + i * 1_000;
+                    record(home, &format!("ch_b{p}{i:02}"), &format!("b{p}"), age);
+                }
+            }
+            record(home, "ch_expired", "c", 25 * HOUR);
+            prompt(home, "ch_expired", HOUR);
+            std::fs::write(home.join("agents/ch_broken.json"), "{").unwrap();
+            prompt(home, "ch_broken", HOUR);
+            prompt(home, "ch_orphan", HOUR);
+            prompt(home, "ch_spawning", MINUTE);
+        });
+        fx.record_sweep();
+        let records = fx.records();
+        assert_eq!(records.len(), 256 + 1, "and the unreadable one");
+        assert!(!records.contains(&"ch_expired".to_string()));
+        assert!(records.contains(&"ch_broken".to_string()));
+        assert_eq!(records.iter().filter(|r| r.starts_with("ch_a")).count(), 64);
+        assert!(records.contains(&"ch_a063".to_string()));
+        assert!(!records.contains(&"ch_a064".to_string()));
+        // The eight over the global cap are the longest parked of all.
+        assert!(!records.contains(&"ch_b342".to_string()));
+        assert!(records.contains(&"ch_b341".to_string()));
+        assert_eq!(fx.prompts(), ["ch_broken", "ch_spawning"]);
+    }
+
+    #[test]
+    fn a_record_keeps_its_age_across_restarts() {
+        let mut fx = with_records("record-age", |home| {
+            // Written by a version that recorded no time: the mtime stands in.
+            record(home, "ch_old", "p", 0);
+            let path = home.join("agents/ch_old.json");
+            let mut old: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            old.as_object_mut().unwrap().remove("idle_since");
+            std::fs::write(&path, old.to_string()).unwrap();
+            set_age(&path, 25 * HOUR);
+        });
+        // Loading rewrote it; the next daemon still knows how old it is.
+        fx.restart();
+        fx.record_sweep();
+        assert!(fx.records().is_empty());
+    }
+
+    #[test]
+    fn the_record_of_a_child_with_a_process_or_a_user_stays() {
+        let fx = with_records("record-live", |home| {
+            record(home, "ch_claimed", "p", 25 * HOUR);
+            record(home, "ch_gone", "p", 25 * HOUR);
+        });
+        {
+            let st = fx.state.lock().unwrap();
+            st.hosted.insert_warm_for_test("ch_warm", "p");
+            let path = fx.home.join("agents/ch_claimed.json");
+            let mut claimed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            claimed["session_file"] = "/s.jsonl".into();
+            std::fs::write(&path, claimed.to_string()).unwrap();
+        }
+        let mut fx = fx;
+        fx.restart();
+        {
+            let st = fx.state.lock().unwrap();
+            st.hosted.insert_warm_for_test("ch_warm", "p");
+            assert!(st.hosted.claim_owner("user", Some("/s.jsonl")).is_some());
+        }
+        run_record_gc(&fx.state, Some(0));
+        assert_eq!(fx.records(), ["ch_claimed"]);
+        assert_eq!(
+            fx.state.lock().unwrap().hosted.all_warm_for_test(),
+            ["ch_warm"]
+        );
+    }
+
+    #[test]
+    fn no_record_is_removed_while_removals_are_held() {
+        let fx = with_records("record-held", |home| {
+            record(home, "ch_old", "p", 25 * HOUR);
+            prompt(home, "ch_orphan", HOUR);
+        });
+        fx.state.lock().unwrap().hold_idle = true;
+        fx.record_sweep();
+        assert_eq!(fx.records(), ["ch_old"]);
+        assert_eq!(fx.prompts(), ["ch_orphan"]);
+    }
+
+    #[tokio::test]
+    async fn parking_a_child_holds_the_cap_at_once() {
+        let fx = with_records("park-cap", |home| {
+            for i in 0..64u64 {
+                record(home, &format!("ch_{i:03}"), "p", HOUR + i * 1_000);
+            }
+        });
+        start_agent_loops(&fx.state);
+        {
+            let st = fx.state.lock().unwrap();
+            st.hosted.insert_warm_for_test("ch_new", "p");
+            st.hosted.park("ch_new", "request").unwrap();
+        }
+        let oldest = fx.home.join("agents/ch_063.json");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while oldest.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "cap not applied");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let records = fx.records();
+        assert_eq!(records.len(), 64);
+        assert!(records.contains(&"ch_new".to_string()));
+        fx.state.lock().unwrap().shutdown = true;
     }
 
     #[test]
