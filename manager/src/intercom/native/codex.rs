@@ -73,10 +73,30 @@ struct Cache {
     partial: bool,
     /// The rows only `thread/loaded/list` knew of, at its last answer.
     loaded: HashSet<String>,
-    /// A `thread/read` of a loaded thread failed: the next refresh reads
-    /// them all again.
-    reread: bool,
+    /// The loaded threads whose last `thread/read` gave no usable thread. An
+    /// incremental refresh reads those that are due again, a full one all.
+    unread: HashMap<String, Unread>,
     overlay: Option<HashMap<String, Patch>>,
+}
+#[derive(Default)]
+struct Unread {
+    failures: u32,
+    retry_at: u64,
+}
+impl Unread {
+    /// The first retry is the next refresh; then 20 s and 40 s apart, and
+    /// from there on the full refresh's 60 s.
+    fn failed(mut self, now: u64) -> Self {
+        self.failures = self.failures.saturating_add(1);
+        let wait = match self.failures {
+            1 => 0,
+            n => CACHE_TTL
+                .saturating_mul(1 << (n - 2).min(16))
+                .min(FULL_REFRESH),
+        };
+        self.retry_at = now.saturating_add(wait);
+        self
+    }
 }
 #[derive(Clone, Default)]
 struct Patch {
@@ -670,29 +690,43 @@ impl Client {
             return Ok(());
         };
         let now = self.inner.clock.now_ms();
-        let full = {
+        let (full, due) = {
             let mut cache = self.inner.data.cache.lock().unwrap();
             cache.overlay = Some(HashMap::new());
             cache.dirty = false;
-            cache.reread
-                || cache
-                    .full_at
-                    .is_none_or(|at| now.saturating_sub(at) >= FULL_REFRESH)
+            let full = cache
+                .full_at
+                .is_none_or(|at| now.saturating_sub(at) >= FULL_REFRESH);
+            let due: Vec<String> = cache
+                .unread
+                .iter()
+                .filter(|(_, unread)| now >= unread.retry_at)
+                .map(|(id, _)| id.clone())
+                .collect();
+            (full, due)
         };
         let Listed {
             mut rows,
             partial,
             loaded,
             unread,
-        } = connection.threads(full).await?;
+        } = connection.threads(full, &due).await?;
         if !self.current(&connection).await {
             return Err("codex connection changed during list".into());
         }
         let mut cache = self.inner.data.cache.lock().unwrap();
+        let now = self.inner.clock.now_ms();
+        let failed = |known: &mut HashMap<String, Unread>, id: String| {
+            let unread = known.remove(&id).unwrap_or_default().failed(now);
+            (id, unread)
+        };
         if full {
             match loaded {
                 Some(mut loaded) => {
-                    cache.reread = !unread.is_empty();
+                    cache.unread = unread
+                        .iter()
+                        .map(|id| failed(&mut cache.unread, id.clone()))
+                        .collect();
                     // One that could not be read is as it was last known.
                     let known = cache
                         .rows
@@ -723,6 +757,15 @@ impl Client {
             cache.partial = partial;
             cache.rows = rows;
         } else {
+            for row in &rows {
+                cache.unread.remove(str_field(row, "id"));
+            }
+            // Read on their own now: loaded, should the next list not answer.
+            cache.loaded.extend(loaded.into_iter().flatten());
+            for id in unread {
+                let (id, unread) = failed(&mut cache.unread, id);
+                cache.unread.insert(id, unread);
+            }
             merge(&mut cache.rows, rows);
         }
         for (thread, patch) in cache.overlay.take().unwrap_or_default() {
@@ -878,10 +921,13 @@ fn notify(
                 .map(String::from),
             ..Patch::default()
         },
-        "thread/closed" => Patch {
-            closed: true,
-            ..Patch::default()
-        },
+        "thread/closed" => {
+            cache.unread.remove(&format!("codex/{thread}"));
+            Patch {
+                closed: true,
+                ..Patch::default()
+            }
+        }
         "thread/started" => {
             cache.dirty = true;
             data.wake.notify_one();
@@ -1010,7 +1056,22 @@ impl Connection {
             .map_err(|e| e.message)?;
         route_state(&response, thread)
     }
-    async fn threads(&self, full: bool) -> Result<Listed, String> {
+    /// The row `thread/read` gives for `id`; `None` for every other outcome:
+    /// an error, or a reply that is not that thread.
+    async fn read_row(&self, id: &str) -> Option<Value> {
+        let response = self
+            .call("thread/read", json!({"threadId":id}))
+            .await
+            .ok()?;
+        if str_field(&response["thread"], "id") != id {
+            return None;
+        }
+        row(&response["thread"]).ok()
+    }
+    // deferred: a bound on the time the reads of one refresh may take | impact: with four or more loaded threads whose `thread/read` hangs to its 8s timeout, the refresh is cancelled at 30s before any backoff is noted, so the list stops updating and is retried every 5s | trigger: a report of a stale Codex list with threads that do not answer
+    /// One refresh: every stored and loaded thread, or with `full` false the
+    /// most recent stored ones and the unread ones in `due`.
+    async fn threads(&self, full: bool, due: &[String]) -> Result<Listed, String> {
         let started = Instant::now();
         let mut pages = 0usize;
         let mut bytes = 0usize;
@@ -1047,11 +1108,25 @@ impl Connection {
                 }
             }
             if !full {
+                let mut read = HashSet::new();
+                let mut unread = HashSet::new();
+                for key in due.iter().filter(|key| !ids.contains(*key)) {
+                    let id = key.strip_prefix("codex/").unwrap_or(key);
+                    match self.read_row(id).await {
+                        Some(row) => {
+                            read.insert(key.clone());
+                            result.push(row);
+                        }
+                        None => {
+                            unread.insert(key.clone());
+                        }
+                    }
+                }
                 return Ok(Listed {
                     rows: result,
                     partial: false,
-                    loaded: None,
-                    unread: HashSet::new(),
+                    loaded: Some(read),
+                    unread,
                 });
             }
             cursor = next_cursor(&page)?;
@@ -1077,18 +1152,13 @@ impl Connection {
                 if ids.contains(&format!("codex/{id}")) {
                     continue;
                 }
-                let Ok(response) = self.call("thread/read", json!({"threadId":id})).await else {
+                let Some(row) = self.read_row(&id).await else {
                     unread.insert(format!("codex/{id}"));
                     continue;
                 };
-                if str_field(&response["thread"], "id") != id {
-                    continue;
-                }
-                if let Ok(row) = row(&response["thread"]) {
-                    if ids.insert(str_field(&row, "id").to_string()) {
-                        added.insert(str_field(&row, "id").to_string());
-                        result.push(row);
-                    }
+                if ids.insert(str_field(&row, "id").to_string()) {
+                    added.insert(str_field(&row, "id").to_string());
+                    result.push(row);
                 }
             }
         }
@@ -1105,9 +1175,10 @@ struct Listed {
     rows: Vec<Value>,
     /// The byte budget cut the list short.
     partial: bool,
-    /// The ids `thread/loaded/list` added; `None` if it did not answer.
+    /// The ids `thread/loaded/list` added, or of an incremental refresh those
+    /// read on their own; `None` if the list did not answer.
     loaded: Option<HashSet<String>>,
-    /// The loaded ids whose `thread/read` failed.
+    /// The loaded ids whose `thread/read` gave no usable thread.
     unread: HashSet<String>,
 }
 fn next_cursor(page: &Value) -> Result<String, String> {
@@ -1285,7 +1356,14 @@ mod tests {
         }
     }
     #[cfg(unix)]
-    async fn fixture(mut handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static) -> Fixture {
+    async fn fixture(handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static) -> Fixture {
+        fixture_on(crate::clock::Clock::default(), handler).await
+    }
+    #[cfg(unix)]
+    async fn fixture_on(
+        clock: crate::clock::Clock,
+        mut handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+    ) -> Fixture {
         // The app-server attach path requires an owner-only socket namespace,
         // so the fixture listener lives in a private directory, not /tmp.
         use std::os::unix::fs::PermissionsExt;
@@ -1338,7 +1416,7 @@ mod tests {
                 connection: tokio::sync::Mutex::new(None),
                 data: Arc::new(Data::default()),
                 owner: Weak::new(),
-                clock: crate::clock::Clock::default(),
+                clock,
                 stop: stop_rx,
                 closing: closing_rx,
                 probe: Mutex::new(Probe::default()),
@@ -1836,6 +1914,111 @@ mod tests {
         *name.lock().unwrap() = "second";
         fixture.client.refresh().await.unwrap();
         assert_eq!(loaded().as_deref(), Some("second"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_thread_read_that_answers_something_else_keeps_the_thread_and_reads_it_again() {
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!({"thread":null}),
+            json!({"thread":{"id":"other","status":"idle"}}),
+        ] {
+            let answer = Arc::new(Mutex::new(None));
+            let answered = answer.clone();
+            let fixture = fixture(move |req| {
+                let result = match str_field(req, "method") {
+                    "thread/list" => json!({"data":[{"id":"stored","status":"idle"}]}),
+                    "thread/loaded/list" => json!({"data":["loaded"]}),
+                    "thread/read" => answered.lock().unwrap().clone().unwrap_or_else(
+                        || json!({"thread":{"id":"loaded","name":"first","status":"idle"}}),
+                    ),
+                    method => panic!("unexpected method {method}"),
+                };
+                vec![json!({"id":req["id"],"result":result})]
+            })
+            .await;
+            let names = || {
+                let mut names: Vec<String> = fixture
+                    .client
+                    .list()
+                    .iter()
+                    .map(|row| format!("{} {}", str_field(row, "id"), str_field(row, "name")))
+                    .collect();
+                names.sort();
+                names
+            };
+            fixture.client.refresh().await.unwrap();
+            *answer.lock().unwrap() = Some(bad.clone());
+            fixture.client.inner.data.cache.lock().unwrap().full_at = None;
+            fixture.client.refresh().await.unwrap();
+            assert_eq!(names(), ["codex/loaded first", "codex/stored "], "{bad}");
+
+            *answer.lock().unwrap() =
+                Some(json!({"thread":{"id":"loaded","name":"second","status":"idle"}}));
+            fixture.client.refresh().await.unwrap();
+            assert_eq!(names(), ["codex/loaded second", "codex/stored "], "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_thread_that_keeps_failing_is_retried_alone_and_less_often() {
+        let reads = Arc::new(AtomicU64::new(0));
+        let crawls = Arc::new(AtomicU64::new(0));
+        let failing = Arc::new(AtomicBool::new(true));
+        let (read, crawled, fail) = (reads.clone(), crawls.clone(), failing.clone());
+        let clock = crate::clock::Clock::manual_for_test();
+        let fixture = fixture_on(clock.clone(), move |req| {
+            let result = match str_field(req, "method") {
+                "thread/list" => {
+                    // A full crawl asks for pages of 50.
+                    if req["params"]["limit"] == 50 {
+                        crawled.fetch_add(1, Ordering::SeqCst);
+                    }
+                    json!({"data":[{"id":"stored","status":"idle"}]})
+                }
+                "thread/loaded/list" => json!({"data":["loaded"]}),
+                "thread/read" => {
+                    read.fetch_add(1, Ordering::SeqCst);
+                    if fail.load(Ordering::SeqCst) {
+                        return vec![
+                            json!({"id":req["id"],"error":{"code":-32000,"message":"busy"}}),
+                        ];
+                    }
+                    json!({"thread":{"id":"loaded","status":"idle"}})
+                }
+                method => panic!("unexpected method {method}"),
+            };
+            vec![json!({"id":req["id"],"result":result})]
+        })
+        .await;
+        let manual = clock.manual().unwrap();
+        let seen = || (crawls.load(Ordering::SeqCst), reads.load(Ordering::SeqCst));
+        // At the first refresh, at the next, then 20 s and 40 s apart.
+        for (after_ms, expected) in [
+            (0, (1, 1)),
+            (0, (1, 2)),
+            (0, (1, 2)),
+            (19_999, (1, 2)),
+            (1, (1, 3)),
+            (20_000, (1, 3)),
+        ] {
+            manual.advance(after_ms);
+            fixture.client.refresh().await.unwrap();
+            assert_eq!(seen(), expected, "after {after_ms} ms more");
+        }
+        failing.store(false, Ordering::SeqCst);
+        manual.advance(19_999);
+        fixture.client.refresh().await.unwrap();
+        assert_eq!(seen(), (1, 3), "before it is due");
+        assert_eq!(fixture.client.list().len(), 1);
+        // Due at 60 s, when the full refresh is due too and reads it.
+        manual.advance(1);
+        fixture.client.refresh().await.unwrap();
+        assert_eq!(seen(), (2, 4));
+        assert_eq!(fixture.client.list().len(), 2);
     }
 
     #[cfg(unix)]
