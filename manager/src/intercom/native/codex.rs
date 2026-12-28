@@ -73,6 +73,9 @@ struct Cache {
     partial: bool,
     /// The rows only `thread/loaded/list` knew of, at its last answer.
     loaded: HashSet<String>,
+    /// A `thread/read` of a loaded thread failed: the next refresh reads
+    /// them all again.
+    reread: bool,
     overlay: Option<HashMap<String, Patch>>,
 }
 #[derive(Clone, Default)]
@@ -671,14 +674,16 @@ impl Client {
             let mut cache = self.inner.data.cache.lock().unwrap();
             cache.overlay = Some(HashMap::new());
             cache.dirty = false;
-            cache
-                .full_at
-                .is_none_or(|at| now.saturating_sub(at) >= FULL_REFRESH)
+            cache.reread
+                || cache
+                    .full_at
+                    .is_none_or(|at| now.saturating_sub(at) >= FULL_REFRESH)
         };
         let Listed {
             mut rows,
             partial,
             loaded,
+            unread,
         } = connection.threads(full).await?;
         if !self.current(&connection).await {
             return Err("codex connection changed during list".into());
@@ -686,7 +691,19 @@ impl Client {
         let mut cache = self.inner.data.cache.lock().unwrap();
         if full {
             match loaded {
-                Some(loaded) => cache.loaded = loaded,
+                Some(mut loaded) => {
+                    cache.reread = !unread.is_empty();
+                    // One that could not be read is as it was last known.
+                    let known = cache
+                        .rows
+                        .iter()
+                        .filter(|row| unread.contains(str_field(row, "id")));
+                    for row in known {
+                        loaded.insert(str_field(row, "id").to_string());
+                        rows.push(row.clone());
+                    }
+                    cache.loaded = loaded;
+                }
                 // No answer says nothing about what is loaded: keep it.
                 None => {
                     let listed: HashSet<&str> =
@@ -1034,6 +1051,7 @@ impl Connection {
                     rows: result,
                     partial: false,
                     loaded: None,
+                    unread: HashSet::new(),
                 });
             }
             cursor = next_cursor(&page)?;
@@ -1052,6 +1070,7 @@ impl Connection {
         // Older hosts may lack loaded/list; a successful stored catalog remains
         // useful, but never establishes ownership for send/idle observation.
         let mut only_loaded = None;
+        let mut unread = HashSet::new();
         if let Ok(loaded) = self.loaded(Some(50)).await {
             let added = only_loaded.insert(HashSet::new());
             for id in loaded {
@@ -1059,6 +1078,7 @@ impl Connection {
                     continue;
                 }
                 let Ok(response) = self.call("thread/read", json!({"threadId":id})).await else {
+                    unread.insert(format!("codex/{id}"));
                     continue;
                 };
                 if str_field(&response["thread"], "id") != id {
@@ -1076,6 +1096,7 @@ impl Connection {
             rows: result,
             partial,
             loaded: only_loaded,
+            unread,
         })
     }
 }
@@ -1086,6 +1107,8 @@ struct Listed {
     partial: bool,
     /// The ids `thread/loaded/list` added; `None` if it did not answer.
     loaded: Option<HashSet<String>>,
+    /// The loaded ids whose `thread/read` failed.
+    unread: HashSet<String>,
 }
 fn next_cursor(page: &Value) -> Result<String, String> {
     match page.get("nextCursor") {
@@ -1770,6 +1793,49 @@ mod tests {
             fixture.client.refresh().await.unwrap();
             assert_eq!(ids(), ["codex/loaded", "codex/stored"]);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_thread_read_keeps_the_thread_and_reads_it_again() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let fail = failing.clone();
+        let name = Arc::new(Mutex::new("first"));
+        let named = name.clone();
+        let fixture = fixture(move |req| {
+            let result = match str_field(req, "method") {
+                "thread/list" => json!({"data":[{"id":"stored","status":"idle"}]}),
+                "thread/loaded/list" => json!({"data":["loaded"]}),
+                "thread/read" if fail.load(Ordering::SeqCst) => {
+                    return vec![json!({"id":req["id"],"error":{"code":-32000,"message":"busy"}})]
+                }
+                "thread/read" => {
+                    json!({"thread":{"id":"loaded","name":*named.lock().unwrap(),"status":"idle"}})
+                }
+                method => panic!("unexpected method {method}"),
+            };
+            vec![json!({"id":req["id"],"result":result})]
+        })
+        .await;
+        let loaded = || {
+            let rows = fixture.client.list();
+            rows.iter()
+                .find(|row| str_field(row, "id") == "codex/loaded")
+                .map(|row| str_field(row, "name").to_string())
+        };
+        fixture.client.refresh().await.unwrap();
+        assert_eq!(loaded().as_deref(), Some("first"));
+
+        failing.store(true, Ordering::SeqCst);
+        fixture.client.inner.data.cache.lock().unwrap().full_at = None;
+        fixture.client.refresh().await.unwrap();
+        assert_eq!(loaded().as_deref(), Some("first"));
+
+        // The next refresh reads it, long before a full one is due.
+        failing.store(false, Ordering::SeqCst);
+        *name.lock().unwrap() = "second";
+        fixture.client.refresh().await.unwrap();
+        assert_eq!(loaded().as_deref(), Some("second"));
     }
 
     #[cfg(unix)]
