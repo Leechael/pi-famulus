@@ -2514,6 +2514,26 @@ fn g16_a_backlog_is_reclaimed_on_the_sweep_schedule() {
     assert!(poll_true(S(10), || !later.exists()), "a minute later");
 }
 
+#[test]
+fn g2b_doctor_flags_every_retention_key_the_daemon_reads() {
+    for (tag, key, default) in [
+        ("g2b", "emptySessionRetention", "5m"),
+        ("g2c", "parkedAgentRetention", "24h"),
+    ] {
+        let home = Home::new(tag);
+        std::fs::create_dir_all(&home.path).unwrap();
+        let config = format!(r#"{{"{key}":"soon"}}"#);
+        std::fs::write(home.path.join("config.json"), config).unwrap();
+        let out = home.cli(&["doctor"], S(30));
+        assert!(!out.status.success(), "{key}: {}", out.stdout);
+        assert!(
+            out.stdout.contains(key) && out.stdout.contains(&format!("the default {default}")),
+            "{}",
+            out.stdout
+        );
+    }
+}
+
 /// A daemon with nothing connected idles out before the first tick. With a
 /// session directory to reclaim it waits for that moment, sweeps, and only
 /// then goes; a client that connects meanwhile keeps it.

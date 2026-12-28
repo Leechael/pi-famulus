@@ -1206,25 +1206,39 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
             }
         },
     }
-    match crate::gc::retention_ms(home) {
-        Ok(ms) => r.ok(
+    for (check, kept, default, read) in [
+        (
             "session retention",
-            format!("gone sessions kept {}", crate::fmt::human_duration(ms)),
+            "gone sessions",
+            "24h",
+            crate::gc::retention_ms(home),
         ),
-        Err(e) => r.fail(
-            "session retention",
-            format!("{e}; the daemon uses the default 24h"),
+        (
+            "empty session retention",
+            "empty gone sessions",
+            "5m",
+            crate::gc::empty_retention_ms(home),
         ),
-    }
-    match crate::gc::task_retention_ms(home) {
-        Ok(ms) => r.ok(
+        (
             "task retention",
-            format!("finished tasks kept {}", crate::fmt::human_duration(ms)),
+            "finished tasks",
+            "24h",
+            crate::gc::task_retention_ms(home),
         ),
-        Err(e) => r.fail(
-            "task retention",
-            format!("{e}; the daemon uses the default 24h"),
+        (
+            "parked agent retention",
+            "parked agents",
+            "24h",
+            crate::gc::parked_agent_retention_ms(home),
         ),
+    ] {
+        match read {
+            Ok(ms) => r.ok(
+                check,
+                format!("{kept} kept {}", crate::fmt::human_duration(ms)),
+            ),
+            Err(e) => r.fail(check, format!("{e}; the daemon uses the default {default}")),
+        }
     }
     if let Some((p, source)) = &manager_path {
         if Path::new(p).is_file() {
