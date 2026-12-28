@@ -67,8 +67,11 @@ describe("a target that is a session id names that session or none", () => {
     { id: "pi/branch", name: "fix/login", harness: "pi" },
     { id: "pi/other", name: "notes on pi/kept and webhook/hook", harness: "pi" },
   ];
-  async function start(truncated = false, rows: Record<string, unknown>[] = listed) {
-    const h = harness({ reply: (req) => (req.op === "list" ? { sessions: rows, ...(truncated ? { truncated } : {}) } : undefined) });
+  async function start(truncated = false, rows: Record<string, unknown>[] = listed, refused: string[] = []) {
+    const h = harness({ reply: (req) => {
+      if (req.op === "list") return { sessions: rows, ...(truncated ? { truncated } : {}) };
+      return req.op === "send" && refused.includes(req.to) ? { error: `unknown session ${req.to}` } : undefined;
+    } });
     let provider: any;
     const ctx = { ...h.ctx, ui: { ...h.ctx.ui, addAutocompleteProvider(factory: any) {
       provider = factory({ getSuggestions: async () => null, applyCompletion: vi.fn() });
@@ -82,10 +85,10 @@ describe("a target that is a session id names that session or none", () => {
     return { h, send, sent, note, complete };
   }
 
-  it.each(["pi/old", "pi/old@desk", "webhook/gone"])("refuses the unlisted id %s of a complete list instead of rewriting it", async (to) => {
-    const { h, send, sent, note } = await start();
+  it.each(["pi/old", "pi/old@desk", "webhook/gone"])("leaves the unlisted id %s of a complete list for the daemon to refuse, unrewritten", async (to) => {
+    const { h, send, sent, note } = await start(false, listed, [to]);
     expect(await send(to)).toContain(`unknown session ${to}`);
-    expect(sent()).toEqual([]);
+    expect(sent()).toEqual([to]);
     expect(await note(to)).not.toContain("pi/older");
     await h.emit("session_shutdown", {});
   });
@@ -131,6 +134,14 @@ describe("a target that is a session id names that session or none", () => {
     expect(await note("hook")).not.toContain('"id":"webhook');
     expect(await send("webhook/hook@desk")).toContain("Queued");
     expect(sent()).toEqual(["webhook/hook@desk"]);
+    await h.emit("session_shutdown", {});
+  });
+
+  // The daemon queues for a mesh peer it knows while the peer is offline and unlisted.
+  it("sends to an unlisted machine-qualified id the daemon accepts", async () => {
+    const { h, send, sent } = await start();
+    expect(await send("pi/away@laptop")).toContain("Queued");
+    expect(sent()).toEqual(["pi/away@laptop"]);
     await h.emit("session_shutdown", {});
   });
 

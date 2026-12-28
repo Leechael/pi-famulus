@@ -766,7 +766,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
   // staleness is invisible next to the bridge's own snapshot cadence.
   const LIST_CACHE_TTL_MS = 2000;
   /** `truncated`: the daemon dropped rows, so absence from `rows` proves nothing. */
-  type Directory = { rows: SessionRow[]; truncated: boolean; unavailable?: boolean };
+  type Directory = { rows: SessionRow[]; truncated: boolean };
   let listCache: (Directory & { at: number; epoch: number }) | undefined;
 
   const directoryOf = (resp: IntercomFrame): Directory => ({ rows: resp.sessions || [], truncated: resp.truncated === true });
@@ -799,7 +799,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     return directory;
   }
 
-  function resolveTarget(to: string, { rows, truncated, unavailable }: Directory): { id: string; name: string } | { error: string } {
+  function resolveTarget(to: string, { rows, truncated }: Directory): { id: string; name: string } | { error: string } {
     const q = to.trim();
     if (!q) return { error: "'to' is required" };
     // A session id is sent as written or not at all: matched against names,
@@ -807,8 +807,8 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const session = parseSessionId(q);
     if (session) {
       const listed = rows.filter((r) => r.id === session.id);
-      // A cut or missing list proves nothing; the daemon decides.
-      if (!listed.length && !truncated && !unavailable) return { error: `unknown session ${q}; list sessions again` };
+      // Listed or not, the daemon decides, as for `pi-famulus send`: it queues
+      // for a mesh peer that is offline, and so unlisted.
       return { id: q, name: (!session.machine && listed.length === 1 && listed[0].name) || q };
     }
     const byID = rows.filter((r) => r.id === q);
@@ -1185,7 +1185,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         if (!toArg) return text("Error: 'to' is required.", true);
         const notifyWhenIdle = p.notify_when_idle === true;
         if (!message && !notifyWhenIdle) return text("Error: 'message' or notify_when_idle: true is required.", true);
-        const directory = await listSessions(true).catch((): Directory => ({ rows: [], truncated: false, unavailable: true }));
+        const directory = await listSessions(true).catch((): Directory => ({ rows: [], truncated: false }));
         assertActive(toolEpoch);
         const res = resolveTarget(toArg, directory);
         if ("error" in res) return text(`Error: ${res.error}.`, true);
