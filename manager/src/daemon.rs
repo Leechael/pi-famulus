@@ -2183,6 +2183,10 @@ fn start_agent_loops(state: &Shared) {
         let state = state.clone();
         tokio::spawn(async move {
             while let Some(notice) = rx.recv().await {
+                // Before the lock: an oversized event is copied and
+                // serialised several times over. This loop alone sends them,
+                // one at a time, so their order holds.
+                let frame = encode_bounded_event(&notice.event);
                 {
                     let mut st = state.lock().unwrap();
                     release_settled_sibling_permit(&mut st, &notice);
@@ -2198,7 +2202,6 @@ fn start_agent_loops(state: &Shared) {
                     targets.extend(st.hosted.watcher_ids(&notice.child_id));
                     targets.sort_unstable();
                     targets.dedup();
-                    let frame = encode_bounded_event(&notice.event);
                     for conn_id in targets {
                         if let Some(conn) = st.conns.get(&conn_id) {
                             let _ = conn.tx.try_send(OutFrame::plain(frame.bytes.clone()));
@@ -4653,8 +4656,17 @@ fn trim_payload(value: &serde_json::Value, text: usize, items: usize) -> serde_j
 
 /// Copy onto `trimmed` what says which event `record` is, of what and how it
 /// ended: its own fields and its `message`'s, however large the rest of either.
-/// Identifiers are cut to [`EVENT_ID_MAX_BYTES`], never dropped.
+/// Identifiers are cut to [`EVENT_ID_MAX_BYTES`], never dropped. No deeper
+/// `message` is looked at: what is kept must not grow with the record's depth.
 fn keep_identity(trimmed: &mut serde_json::Value, record: &serde_json::Value, usage: bool) {
+    keep_fields(trimmed, record, usage);
+    if let Some(message) = record.get("message").filter(|m| m.is_object()) {
+        keep_fields(&mut trimmed["message"], message, usage);
+    }
+}
+
+/// [`keep_identity`] for one level.
+fn keep_fields(trimmed: &mut serde_json::Value, record: &serde_json::Value, usage: bool) {
     for key in [
         "type",
         "id",
@@ -4671,9 +4683,6 @@ fn keep_identity(trimmed: &mut serde_json::Value, record: &serde_json::Value, us
     }
     if let Some(v) = record.get("usage").filter(|_| usage) {
         trimmed["usage"] = trim_payload(v, 64, 16);
-    }
-    if let Some(message) = record.get("message").filter(|m| m.is_object()) {
-        keep_identity(&mut trimmed["message"], message, usage);
     }
 }
 
@@ -4726,12 +4735,16 @@ fn encode_bounded_event(event: &EventKind) -> OutFrame {
         EventKind::AgentUi { child_id, request } => {
             let id = request
                 .get("id")
-                .cloned()
+                .filter(|v| !v.is_object() && !v.is_array())
+                .map(|v| trim_payload(v, EVENT_ID_MAX_BYTES, 0))
                 .unwrap_or(serde_json::Value::Null);
-            let method = request
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
+            let method = crate::proto::truncate_utf8_bytes(
+                request
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown"),
+                EVENT_ID_MAX_BYTES,
+            );
             EventKind::AgentUi {
                 child_id: child_id.clone(),
                 request: serde_json::json!({
@@ -7892,6 +7905,61 @@ mod tests {
 
         let small = serde_json::json!({"type": "tool_execution_end", "toolCallId": "c"});
         assert_eq!(delivered_record(small.clone()).1, small);
+    }
+
+    /// A child's record arrives as deep as the parser lets one be, and every
+    /// level of `message` may claim an identity of its own.
+    #[test]
+    fn a_trimmed_agent_event_fits_however_deep_its_messages_go() {
+        // Six bytes each once escaped, so no cut by length bounds the frame.
+        let id = "\u{1}".repeat(EVENT_ID_MAX_BYTES);
+        let mut level = serde_json::Map::new();
+        for key in ["type", "id", "role", "toolCallId", "toolName", "stopReason"] {
+            level.insert(key.into(), id.clone().into());
+        }
+        let level = serde_json::Value::Object(level).to_string();
+        let open = level.trim_end_matches('}');
+        let nested = |levels: usize| {
+            let line = format!(
+                "{}{level}{}",
+                format!("{open},\"message\":").repeat(levels - 1),
+                "}".repeat(levels - 1)
+            );
+            serde_json::from_str::<serde_json::Value>(&line)
+        };
+        assert!(nested(128).is_err(), "the input can be deeper than tested");
+
+        let frame = encode_bounded_event(&EventKind::AgentRpc {
+            child_id: "ch_0000000a".into(),
+            record: nested(127).unwrap(),
+        });
+
+        let len = frame.bytes.len();
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        let event: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+        let record = &event["record"];
+        assert_eq!(record["payload_truncated"], true);
+        assert!(record["message"]["role"]
+            .as_str()
+            .is_some_and(|role| role.starts_with('\u{1}')));
+    }
+
+    /// The fallback for a dialog names it, however long its names are.
+    #[test]
+    fn a_trimmed_ui_request_fits_whatever_it_is_named() {
+        let big = "x".repeat(MAX_FRAME_SIZE as usize);
+
+        let frame = encode_bounded_event(&EventKind::AgentUi {
+            child_id: "ch_0000000a".into(),
+            request: serde_json::json!({"id": big, "method": big}),
+        });
+
+        let len = frame.bytes.len();
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        let event: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+        assert_eq!(event["request"]["truncated"], true);
+        let id = event["request"]["id"].as_str().expect("id");
+        assert!(big.starts_with(id.trim_end_matches('…')) && id.len() > 4000);
     }
 
     /// However large the payload, and wherever in it: the event still says
