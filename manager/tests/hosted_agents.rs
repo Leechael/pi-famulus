@@ -2643,3 +2643,24 @@ fn the_idle_archive_sweep_removes_only_the_archives_own_files() {
         assert!(fs::symlink_metadata(&kept).is_ok(), "{}", kept.display());
     }
 }
+
+/// The record may name the link and the user open what it leads to.
+#[test]
+fn a_parked_child_recorded_as_a_link_is_taken_over_through_its_file() {
+    let home = Home::new("recorded-as-link");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-parent");
+    let id = "ch_0600000a";
+    let real = home.path.join("renamed.jsonl");
+    fs::write(&real, "{}\n").unwrap();
+    std::os::unix::fs::symlink(&real, home.path.join(format!("{id}.jsonl"))).unwrap();
+    spawn_fake(&home, &mut parent, id);
+    parent.request_ok(json!({"type": "agent_park", "child_id": id}));
+
+    let _claimer = open_as_parent(&home, "sess-claimer", &real);
+
+    let record = record_of(&home, id);
+    assert_eq!(record["parent_session"], "sess-claimer", "{record}");
+    assert_eq!(record["driver"], "external", "{record}");
+}

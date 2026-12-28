@@ -105,6 +105,9 @@ struct Agent {
     /// This generation holds a conversation: it was started on a session
     /// file, a prompt was handed to it, or it has had a turn.
     holds: bool,
+    /// The file the start of this generation is opening, in use until its
+    /// process has named its own or the start has failed.
+    pinned: Option<PathBuf>,
     last_user_ms: Option<u64>,
     user_spoke: bool,
     last_text: String,
@@ -271,8 +274,11 @@ impl Hosted {
             let referenced: HashSet<PathBuf> = g
                 .agents
                 .values()
-                .filter_map(|a| a.session_file.as_deref())
-                .map(|f| canonical(Path::new(f)))
+                .flat_map(|a| {
+                    let recorded = a.session_file.as_deref().map(Path::new);
+                    recorded.into_iter().chain(a.pinned.as_deref())
+                })
+                .map(canonical)
                 .collect();
             let open: HashSet<&PathBuf> = g.open_files.values().map(|o| &o.file).collect();
             let archive = canonical(&session_migration::archive_dir(&g.home));
@@ -797,6 +803,10 @@ impl Hosted {
             agent.activity = "starting".into();
             agent.generation = generation;
             agent.holds = matches!(plan, start::Plan::Open { .. });
+            agent.pinned = match &plan {
+                start::Plan::Open { file, .. } => Some(Path::new(&cwd).join(file)),
+                start::Plan::Launch { .. } => None,
+            };
             agent.stdin = Some(stdin_tx);
             agent.park_scheduled = false;
             agent.idle_since = None;
@@ -806,6 +816,7 @@ impl Hosted {
         // or not at all: the child may have been parked, claimed or started
         // again meanwhile.
         let proc = spawn_rpc(&start_argv, &cwd, &env).await.map_err(|e| {
+            self.unpin(child_id, generation);
             self.mark_failed(child_id, generation, &e.to_string());
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
         })?;
@@ -833,6 +844,7 @@ impl Hosted {
         {
             Ok(v) => v,
             Err(e) => {
+                self.unpin(child_id, generation);
                 if let Some(pid) = self.mark_failed(child_id, generation, &e.message) {
                     if pid != 0 {
                         let _ = task::signal_group(pid, task::SIGKILL);
@@ -857,6 +869,7 @@ impl Hosted {
                     g.by_file.insert(file.to_string(), child_id.to_string());
                     agent.persist(&home);
                 }
+                agent.pinned = None;
                 if let Some(id) = state.get("sessionId").and_then(|v| v.as_str()) {
                     agent.pi_session_id = Some(id.to_string());
                 }
@@ -1487,6 +1500,16 @@ impl Hosted {
         Some(agent.pid)
     }
 
+    /// The start of `generation` is over without a child to hold its file.
+    fn unpin(&self, child_id: &str, generation: u64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(agent) = g.agents.get_mut(child_id) {
+            if agent.generation == generation {
+                agent.pinned = None;
+            }
+        }
+    }
+
     fn emit_state(&self, child_id: &str) {
         let g = self.inner.lock().unwrap();
         if let Some(agent) = g.agents.get(child_id) {
@@ -2029,16 +2052,11 @@ fn child_by_file(g: &Inner, file: &str) -> Option<String> {
     if let Some(id) = g.by_file.get(file) {
         return Some(id.clone());
     }
-    let name = Path::new(file).file_name()?;
     let real = canonical(Path::new(file));
-    // Under either name: `file` may be a symlink to the recorded one.
+    // Compared as a claim is: either may be a link, under any name.
     g.by_file
         .iter()
-        .find(|(f, _)| {
-            let recorded = Path::new(f).file_name();
-            (recorded == Some(name) || recorded == real.file_name())
-                && canonical(Path::new(f)) == real
-        })
+        .find(|(f, _)| canonical(Path::new(f)) == real)
         .map(|(_, id)| id.clone())
 }
 
@@ -2206,6 +2224,7 @@ impl Agent {
             claimers: Vec::new(),
             claimed_from: None,
             holds: false,
+            pinned: None,
             last_user_ms: None,
             user_spoke: false,
             last_text: String::new(),
@@ -2882,6 +2901,60 @@ mod tests {
         for kept in [dir.join("held"), link, outside] {
             assert!(std::fs::symlink_metadata(&kept).is_ok(), "{kept:?}");
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A file named for no child, and nothing but the start to say it is in
+    /// use until the child names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_file_a_start_chose_is_in_use_until_the_start_is_over() {
+        let home =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let archive = session_migration::archive_dir(&home);
+        std::fs::create_dir_all(&archive).unwrap();
+        let file = archive.join("explicit.jsonl");
+        std::fs::write(&file, "{}").unwrap();
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(home.clone(), tx);
+        // Reads what it is sent and answers nothing.
+        let argv = ["/bin/sh", "-c", "exec cat >/dev/null"].map(String::from);
+        let starting = tokio::spawn({
+            let hosted = hosted.clone();
+            let named = file.to_string_lossy().into_owned();
+            async move {
+                hosted
+                    .spawn(
+                        "s1",
+                        "ch_0000000a",
+                        "r",
+                        "n",
+                        argv.to_vec(),
+                        Some(named),
+                        "/".into(),
+                        HashMap::new(),
+                        Conversation::Unsaid,
+                    )
+                    .await
+            }
+        });
+        while !hosted.all_ids().contains("ch_0000000a") {
+            tokio::task::yield_now().await;
+        }
+
+        let while_starting =
+            hosted.commit_archive_removals(std::slice::from_ref(&file), 0, usize::MAX);
+        let kept = file.exists();
+        hosted.park("ch_0000000a", "test").unwrap();
+        assert!(starting.await.unwrap().is_err());
+
+        assert_eq!(while_starting, Ok(0));
+        assert!(kept, "the file being opened was removed");
+        // The start is over and nothing else names it.
+        let after = hosted.commit_archive_removals(std::slice::from_ref(&file), 0, usize::MAX);
+        assert_eq!(after, Ok(1));
         let _ = std::fs::remove_dir_all(&home);
     }
 

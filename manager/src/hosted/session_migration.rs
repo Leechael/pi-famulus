@@ -633,6 +633,14 @@ fn eligible(
     if g.agents.values().any(|a| owns(a) && a.protected_from_gc()) {
         return Err(Outcome::Skipped { retry: true });
     }
+    // A child is being started on it, whatever its name says.
+    let starting = g
+        .agents
+        .values()
+        .any(|a| a.pinned.as_deref().is_some_and(|p| canonical(p) == real));
+    if starting {
+        return Err(Outcome::Skipped { retry: true });
+    }
     // By name: the reported path may spell the directory differently.
     let open = g
         .open_files
@@ -1438,6 +1446,46 @@ mod tests {
 
         assert!(is_child_session(&alias, &new));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A start may name a file that carries another child's name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_a_child_is_starting_on_stays() {
+        let legacy = Legacy::new("starting");
+        let file = legacy.file("--w-a--", "2026-01-01_ch_0000000a.jsonl");
+        let hosted = legacy.load();
+        let argv = ["/bin/sh", "-c", "exec cat >/dev/null"].map(String::from);
+        let starting = tokio::spawn({
+            let hosted = hosted.clone();
+            let named = file.to_string_lossy().into_owned();
+            async move {
+                hosted
+                    .spawn(
+                        "s1",
+                        "ch_0000000b",
+                        "r",
+                        "n",
+                        argv.to_vec(),
+                        Some(named),
+                        "/".into(),
+                        std::collections::HashMap::new(),
+                        crate::hosted::Conversation::Unsaid,
+                    )
+                    .await
+            }
+        });
+        while !hosted.all_ids().contains("ch_0000000b") {
+            tokio::task::yield_now().await;
+        }
+        let mut migration = Migration::from_session_files(&legacy.home, [file.clone()].into_iter());
+
+        let done = pass(&mut migration, &hosted);
+        hosted.park("ch_0000000b", "test").unwrap();
+        assert!(starting.await.unwrap().is_err());
+
+        assert!(done.moved.is_empty(), "{done:?}");
+        legacy.assert_untouched(&file);
     }
 
     /// An extension without `owner.json` resumes by `--session-id` alone and
