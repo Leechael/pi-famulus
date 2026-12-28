@@ -35,6 +35,8 @@ for raw in sys.stdin:
         emit({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
     if kind == "get_state":
         hold("HOLD_STATE")
+        if os.environ.get("FAIL_STATE"):
+            sys.exit(1)
         reply({
             "sessionId": os.environ.get("PI_FAMULUS_CHILD_ID", "x"),
             "sessionFile": os.environ.get("FAKE_SESSION_FILE", "/tmp/fake-session.jsonl"),
@@ -2249,4 +2251,161 @@ fn a_failed_start_keeps_no_dropped_file() {
     assert_eq!(found["hosted"], Value::Null, "{found}");
     let found = conn.request_ok(json!({"type": "hosted_lookup", "session_id": id}));
     assert_eq!(found["hosted"]["session_file"], Value::Null, "{found}");
+}
+
+/// An `agent_spawn` of a fake pi that says nothing until `gate` is removed.
+fn held_spawn(home: &Home, id: &str, gate: &std::path::Path, extra: Value) -> Value {
+    let script = home.path.join("fake-pi.py");
+    fs::write(&script, FAKE_PI).unwrap();
+    let mut env = task_env();
+    env["FAKE_SESSION_FILE"] = json!(home.path.join(format!("{id}.jsonl")));
+    env["HOLD_STATE"] = json!(gate);
+    for (key, value) in extra.as_object().unwrap() {
+        env[key] = value.clone();
+    }
+    json!({
+        "type": "agent_spawn", "child_id": id, "run_id": "r", "name": "worker",
+        "argv": ["python3", script], "cwd": "/tmp", "env": env,
+    })
+}
+
+/// Ask on a connection of its own: the answer waits for the held child.
+fn ask(home: &Home, request: Value) -> Value {
+    let mut conn = home.connect();
+    conn.hello_cli();
+    conn.try_request(request, Duration::from_secs(30))
+        .expect("no reply")
+}
+
+fn wait_held(gate: &std::path::Path) {
+    let held = std::path::PathBuf::from(format!("{}.held", gate.display()));
+    poll_until(Duration::from_secs(10), || held.exists().then_some(()))
+        .expect("the child was never asked for its state");
+}
+
+/// Park the child and start it again while its first process has not said its
+/// state: whatever that start does afterwards is not done to the new one.
+#[test]
+fn a_replaced_start_leaves_the_new_process_alone() {
+    let home = Home::new("start-replaced");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-start");
+    let mut cli = home.connect();
+    cli.hello_cli();
+    let id = "ch_03000001";
+    let gate = home.path.join("hold");
+    let spawn = held_spawn(&home, id, &gate, json!({}));
+    let second = held_spawn(&home, id, &home.path.join("no-gate"), json!({}));
+    fs::write(&gate, "").unwrap();
+
+    let (first, started) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let mut conn = home.connect();
+            conn.hello_ext("sess-first");
+            conn.try_request(spawn.clone(), Duration::from_secs(30))
+                .expect("no reply")
+        });
+        wait_held(&gate);
+        cli.request_ok(json!({"type": "agent_park", "child_id": id}));
+        let started = conn.request_ok(second.clone());
+        (first.join().unwrap(), started)
+    });
+    fs::remove_file(&gate).unwrap();
+
+    assert_eq!(first["ok"], json!(false), "{first}");
+    let pid = started["pid"].as_u64().unwrap() as u32;
+    let found = conn.request_ok(json!({"type": "hosted_lookup", "session_id": id}));
+    assert_eq!(found["hosted"]["residency"], "warm", "{found}");
+    assert_eq!(found["hosted"]["activity"], "idle", "{found}");
+    assert!(pid_alive(pid), "the new process was signalled");
+    let reply = prompt(&mut conn, id, "hi", None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+}
+
+/// Parked and claimed by a user's pi while it was starting, then gone before
+/// it said its state: it stays the user's.
+#[test]
+fn a_start_that_fails_after_a_claim_keeps_the_claim() {
+    let home = Home::new("start-claimed");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-start");
+    let mut cli = home.connect();
+    cli.hello_cli();
+    let id = "ch_03000002";
+    let gate = home.path.join("hold");
+    let session = home.path.join(format!("{id}.jsonl"));
+    fs::write(&session, "{}\n").unwrap();
+    conn.request_ok(held_spawn(&home, id, &gate, json!({})));
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    let failing = held_spawn(&home, id, &gate, json!({"FAIL_STATE": "1"}));
+    fs::write(&gate, "").unwrap();
+
+    let (reply, user) = std::thread::scope(|scope| {
+        let start = scope.spawn(|| {
+            let mut conn = home.connect();
+            conn.hello_ext("sess-failing");
+            conn.try_request(failing.clone(), Duration::from_secs(30))
+                .expect("no reply")
+        });
+        wait_held(&gate);
+        cli.request_ok(json!({"type": "agent_park", "child_id": id}));
+        let user = open_as_parent(&home, "sess-user", &session);
+        fs::remove_file(&gate).unwrap();
+        (start.join().unwrap(), user)
+    });
+
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    let record = record_of(&home, id);
+    assert_eq!(record["driver"], "external", "{record}");
+    assert_eq!(record["claimed"], json!(true), "{record}");
+    let found = conn.request_ok(json!({"type": "hosted_lookup", "session_id": id}));
+    assert_eq!(found["hosted"]["residency"], "parked", "{found}");
+    assert_eq!(found["hosted"]["driver"], "external", "{found}");
+    let refused = conn.request(held_spawn(&home, id, &gate, json!({})));
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    assert_refused(&prompt(&mut cli, id, "hi", None), "E_FORBIDDEN");
+    drop(user);
+}
+
+/// A park and respawn while the daemon is still bringing the child up.
+#[test]
+fn input_is_not_sent_to_a_process_that_replaced_the_one_it_woke() {
+    let home = Home::new("conv-swap");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let mut cli = home.connect();
+    cli.hello_cli();
+    for (id, conversation) in [("ch_03000003", "required"), ("ch_03000004", "fresh")] {
+        let gate = home.path.join(format!("{id}.hold"));
+        if conversation == "required" {
+            fs::write(home.path.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        }
+        let spawn = held_spawn(&home, id, &gate, json!({}));
+        conn.request_ok(spawn.clone());
+        conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+        fs::write(&gate, "").unwrap();
+        let reply = std::thread::scope(|scope| {
+            let input = scope.spawn(|| {
+                ask(
+                    &home,
+                    json!({
+                        "type": "agent_input", "child_id": id, "op": "prompt",
+                        "text": "hi", "source": "parent", "conversation": conversation,
+                    }),
+                )
+            });
+            wait_held(&gate);
+            cli.request_ok(json!({"type": "agent_park", "child_id": id}));
+            conn.request_ok(held_spawn(&home, id, &home.path.join("no-gate"), json!({})));
+            input.join().unwrap()
+        });
+        fs::remove_file(&gate).unwrap();
+        assert_eq!(reply["ok"], json!(false), "{conversation}: {reply}");
+        let found = conn.request_ok(json!({"type": "hosted_lookup", "session_id": id}));
+        assert_eq!(found["hosted"]["residency"], "warm", "{found}");
+        assert_eq!(found["hosted"]["last_text"], Value::Null, "{found}");
+    }
 }

@@ -758,6 +758,10 @@ impl Hosted {
                 agent.session_file = carried_file;
                 agent
             });
+            // The process being replaced will never answer what it was sent.
+            for (_, tx) in agent.pending.drain() {
+                let _ = tx.send(json!({"success": false, "error": "process replaced"}));
+            }
             agent.parent_session = parent_session.to_string();
             agent.claimed_from = None;
             agent.run_id = run_id.to_string();
@@ -776,15 +780,17 @@ impl Hosted {
             agent.idle_since = None;
             (start_argv, generation)
         };
+        // Whatever follows an await is done to the generation started here,
+        // or not at all: the child may have been parked, claimed or started
+        // again meanwhile.
         let proc = spawn_rpc(&start_argv, &cwd, &env).await.map_err(|e| {
-            self.mark_failed(child_id, &e.to_string());
+            self.mark_failed(child_id, generation, &e.to_string());
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
         })?;
-        let pid = proc.pid;
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(agent) = g.agents.get_mut(child_id) {
-                agent.pid = pid;
+            if let Some(agent) = warm_at(&mut g, child_id, generation) {
+                agent.pid = proc.pid;
             }
         }
         self.pump(
@@ -798,48 +804,40 @@ impl Hosted {
             #[cfg(unix)]
             proc.status_read,
         );
+        let asked = Some((generation, Conversation::Unsaid));
         let state = match self
-            .rpc_ready(child_id, "get_state", "", "daemon", None, None)
+            .rpc_ready(child_id, "get_state", "", "daemon", None, asked)
             .await
         {
             Ok(v) => v,
             Err(e) => {
-                let pid = self
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .agents
-                    .get(child_id)
-                    .map(|a| a.pid)
-                    .unwrap_or(0);
-                self.mark_failed(child_id, &e.message);
-                if pid != 0 {
-                    let _ = task::signal_group(pid, task::SIGKILL);
+                if let Some(pid) = self.mark_failed(child_id, generation, &e.message) {
+                    if pid != 0 {
+                        let _ = task::signal_group(pid, task::SIGKILL);
+                    }
                 }
                 return Err(e);
             }
         };
-        if let Some(file) = state.get("sessionFile").and_then(|v| v.as_str()) {
-            let mut g = self.inner.lock().unwrap();
-            let home = g.home.clone();
-            let old = g.agents.get(child_id).and_then(|a| a.session_file.clone());
-            if let Some(old) = old {
-                g.by_file.remove(&old);
-            }
-            if let Some(agent) = g.agents.get_mut(child_id) {
-                agent.session_file = Some(file.to_string());
-                agent.persist(&home);
-            }
-            g.by_file.insert(file.to_string(), child_id.to_string());
-        }
-        if let Some(id) = state.get("sessionId").and_then(|v| v.as_str()) {
-            if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
-                agent.pi_session_id = Some(id.to_string());
-            }
-        }
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(agent) = g.agents.get_mut(child_id) {
+            let home = g.home.clone();
+            let g = &mut *g;
+            if let Some(agent) = g
+                .agents
+                .get_mut(child_id)
+                .filter(|a| a.generation == generation)
+            {
+                if let Some(file) = state.get("sessionFile").and_then(|v| v.as_str()) {
+                    if let Some(old) = agent.session_file.replace(file.to_string()) {
+                        g.by_file.remove(&old);
+                    }
+                    g.by_file.insert(file.to_string(), child_id.to_string());
+                    agent.persist(&home);
+                }
+                if let Some(id) = state.get("sessionId").and_then(|v| v.as_str()) {
+                    agent.pi_session_id = Some(id.to_string());
+                }
                 if agent.activity == "starting" {
                     let streaming = state
                         .get("isStreaming")
@@ -1330,7 +1328,7 @@ impl Hosted {
                 if agent.residency == "warm" && agent.stdin.is_some() {
                     return Ok(agent.generation);
                 }
-                if agent.residency == "parked" && agent.parent_session_claimed_externally() {
+                if agent.parent_session_claimed_externally() {
                     return Err(ProtoError::new(
                         E_FORBIDDEN,
                         format!(
@@ -1444,18 +1442,21 @@ impl Hosted {
         }
     }
 
-    fn mark_failed(&self, child_id: &str, error: &str) {
+    /// The start of `generation` failed. Nothing is marked, and `None`
+    /// returned, once the child is no longer warm on that generation;
+    /// otherwise its process id, 0 when that process has exited.
+    fn mark_failed(&self, child_id: &str, generation: u64, error: &str) -> Option<u32> {
         let mut g = self.inner.lock().unwrap();
-        if let Some(agent) = g.agents.get_mut(child_id) {
-            agent.activity = "failed".into();
-            agent.residency = "none".into();
-            agent.last_settle = Some("failed".into());
-            agent.stderr = error.to_string();
-            agent.stdin.take();
-            agent.hand_back_to_parent();
-            // Retention counts from the failure (`spawn` cleared the stamp).
-            agent.idle_since = Some(now_ms());
-        }
+        let agent = warm_at(&mut g, child_id, generation)?;
+        agent.activity = "failed".into();
+        agent.residency = "none".into();
+        agent.last_settle = Some("failed".into());
+        agent.stderr = error.to_string();
+        agent.stdin.take();
+        agent.hand_back_to_parent();
+        // Retention counts from the failure (`spawn` cleared the stamp).
+        agent.idle_since = Some(now_ms());
+        Some(agent.pid)
     }
 
     fn emit_state(&self, child_id: &str) {
@@ -1955,6 +1956,13 @@ fn evictable(a: &Agent, claims_durable: bool) -> bool {
     !a.protected_from_gc() && (claims_durable || !a.claimed)
 }
 
+/// `child_id` while it is still warm on `generation`.
+fn warm_at<'a>(g: &'a mut Inner, child_id: &str, generation: u64) -> Option<&'a mut Agent> {
+    g.agents
+        .get_mut(child_id)
+        .filter(|a| a.generation == generation && a.residency == "warm")
+}
+
 /// What a spawn must know of the daemon's control record of a child.
 struct Recorded {
     run_id: String,
@@ -2225,7 +2233,7 @@ impl Agent {
     }
 
     fn parent_session_claimed_externally(&self) -> bool {
-        self.residency == "parked" && self.driver == "external"
+        !self.claimers.is_empty() || (self.residency == "parked" && self.driver == "external")
     }
 
     fn notice(&self) -> crate::proto::HostedNotice {
@@ -2956,7 +2964,7 @@ mod tests {
             }
         }
         hosted.on_exit("ch_exit", 1, Some(0));
-        hosted.mark_failed("ch_fail", "boom");
+        hosted.mark_failed("ch_fail", 1, "boom");
         let day = 86_400_000;
         let evicted = hosted.evict_parked_for_gc(day, 10, 10, now_ms() + 2 * day);
         assert_eq!(evicted, ["ch_exit", "ch_fail"]);
@@ -2975,12 +2983,13 @@ mod tests {
             // `spawn` clears `idle_since` before it starts the process.
             let mut g = hosted.inner.lock().unwrap();
             for id in ["ch_failed", "ch_unstamped"] {
-                let a = Agent::new(id, "parent", "r1", id, "t", vec![], "/tmp".into());
+                let mut a = Agent::new(id, "parent", "r1", id, "t", vec![], "/tmp".into());
+                a.residency = "warm".into();
                 g.agents.insert(id.into(), a);
             }
             g.agents.get_mut("ch_unstamped").unwrap().activity = "idle".into();
         }
-        hosted.mark_failed("ch_failed", "spawn failed");
+        hosted.mark_failed("ch_failed", 0, "spawn failed");
         let failed_at = now_ms();
         let hour = 3_600_000;
         assert!(hosted
