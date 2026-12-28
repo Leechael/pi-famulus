@@ -88,7 +88,13 @@ export interface RunRegistry {
 export interface SubagentRegistryOptions {
   /** Shared time source. */
   clock?: Clock;
+  /** Complete, delivered runs kept in memory; the oldest beyond it leave. */
+  maxDeliveredRuns?: number;
+  /** A child left memory with its run. */
+  onEvict?: (childId: string) => void;
 }
+
+const MAX_DELIVERED_RUNS = 64;
 
 /** What a disk record says about a child this process did not run. */
 export interface PriorChild {
@@ -233,8 +239,15 @@ export class SubagentRegistry implements RunRegistry {
   private readonly runs = new Map<string, InternalRun>();
   private readonly children = new Map<string, InternalChild>();
   private readonly transitionCbs = new Set<(run: RunRecord) => void>();
+  /** Complete runs whose result the parent has, oldest delivery first. */
+  private readonly delivered = new Set<string>();
+  private readonly maxDeliveredRuns: number;
+  private readonly onEvict?: (childId: string) => void;
+
   constructor(opts: SubagentRegistryOptions = {}) {
     this.clock = opts.clock ?? realClock;
+    this.maxDeliveredRuns = opts.maxDeliveredRuns ?? MAX_DELIVERED_RUNS;
+    this.onEvict = opts.onEvict;
   }
 
   private now(): number {
@@ -320,6 +333,7 @@ export class SubagentRegistry implements RunRegistry {
     this.recomputeRunStatus(run);
     this.emit(run);
     this.runs.delete(runId);
+    this.delivered.delete(runId);
     const disposals: Array<void | Promise<void>> = [];
     for (const child of run.children) {
       this.children.delete(child.childId);
@@ -646,6 +660,8 @@ export class SubagentRegistry implements RunRegistry {
     child.queueMs = 0;
     child.queueStartedAt = child.startedAt;
     child.turn += 1;
+    // The new turn has a result to deliver.
+    const wasDelivered = this.delivered.delete(child.runId);
     try {
       await accepted;
     } catch (err) {
@@ -660,6 +676,7 @@ export class SubagentRegistry implements RunRegistry {
         child.queueMs = previous.queueMs;
         child.queueStartedAt = previous.queueStartedAt;
       }
+      if (wasDelivered) this.markDelivered(child.runId);
       throw err;
     }
     // Wired at request time, not admission: a turn that never gets a slot
@@ -673,6 +690,38 @@ export class SubagentRegistry implements RunRegistry {
       }
     }
     return { queuedBehind };
+  }
+
+  /**
+   * The run's result reached the parent, as the tool result or as its notice.
+   * Ignored while a child is unfinished.
+   */
+  markDelivered(runId: string): void {
+    const run = this.runs.get(runId);
+    if (!run || run.children.some((c) => c.status === "pending" || c.status === "running")) return;
+    this.delivered.delete(runId);
+    this.delivered.add(runId);
+    for (const oldest of this.delivered) {
+      if (this.delivered.size <= this.maxDeliveredRuns) break;
+      this.evict(oldest);
+    }
+  }
+
+  /** Forget a finished run. Its hosted processes are left to the daemon. */
+  private evict(runId: string): void {
+    const run = this.runs.get(runId);
+    this.delivered.delete(runId);
+    this.runs.delete(runId);
+    for (const child of run?.children ?? []) {
+      this.children.delete(child.childId);
+      const handle = child.handle as DisposableChildHandle | undefined;
+      try {
+        void Promise.resolve(handle?.dispose?.()).catch(() => {});
+      } catch {
+        // Releasing a finished session must not disturb the delivery.
+      }
+      this.onEvict?.(child.childId);
+    }
   }
 
   /** Current generation's result promise for a child (post-resume aware). */

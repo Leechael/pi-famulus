@@ -1,6 +1,6 @@
 /** Reading children back from their disk records, without starting anything. */
 import { isAgentStatusActive, type AgentChildRecord } from "./agent-records";
-import type { PriorChild } from "./registry";
+import type { PriorChild, RunRecord } from "./registry";
 import type { ChildResult } from "./types";
 
 export function priorChildOf(rec: AgentChildRecord): PriorChild {
@@ -25,5 +25,47 @@ export function priorChildOf(rec: AgentChildRecord): PriorChild {
       cacheRead: rec.tokens_cache_read ?? 0,
       cacheWrite: rec.tokens_cache_write ?? 0,
     },
+  };
+}
+
+/** The run holding `ids.runId`, or else the child named `ids.childId` (the newest of a name). */
+export function storedRunOf(
+  records: readonly AgentChildRecord[],
+  ids: { runId?: string; childId?: string },
+): RunRecord | undefined {
+  const named = ids.childId === undefined
+    ? undefined
+    : records.find((r) => r.child_id === ids.childId)
+      ?? records.filter((r) => r.name === ids.childId).sort((a, b) => b.started_at - a.started_at)[0];
+  const runId = ids.runId ?? named?.run_id;
+  const run = records.filter((r) => r.run_id === runId).sort((a, b) => a.started_at - b.started_at);
+  if (run.length === 0) return undefined;
+  const statuses = run.map((r) => r.status);
+  return {
+    runId: run[0].run_id,
+    // Records do not say whether it was a chain.
+    kind: "tasks",
+    status: statuses.some(isAgentStatusActive) ? "running"
+      : statuses.every((s) => s === "completed") ? "completed"
+      : statuses.every((s) => s === "failed") ? "failed"
+      : statuses.every((s) => s === "interrupted") ? "interrupted"
+      : "partial",
+    createdAt: run[0].started_at,
+    children: run.map((r) => {
+      const prior = priorChildOf(r);
+      return {
+        childId: r.child_id,
+        name: r.name,
+        agent: r.agent,
+        status: r.status,
+        startedAt: r.started_at,
+        turn: prior.turn,
+        ...(r.model !== undefined ? { model: r.model } : {}),
+        ...(r.prompt_head !== undefined ? { prompt: r.prompt_head } : {}),
+        ...(prior.endedAt !== undefined ? { endedAt: prior.endedAt } : {}),
+        result: prior.result,
+        tokenUsage: prior.tokenUsage,
+      };
+    }),
   };
 }

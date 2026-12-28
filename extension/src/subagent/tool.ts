@@ -144,6 +144,8 @@ export interface SubagentToolDeps {
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
   /** Receives the sender of a run's completion notice, for a run taken over after a restart. */
   registerRunReport?: (report: (runId: string) => void) => void;
+  /** A run as its disk records have it, for one no longer in memory. Starts nothing. */
+  recordedRun?: (ids: { runId?: string; childId?: string }) => RunRecord | undefined;
   /** Persist that a subagent-done wake still needs to reach the session file. */
   onTerminalWake?: (run: RunRecord) => void;
   /** Operator path when in-process inject retries are exhausted. */
@@ -342,6 +344,8 @@ export function createSubagentTool(
       const center = deps.getNotifyCenter();
       center?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
       runDoneSent.set(runId, terminalKey);
+      if (center) registry.markDelivered(runId);
+      for (const id of runDoneSent.keys()) if (!registry.get(id)) runDoneSent.delete(id);
       clearWakeRetry(attemptKey);
       wakeAttempts.delete(attemptKey);
     } catch (err) {
@@ -538,6 +542,7 @@ export function createSubagentTool(
       deliveredSync = true;
       settleSync();
       const record = registry.get(run.runId);
+      registry.markDelivered(run.runId);
       const text = record
         ? formatRunResults(record)
         : `Run ${run.runId} finished but its record is gone.`;
@@ -656,15 +661,20 @@ export function createSubagentTool(
     }
 
     let record = params.run_id
-      ? requireRun(registry, params.run_id)
+      ? registry.get(params.run_id)
       : params.child_id
         ? resolveRunByChild(registry, params.child_id)
         : undefined;
-    if (params.child_id && !params.run_id && deps.recoverChild &&
-      (action === "resume" || action === "steer" || action === "status" || action === "get") &&
-      (!record || !registry.findChild(record.runId, params.child_id))) {
-      record =
-        await deps.recoverChild(params.child_id);
+    const ids = { runId: params.run_id, childId: params.child_id };
+    // A run that left memory is read from disk; a query starts no process.
+    if (!record && (action === "get" || action === "status")) record = deps.recordedRun?.(ids);
+    if (params.child_id && deps.recoverChild && (action === "resume" || action === "steer")) {
+      // With a run_id, recover only a child that the run's records name.
+      const childId = params.run_id
+        ? record ? undefined : deps.recordedRun?.(ids)?.children
+          .find((c) => c.childId === params.child_id || c.name === params.child_id)?.childId
+        : !record || !registry.findChild(record.runId, params.child_id) ? params.child_id : undefined;
+      if (childId !== undefined) record = await deps.recoverChild(childId);
     }
     if (!record) {
       if (params.child_id && !params.run_id) {

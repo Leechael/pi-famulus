@@ -72,6 +72,7 @@ import { isHostedChildProcess, registerChildMode } from "./child-mode";
 import { openAttachView, registerAttachCommand } from "./tui/attach-command";
 import { createAdopter, type Adopter } from "./subagent/adopt";
 import { SubagentRegistry } from "./subagent/registry";
+import { priorChildOf, storedRunOf } from "./subagent/stored-run";
 import { createRecordTrimmer } from "./subagent/record-trim";
 import { removeSessionOwner, writeSessionOwner } from "./subagent/session-owner";
 import { InProcessRunner } from "./subagent/runner";
@@ -983,6 +984,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   });
   registerReplyCommand(pi, comms);
   let reportRun: (runId: string) => void = () => {};
+  const sessionRecords = () => {
+    const sid = ctx?.sessionManager.getSessionId();
+    return sid && !oneShot ? loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true }) : [];
+  };
   const resolveChildAgent = (name: string | undefined) =>
     resolveAgentDef(agentLoader ? agentLoader.reload().definitions : [], name); // builtins-only fallback
   const subagentTool = createSubagentTool({
@@ -1031,6 +1036,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     registerRunReport: (report) => {
       reportRun = report;
     },
+    recordedRun: (ids) => storedRunOf(sessionRecords(), ids),
     resolveAgent: resolveChildAgent,
     recoverChild: async (childId) => {
       const registry = subagentRegistry;
@@ -1054,6 +1060,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         workKind,
         startedAt: rec.started_at,
         prompt: rec.prompt_head,
+        prior: priorChildOf(rec),
       });
       await registry.attachChild({
         childId: rec.child_id,
@@ -1065,6 +1072,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         depth: 1,
         ...(workKind ? { workKind } : {}),
       });
+      // Nothing to deliver until a new turn.
+      registry.markDelivered(rec.run_id);
       return registry.get(rec.run_id);
     },
     listModels: () => {
@@ -1511,6 +1520,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     // resolves models/cwd lazily from ctx.
     const registry = new SubagentRegistry({
       clock,
+      // A one-shot run exists only in memory: nothing could answer for it later.
+      ...(oneShot ? { maxDeliveredRuns: Infinity } : {}),
+      onEvict: (childId) => {
+        previousAgentStatus.delete(childId);
+        transcripts.forget(childId);
+      },
     });
     // M5: agent definitions, reloaded lazily (mtime-cached) per subagent call.
     agentLoader = createAgentLoader({

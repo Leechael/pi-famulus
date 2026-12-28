@@ -65,6 +65,12 @@ export class TranscriptWriter {
     return path;
   }
 
+  /** The child left memory; a later session of it starts counting afresh. */
+  forget(childId: string): void {
+    this.written.delete(childId);
+    this.toolCalls.delete(childId);
+  }
+
   toolCallCount(childId: string): number {
     return this.toolCalls.get(childId) ?? 0;
   }
