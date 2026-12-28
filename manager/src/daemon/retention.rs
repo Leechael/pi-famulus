@@ -767,6 +767,15 @@ mod tests {
     }
 
     #[test]
+    fn recent_activity_deep_in_the_directory_keeps_a_session() {
+        let fx = Fixture::new("activity");
+        fx.session("s", 25 * HOUR);
+        std::fs::write(fx.dir("s").join("tasks/sh_1.output"), "more").unwrap();
+        fx.sweep();
+        assert_eq!(fx.sessions(), ["s"]);
+    }
+
+    #[test]
     fn a_session_connected_or_with_work_is_never_removed() {
         let fx = Fixture::new("in-use");
         for sid in ["connected", "running", "child", "gone"] {
