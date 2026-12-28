@@ -37,9 +37,9 @@ describe("daemon dies while a hosted child runs", () => {
       ext.manager.rpc(childId, { type: "agent_start" });
       let aborting = false;
       const input = ext.manager.agentInput.bind(ext.manager);
-      ext.manager.agentInput = async (id, op, text, source) => {
+      ext.manager.agentInput = async (id, op, text, source, conversation) => {
         if (op === "abort") { aborting = true; await gate; }
-        return input(id, op, text, source);
+        return input(id, op, text, source, conversation);
       };
       ext.manager.fireReconnect();
       await until(() => aborting, "the old generation's blocked abort");

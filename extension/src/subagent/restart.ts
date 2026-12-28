@@ -3,13 +3,13 @@
  * re-creating it first when it has no live session.
  */
 import type { RunRecord, SubagentRegistry } from "./registry";
-import { ConversationGoneError, type RevivalPlan } from "./types";
+import { ConversationGoneError, type ComposedPrompt, type Conversation, type RevivalPlan } from "./types";
 import { resumePrompt, type ResumeSources } from "./unstarted";
 
 export interface RestartDeps extends Omit<ResumeSources, "heldTask"> {
   registry: SubagentRegistry;
   planRevival?: (childId: string) => Promise<RevivalPlan | undefined>;
-  recoverChild?: (childId: string, plan?: RevivalPlan) => Promise<unknown>;
+  recoverChild?: (childId: string, plan?: RevivalPlan, conversation?: Conversation) => Promise<unknown>;
 }
 
 /**
@@ -22,7 +22,7 @@ export async function reviveChild(
   run: RunRecord,
   childId: string,
   message: string,
-): Promise<{ prompt?: string; restarted: boolean }> {
+): Promise<{ prompt?: ComposedPrompt; restarted: boolean }> {
   const child = run.children.find((c) => c.childId === childId)!;
   // Held and waiting for a slot: it has a turn coming.
   const queued = child.status === "pending" && registry.get(run.runId)?.children.some((c) => c.childId === childId);
@@ -35,7 +35,7 @@ export async function reviveChild(
   const prompt = restarted || ended
     ? resumePrompt({ resolveAgent, heldTask: (id) => registry.taskOf(id) }, child, message, plan)
     : undefined;
-  if (restarted) await recoverChild?.(childId, plan);
+  if (restarted) await recoverChild?.(childId, plan, prompt?.conversation);
   else if (plan) registry.carryRevival(childId, plan);
   return { prompt, restarted };
 }

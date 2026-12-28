@@ -12,6 +12,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { requireHermetic } from "../setup/require-hermetic";
+import type { Conversation } from "../../src/subagent/types";
 
 // Loading this file without the sandbox must fail before any test runs.
 requireHermetic();
@@ -43,6 +44,7 @@ export interface SpawnCall {
   cwd: string;
   env: RecordedEnv;
   sessionFile?: string;
+  conversation: Conversation;
 }
 
 /** What the extension passes to agentSpawn, before the fake records it. */
@@ -53,6 +55,7 @@ export interface InputCall {
   op: string;
   text: string;
   source: string;
+  conversation: Conversation;
 }
 
 export interface UiResponseCall {
@@ -287,6 +290,7 @@ export class FakeHostedManager {
 
   async agentSpawn(input: SpawnInput): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
+    requireConversation(input.conversation);
     // In place, so that a spy's mock.calls, which holds this object, is covered too.
     const call: SpawnCall = Object.assign(input, { env: new RecordedEnv(input.env) });
     this.spawns.push(call);
@@ -297,9 +301,10 @@ export class FakeHostedManager {
     return { child_id: input.childId, residency, activity, session_id: input.childId };
   }
 
-  async agentInput(childId: string, op: string, text: string, source = "parent"): Promise<Record<string, unknown>> {
+  async agentInput(childId: string, op: string, text: string, source: string, conversation: Conversation): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
-    this.inputs.push({ childId, op, text, source });
+    requireConversation(conversation);
+    this.inputs.push({ childId, op, text, source, conversation });
     return {};
   }
 
@@ -322,6 +327,11 @@ export class FakeHostedManager {
   }
 
   async agentCache(): Promise<void> {}
+}
+
+/** This extension states on every spawn and input what it assumes of the child. */
+function requireConversation(value: unknown): void {
+  if (value !== "required" && value !== "fresh") throw new Error(`a request without a conversation value: ${String(value)}`);
 }
 
 /** What a launched pi leaves in `--session-dir`, so that a later resume finds it. */

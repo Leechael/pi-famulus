@@ -40,18 +40,20 @@
  */
 import { realClock, TimerScope, type Clock, type ClockTimer } from "../clock";
 import type { OverrunTick } from "./overrun";
-import type {
-  ChildHandle,
-  ChildResult,
-  ChildRunRequest,
-  ChildRunner,
-  ChildSessionAdapter,
-  ChildSessionEvent,
-  ChildStatus,
-  ChildWallUsage,
-  CreateSessionFn,
-  DisposableChildHandle,
-  RevivalPlan,
+import {
+  type ChildHandle,
+  type ChildResult,
+  type ChildRunRequest,
+  type ChildRunner,
+  type ChildSessionAdapter,
+  type ChildSessionEvent,
+  type ChildStatus,
+  type ChildWallUsage,
+  type CreateSessionFn,
+  type DisposableChildHandle,
+  type RevivalPlan,
+  composed,
+  type ComposedPrompt,
 } from "./types";
 
 /** Inactivity abort. Paused while a tool is executing or a need_decision is pending. */
@@ -376,7 +378,7 @@ class InProcessChildHandle implements DisposableChildHandle {
 
   /** Launch generation 1. Resolves once the prompt is issued (not completed). */
   async launch(): Promise<void> {
-    await this.beginGeneration(this.req.prompt, true);
+    await this.beginGeneration({ text: this.req.prompt, conversation: this.req.conversation ?? "required" }, true);
   }
 
   /**
@@ -533,7 +535,7 @@ class InProcessChildHandle implements DisposableChildHandle {
    * waits for a slot. Until admission the child is "pending" (queued).
    * Failures after acceptance settle the new turn instead of rejecting.
    */
-  async resume(message: string, opts: { timeoutMs?: number } = {}): Promise<void> {
+  async resume(message: string | ComposedPrompt, opts: { timeoutMs?: number } = {}): Promise<void> {
     if (this.status_ === "running" || this.status_ === "pending") {
       throw new Error(
         `subagent ${this.req.childId} is still ${this.status_}; use steer for a running subagent`,
@@ -566,7 +568,7 @@ class InProcessChildHandle implements DisposableChildHandle {
     });
     const pendingAbort = this.abortPromise;
     this.abortPromise = null;
-    void this.startResumedTurn(gen, message, pendingAbort).catch((err) => {
+    void this.startResumedTurn(gen, composed(message), pendingAbort).catch((err) => {
       this.settle(gen, {
         status: "failed",
         text: this.partialText(),
@@ -582,7 +584,7 @@ class InProcessChildHandle implements DisposableChildHandle {
    * then admission and prompt. Bounded: a hung abort means the session is
    * dead, and the turn settles failed.
    */
-  private async startResumedTurn(gen: number, message: string, pendingAbort: Promise<void> | null): Promise<void> {
+  private async startResumedTurn(gen: number, message: ComposedPrompt, pendingAbort: Promise<void> | null): Promise<void> {
     if (pendingAbort) {
       this.otherStartedAt = this.now();
       const idle = await this.awaitAbortBounded(pendingAbort);
@@ -668,7 +670,7 @@ class InProcessChildHandle implements DisposableChildHandle {
    * so admission is not re-run and the slot is not double-counted.
    */
   private async beginGeneration(
-    prompt: string,
+    prompt: ComposedPrompt,
     first: boolean,
     reuseSlot = false,
     resumedGen?: number,
@@ -800,10 +802,10 @@ class InProcessChildHandle implements DisposableChildHandle {
     // Tell the child which model it is — otherwise only the parent/fleet knows.
     const prompted =
       first && session.resolvedModel
-        ? `You are running as model ${session.resolvedModel}.\n\n${prompt}`
-        : prompt;
+        ? `You are running as model ${session.resolvedModel}.\n\n${prompt.text}`
+        : prompt.text;
     // Floating: prompt() resolves when the whole run settles (pi semantics).
-    session.prompt(prompted).then(
+    session.prompt(prompted, prompt.conversation).then(
       () => {
         void this.finishGeneration(gen);
       },
@@ -1294,7 +1296,8 @@ class InProcessChildHandle implements DisposableChildHandle {
       return;
     }
     if (this.settledFlag || this.disposed || gen !== this.generation) return;
-    await this.beginGeneration(stallRetryPrompt(this.stallMs), false, true);
+    // The stalled process was given the task already: never a fresh start.
+    await this.beginGeneration(composed(stallRetryPrompt(this.stallMs)), false, true);
   }
 
   /**

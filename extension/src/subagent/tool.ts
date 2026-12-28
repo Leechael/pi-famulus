@@ -30,7 +30,7 @@ import type { RunRecord, SubagentRegistry } from "./registry";
 import { resolveTarget } from "./resolve";
 import { reviveChild } from "./restart";
 import { buildPrompt } from "./unstarted";
-import { type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest, type RevivalPlan } from "./types";
+import { type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest, type RevivalPlan, type ComposedPrompt, type Conversation } from "./types";
 
 
 /** Overall result text cap (§4.6: truncateTail 512 lines / 48KB). */
@@ -141,7 +141,7 @@ export interface SubagentToolDeps {
   /** Receives the sender of a run's completion report, for a run adopted after a restart. */
   registerRunReport?: (report: (runId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
-  recoverChild?: (childId: string, plan?: RevivalPlan) => Promise<RunRecord | undefined>;
+  recoverChild?: (childId: string, plan?: RevivalPlan, conversation?: Conversation) => Promise<RunRecord | undefined>;
   /** Set for a child that never had a conversation; no side effects. */
   planRevival?: (childId: string) => Promise<RevivalPlan | undefined>;
   /** The disk records' view of this session's runs; no side effects. */
@@ -449,6 +449,8 @@ export function createSubagentTool(
       name: resolved[ordinal].name,
       prompt: buildPrompt(resolved[ordinal].agent, prompt),
       taskPrompt: prompt,
+      // The text is the task and the child is new.
+      conversation: "fresh",
       agent: resolved[ordinal].agent,
       model: params.model,
       timeoutMs,
@@ -642,7 +644,7 @@ export function createSubagentTool(
     let record = found.run;
     const named = found.childId;
 
-    let prompt: string | undefined;
+    let prompt: ComposedPrompt | undefined;
 
     // Only an action that needs a live child may start one, and only that one.
     if (action === "resume" || action === "steer") {

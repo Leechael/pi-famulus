@@ -9,6 +9,7 @@
  *   re-hello after reconnect. If all attempts fail the client is marked unavailable
  *   and callers are expected to degrade (bash falls back to local execution).
  */
+import type { Conversation } from "./subagent/types";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -705,6 +706,7 @@ export class ManagerClient {
     env: Record<string, string>;
     /** The file `argv` opens with `--session`; the daemon cannot see past a wrapper's `--`. */
     sessionFile?: string;
+    conversation: Conversation;
   }): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     return this.request({
@@ -716,10 +718,11 @@ export class ManagerClient {
       cwd: input.cwd,
       env: input.env,
       ...(input.sessionFile ? { session_file: input.sessionFile } : {}),
+      conversation: input.conversation,
     }, 20_000);
   }
 
-  async agentInput(childId: string, op: string, text: string, source = "parent", since?: string): Promise<Record<string, unknown>> {
+  async agentInput(childId: string, op: string, text: string, source: string, conversation: Conversation, since?: string): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     return this.request({
       type: "agent_input",
@@ -727,6 +730,7 @@ export class ManagerClient {
       op,
       text,
       source,
+      conversation,
       ...(since ? { since } : {}),
     }, 20_000);
   }

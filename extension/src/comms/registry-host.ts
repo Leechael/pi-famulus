@@ -7,6 +7,7 @@
  */
 import { namesChild } from "../subagent/agent-records";
 import type { SubagentRegistry } from "../subagent/registry";
+import type { ComposedPrompt } from "../subagent/types";
 import { FAMULUS_WAKE_CUSTOM_TYPE } from "../wake";
 
 import type { ChildHandle, ChildStatus, CommsHost } from "./types";
@@ -23,7 +24,7 @@ export interface RegistryHostDeps {
    * Readies a finished child for `message`, re-creating it if it has no live
    * session, and returns what it must receive; throws to refuse.
    */
-  revive?: (childId: string, message: string) => Promise<string>;
+  revive?: (childId: string, message: string) => Promise<ComposedPrompt | string>;
   /** Every child this session's records hold. Read-only. */
   recordedChildren?: () => ListedChild[];
 }

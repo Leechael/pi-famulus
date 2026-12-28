@@ -29,6 +29,7 @@ import type {
   ChildStatus,
   ChildTokenUsage,
   ChildWallUsage,
+  ComposedPrompt,
   DisposableChildHandle,
   RevivalPlan,
 } from "./types";
@@ -681,7 +682,7 @@ export class SubagentRegistry implements RunRegistry {
    */
   async resumeChild(
     childId: string,
-    message: string,
+    message: string | ComposedPrompt,
     opts: { timeoutMs?: number } = {},
   ): Promise<{ queuedBehind: number | null }> {
     const child = this.children.get(childId);

@@ -35,9 +35,9 @@ async function evictedChild(sessionId: string) {
 
   let known = false;
   const input = ext.manager.agentInput.bind(ext.manager);
-  vi.spyOn(ext.manager, "agentInput").mockImplementation(async (id, op, text, source) => {
+  vi.spyOn(ext.manager, "agentInput").mockImplementation(async (id, op, text, source, conversation) => {
     if (!known) throw new ManagerError("E_NOT_FOUND", "unknown child");
-    return input(id, op, text, source);
+    return input(id, op, text, source, conversation);
   });
   const realSpawn = ext.manager.agentSpawn.bind(ext.manager);
   const spawn = vi.spyOn(ext.manager, "agentSpawn").mockImplementation(async (call) => {

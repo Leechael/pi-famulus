@@ -372,7 +372,10 @@ describe("a session file with nothing in it", () => {
       dropSessionFiles(childId);
       mkdirSync(join(file, "entry"), { recursive: true });
       ext = await restart(ext, sid);
-      await expectGone(ext, sid, childId);
+      // Not opened as the session, and not proof that there is none either.
+      await expect(ext.run({ action: "resume", child_id: childId, message: "more" })).rejects.toThrow(/cannot be told from .*it is not a file/);
+      expect(ext.manager.spawns).toEqual([]);
+      expect(recordOf(sid, childId).conversation_gone).toBeUndefined();
     } finally {
       await ext.shutdown();
     }

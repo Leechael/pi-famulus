@@ -89,6 +89,29 @@ export interface ChildRunRequest {
    * never a new one. `sessionFile` is the last one it was known to use.
    */
   resume?: { sessionFile?: string; plan?: RevivalPlan };
+  /** What `prompt` assumes, set by whoever composed it; absent is `required`. */
+  conversation?: Conversation;
+}
+
+/**
+ * What a text sent to a hosted child assumes, stated on every `agent_spawn` and
+ * `agent_input`. `required`: the child's conversation exists. `fresh`: the text
+ * carries the child's whole task and the child has no conversation yet. The
+ * daemon refuses a request that assumes wrongly and delivers nothing.
+ */
+export type Conversation = "required" | "fresh";
+
+/**
+ * A text for a child and what it assumes, decided by whatever composed the
+ * text. A bare string is a message alone: `required`.
+ */
+export interface ComposedPrompt {
+  text: string;
+  conversation: Conversation;
+}
+
+export function composed(message: string | ComposedPrompt): ComposedPrompt {
+  return typeof message === "string" ? { text: message, conversation: "required" } : message;
 }
 
 /**
@@ -103,6 +126,8 @@ export interface RevivalPlan {
   warm?: Record<string, unknown>;
   /** The child's recorded task, when the record holds all of it. */
   task?: string;
+  /** No file was found and that does not prove there is none. */
+  unproven?: Error;
 }
 
 /**
@@ -166,7 +191,7 @@ export interface ChildHandle {
   /** False when no session is behind this handle; absent means there is one. */
   hasSession?(): boolean;
   /** terminal -> continue running; opts.timeoutMs is the new turn's soft budget (default: spawn budget). */
-  resume(message: string, opts?: { timeoutMs?: number }): Promise<void>;
+  resume(message: string | ComposedPrompt, opts?: { timeoutMs?: number }): Promise<void>;
   /** Hold the next turn to the plan its prompt was composed from. */
   carryRevival?(plan: RevivalPlan): void;
   /**
@@ -210,7 +235,8 @@ export interface ChildSessionAdapter {
   readonly resolvedModel?: string;
   /** Effective thinking level passed to createAgentSession, after model fallbacks. */
   readonly effectiveThinkingLevel?: string;
-  prompt(text: string): Promise<void>;
+  /** `conversation` is what `text` assumes of the child; absent is `required`. */
+  prompt(text: string, conversation?: Conversation): Promise<void>;
   /** Any re-creation up to the next prompt's delivery follows `plan`. */
   carryRevival?(plan: RevivalPlan): void;
   steer(text: string): Promise<void>;

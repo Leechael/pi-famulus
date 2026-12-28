@@ -4,6 +4,7 @@
  * copy of the extension in the same process (installed package plus `-e`)
  * returns immediately.
  */
+import { composed } from "./subagent/types";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { CHILD_BEHAVIOR_GUIDELINES, registerBehaviorGuidelines } from "./behavior-guidelines";
@@ -90,10 +91,11 @@ export function registerChildMode(pi: ExtensionAPI): void {
   const handleFor = (peer: Peer): ChildHandle => ({
     childId: peer.childId,
     result: Promise.resolve({ status: "completed", text: "", durationMs: 0 }),
-    steer: async (message: string) => { await client?.agentInput(peer.childId, "prompt_steer", message, childId); },
-    followUp: async (message: string) => { await client?.agentInput(peer.childId, "prompt_follow", message, childId); },
-    resume: async (message: string) => { await client?.agentInput(peer.childId, "prompt", message, childId); },
-    interrupt: async () => { await client?.agentInput(peer.childId, "abort", "", childId); },
+    steer: async (message: string) => { await client?.agentInput(peer.childId, "prompt_steer", message, childId, "required"); },
+    followUp: async (message: string) => { await client?.agentInput(peer.childId, "prompt_follow", message, childId, "required"); },
+    // A sibling's message never carries a task.
+    resume: async (message) => { await client?.agentInput(peer.childId, "prompt", composed(message).text, childId, "required"); },
+    interrupt: async () => { await client?.agentInput(peer.childId, "abort", "", childId, "required"); },
     status: () => peerStatus(peer),
     lastEventAt: () => Date.now(),
   });
@@ -135,7 +137,7 @@ export function registerChildMode(pi: ExtensionAPI): void {
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
       try {
-        await client.agentInput(id, "prompt", message, childId);
+        await client.agentInput(id, "prompt", message, childId, "required");
       } catch (err) {
         await client.releaseAgent(id).catch(() => {});
         throw err;

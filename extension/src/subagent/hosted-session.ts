@@ -13,6 +13,7 @@ import { resolveChildModel, type PiRuntimeDeps } from "./pi-runtime";
 import {
   ConversationGoneError,
   type ChildRunRequest,
+  type Conversation,
   ChildSessionAdapter,
   ChildSessionEvent,
   ChildTokenUsage,
@@ -52,8 +53,8 @@ type InputOp = "prompt" | "prompt_steer" | "prompt_follow";
 interface Recreation {
   lastFile?: string;
   plan?: RevivalPlan;
-  /** The text to deliver includes the child's task, so a blank child may take it. */
-  carriesTask: boolean;
+  /** What the text to deliver assumes; only `fresh` may go to a blank child. */
+  conversation: Conversation;
   /** Set when the child was launched anew. */
   fresh?: boolean;
 }
@@ -85,13 +86,19 @@ interface ActiveTurn {
   joinedRun: boolean;
 }
 
-function sessionFileIn(dir: string, childId: string, accept: (file: string) => boolean = () => true): string | undefined {
+/** Collects what stops a look from proving that there is no session file. */
+type Unproven = (path: string, why: string, cause?: unknown) => void;
+
+const isNotFound = (err: unknown): boolean => (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+
+function sessionFileIn(dir: string, childId: string, accept: (file: string) => boolean = () => true, unproven?: Unproven): string | undefined {
   try {
     // pi names it `<timestamp>_<sessionId>.jsonl`; the newest wins.
     const names = readdirSync(dir).filter((file) => file.endsWith(`_${childId}.jsonl`)).sort().reverse();
     const name = names.find((file) => accept(join(dir, file)));
     return name === undefined ? undefined : join(dir, name);
-  } catch {
+  } catch (err) {
+    if (!isNotFound(err)) unproven?.(dir, "it cannot be listed", err);
     return undefined;
   }
 }
@@ -156,9 +163,16 @@ function realCwd(cwd: string): string {
 }
 
 /** The cwd pi recorded in a session file's header line. */
-function sessionCwdOf(file: string): string | undefined {
+function sessionCwdOf(file: string, unproven: Unproven): string | undefined {
+  let text: string;
   try {
-    const header = JSON.parse(readFileSync(file, "utf8").split("\n", 1)[0]!) as { cwd?: unknown };
+    text = readFileSync(file, "utf8");
+  } catch (err) {
+    if (!isNotFound(err)) unproven(file, "it cannot be read", err);
+    return undefined;
+  }
+  try {
+    const header = JSON.parse(text.split("\n", 1)[0]!) as { cwd?: unknown };
     return typeof header.cwd === "string" ? header.cwd : undefined;
   } catch {
     return undefined;
@@ -174,38 +188,59 @@ export function childSessionExists(home: string, childId: string, lookup: Sessio
     .some((dir) => sessionFileIn(dir, childId) !== undefined);
 }
 
-/** pi re-initialises an empty file, so it holds no conversation. */
-function hasContent(path: string): boolean {
+/**
+ * Whether `path` holds a conversation. pi re-initialises an empty file, so that
+ * and a missing one hold none. Anything else that is not a readable size proves
+ * neither, and is reported to `unproven`.
+ */
+function hasContent(path: string, unproven: Unproven): boolean {
   try {
     const stat = statSync(path);
-    return stat.isFile() && stat.size > 0;
-  } catch {
-    return false;
+    if (stat.isFile()) return stat.size > 0;
+    unproven(path, "it is not a file");
+  } catch (err) {
+    if (!isNotFound(err)) unproven(path, "it cannot be read", err);
   }
+  return false;
 }
 
 /**
  * The file an existing child reopens: archive first, then where it was before.
  * A known file name is the only one accepted; without it the id has to be
- * found among this cwd's sessions.
+ * found among this cwd's sessions. `unproven` is set when none was found and
+ * some place could not be ruled out.
  */
-function resumeFile(home: string, childId: string, known: string | undefined, lookup: SessionLookup): string | undefined {
+function resumeFile(home: string, childId: string, known: string | undefined, lookup: SessionLookup): { file?: string; unproven?: Error } {
   const dirs: SessionDir[] = [{ dir: archiveDir(home), ownCwd: false }, ...legacySessionDirs(lookup)];
-  if (known) {
-    const name = basename(known);
-    return [join(dirs[0]!.dir, name), known, ...dirs.slice(1).map((entry) => join(entry.dir, name))].find(hasContent);
-  }
-  const cwd = realCwd(lookup.cwd);
-  for (const { dir, ownCwd } of dirs) {
-    const found = sessionFileIn(dir, childId, (file) => {
-      if (!hasContent(file)) return false;
-      if (ownCwd) return true;
-      const recorded = sessionCwdOf(file);
-      return recorded !== undefined && realCwd(recorded) === cwd;
-    });
-    if (found) return found;
-  }
-  return undefined;
+  let failure: Error | undefined;
+  const unproven: Unproven = (path, why, cause) => {
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+    failure ??= new Error(
+      `subagent ${childId} was not started: whether it has a conversation cannot be told from ${path}: ${why}${code ? ` (${code})` : ""}`,
+      { cause },
+    );
+  };
+  const search = (): string | undefined => {
+    if (known) {
+      const name = basename(known);
+      return [join(dirs[0]!.dir, name), known, ...dirs.slice(1).map((entry) => join(entry.dir, name))]
+        .find((path) => hasContent(path, unproven));
+    }
+    const cwd = realCwd(lookup.cwd);
+    for (const { dir, ownCwd } of dirs) {
+      const found = sessionFileIn(dir, childId, (file) => {
+        if (!hasContent(file, unproven)) return false;
+        if (ownCwd) return true;
+        const recorded = sessionCwdOf(file, unproven);
+        return recorded !== undefined && realCwd(recorded) === cwd;
+      }, unproven);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const file = search();
+  if (file !== undefined) return { file };
+  return failure ? { unproven: failure } : {};
 }
 
 /**
@@ -224,8 +259,9 @@ export async function planRevival(
   const hosted = (connected ? await client!.hostedLookup({ sessionId: childId }).catch(() => null) : null) ?? null;
   if (hosted?.had_turn === true) record.noteConversation?.(childId);
   const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile;
-  const file = resumeFile(home, childId, known, lookup);
+  const { file, unproven } = resumeFile(home, childId, known, lookup);
   return {
+    ...(unproven ? { unproven } : {}),
     hadTurn: hosted?.had_turn === true || (record.hadConversation?.(childId) ?? true),
     file,
     ...(file === undefined && hosted?.residency === "warm" ? { warm: hosted } : {}),
@@ -291,6 +327,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     // its prompt file along with it.
     // `again` is set when the daemon no longer knows a child of this session.
     const spawn = async (again?: Recreation): Promise<Record<string, unknown>> => {
+      const intent: Conversation = again ? again.conversation : req.conversation ?? "required";
       let session = ["--session-dir", sessionDir, "--session-id", req.childId];
       let sessionFile: string | undefined;
       if (exists) {
@@ -300,7 +337,10 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
         );
         const refuse = (reason: string) => new Error(`subagent ${req.childId} was not started: ${reason}`);
         if (plan.file) {
-          if (!hasContent(plan.file)) throw refuse(`its session file ${plan.file} is gone or empty`);
+          let cannot = "is gone or empty";
+          if (!hasContent(plan.file, (_path, why) => { cannot = `cannot be opened: ${why}`; })) {
+            throw refuse(`its session file ${plan.file} ${cannot}`);
+          }
           session = ["--session", plan.file];
           sessionFile = plan.file;
         } else if (plan.warm) {
@@ -308,11 +348,14 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
           // A process the daemon still runs needs watching, not starting.
           await client.agentWatch(req.childId);
           return plan.warm;
+        } else if (plan.unproven) {
+          // Neither gone nor new until the file can be looked at.
+          throw plan.unproven;
         } else if (plan.hadTurn || (deps.hadConversation?.(req.childId) ?? true)) {
           // pi creates the file only once a conversation starts, so a child
           // that never answered keeps the launch arguments.
           throw new ConversationGoneError(req.childId);
-        } else if (!(again ? again.carriesTask : carried)) {
+        } else if (intent !== "fresh") {
           throw new NoConversationError(req.childId);
         } else if (again) {
           again.fresh = true;
@@ -329,8 +372,10 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
         sessionFile,
         cwd,
         env,
+        // A spawn that names a file reopens it, whatever the text assumes.
+        conversation: sessionFile === undefined ? intent : "required",
       }).catch((err: unknown) => {
-        const reason = err instanceof Error ? err.message : String(err);
+        const reason = refusal(err) ?? (err instanceof Error ? err.message : String(err));
         throw new Error(`subagent ${req.childId} was not started: ${reason}`, { cause: err });
       });
       exists = true;
@@ -347,12 +392,21 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
       hadTurn: spawned.had_turn === true,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
-      launch: req.resume === undefined,
       onConversation: () => deps.noteConversation?.(req.childId) ?? true,
     });
     if (req.resume?.plan) session.carryRevival(req.resume.plan);
     return session;
   };
+}
+
+/** What the daemon's refusal of a request's `conversation` means; it delivered nothing. */
+function refusal(err: unknown): string | undefined {
+  const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+  const why =
+    code === "E_NO_SESSION" ? "the daemon holds no conversation of it to continue"
+    : code === "E_SESSION_EXISTS" ? "it already has a conversation, so its task was not sent again"
+    : undefined;
+  return why && `nothing was delivered because ${why} (${String(message)}). Resume it to try again from its current state.`;
 }
 
 function isUnknownChild(err: unknown): boolean {
@@ -386,18 +440,15 @@ class HostedRpcSession implements ChildSessionAdapter {
   /** Counts hosting reports, so a slow reply cannot overwrite a newer one. */
   private stateReports = 0;
   private recreating: Promise<boolean> | null = null;
-  /** The next prompt is a launch or a revival, composed to suit a blank child. */
-  private unsentTask: boolean;
   private revival: RevivalPlan | undefined;
 
   constructor(
     private readonly client: ManagerClient,
     private readonly childId: string,
     private readonly spawn: (again: Recreation) => Promise<Record<string, unknown>>,
-    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; hadTurn: boolean; launch: boolean; onConversation: () => boolean },
+    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; hadTurn: boolean; onConversation: () => boolean },
   ) {
     this.onConversation = init.onConversation;
-    this.unsentTask = init.launch;
     this.warning = init.warning;
     this.resolvedModel = init.resolvedModel;
     this.effectiveThinkingLevel = init.effectiveThinkingLevel;
@@ -416,14 +467,13 @@ class HostedRpcSession implements ChildSessionAdapter {
 
   carryRevival(plan: RevivalPlan): void {
     this.revival = plan;
-    this.unsentTask = true;
   }
 
   hosting(): HostingView {
     return { ...this.hostingView };
   }
 
-  async prompt(text: string): Promise<void> {
+  async prompt(text: string, conversation: Conversation = "required"): Promise<void> {
     // A run already in flight is not ours: a user/UI attach or a sibling drove
     // it. Steering delivers this prompt into that run, and its settle is this
     // turn's completion — returning early would report the child finished while
@@ -433,11 +483,9 @@ class HostedRpcSession implements ChildSessionAdapter {
     // serializes generations, so this should not happen).
     if (this.activeTurn) this.finishTurn(this.activeTurn);
     const turn = this.beginTurn(joinedRun);
-    const carriesTask = this.unsentTask;
-    this.unsentTask = false;
     try {
       // Re-read on a retry: a re-created child has no run to join.
-      const response = await this.input(() => (turn.joinedRun ? "prompt_steer" : "prompt"), text, carriesTask, () => this.activeTurn === turn);
+      const response = await this.input(() => (turn.joinedRun ? "prompt_steer" : "prompt"), text, conversation, () => this.activeTurn === turn);
       this.acceptPrompt(turn, response);
     } catch (err) {
       this.finishTurn(turn);
@@ -449,11 +497,11 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async steer(text: string): Promise<void> {
-    await this.input("prompt_steer", text);
+    await this.input("prompt_steer", text, "required");
   }
 
   async followUp(text: string): Promise<void> {
-    await this.input("prompt_follow", text);
+    await this.input("prompt_follow", text, "required");
   }
 
   resumable(): boolean {
@@ -471,25 +519,30 @@ class HostedRpcSession implements ChildSessionAdapter {
   private async input(
     op: InputOp | (() => InputOp),
     text: string,
-    carriesTask = false,
+    conversation: Conversation,
     stillWanted = () => true,
   ): Promise<Record<string, unknown>> {
-    const send = () => this.client.agentInput(this.childId, typeof op === "function" ? op() : op, text, "parent");
+    const carriesTask = conversation === "fresh";
+    const send = () =>
+      this.client.agentInput(this.childId, typeof op === "function" ? op() : op, text, "parent", conversation).catch((err: unknown) => {
+        const refused = refusal(err);
+        throw refused ? new Error(`subagent ${this.childId}: ${refused}`, { cause: err }) : err;
+      });
     try {
       return await send();
     } catch (err) {
       if (!isUnknownChild(err)) throw err;
     }
     // A message alone is not for a child another caller's text just launched.
-    if ((await this.recreate(carriesTask)) && !carriesTask) throw new NoConversationError(this.childId);
+    if ((await this.recreate(conversation)) && !carriesTask) throw new NoConversationError(this.childId);
     if (this.disposed || !stillWanted()) throw new Error(`subagent ${this.childId} turn ended while it was being re-created`);
     return await send();
   }
 
-  private recreate(carriesTask: boolean): Promise<boolean> {
+  private recreate(conversation: Conversation): Promise<boolean> {
     this.recreating ??= (async () => {
       try {
-        const again: Recreation = { lastFile: this.hostingView.sessionFile, plan: this.revival, carriesTask };
+        const again: Recreation = { lastFile: this.hostingView.sessionFile, plan: this.revival, conversation };
         const spawned = await this.spawn(again);
         this.noteAnswer(spawned.had_turn === true, true);
         this.stateReports++;
@@ -529,7 +582,7 @@ class HostedRpcSession implements ChildSessionAdapter {
 
   async abort(): Promise<void> {
     try {
-      await this.client.agentInput(this.childId, "abort", "", "parent");
+      await this.client.agentInput(this.childId, "abort", "", "parent", "required");
     } finally {
       // The abort response is sent after the child became idle, so the turn can
       // end now; its `agent_settled` is already drained or no longer relevant.

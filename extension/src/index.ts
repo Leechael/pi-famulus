@@ -70,7 +70,7 @@ import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operat
 import { pruneTaskMeta } from "./task-meta";
 import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "./work-index";
 import { fileURLToPath } from "node:url";
-import { AGENT_WORK_KINDS, type AgentDefinition, type AgentWorkKind, type RevivalPlan } from "./subagent/types";
+import { AGENT_WORK_KINDS, type AgentDefinition, type AgentWorkKind, type Conversation, type RevivalPlan } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { childSessionExists, createHostedSessionFn, planRevival } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
@@ -1024,7 +1024,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       return [...runs].map(([runId, records]) => runRecordOf(runId, records));
     },
   };
-  const recoverChild = async (childId: string, plan?: RevivalPlan) => {
+  const recoverChild = async (childId: string, plan?: RevivalPlan, conversation?: Conversation) => {
     const registry = subagentRegistry;
     if (!registry) return undefined;
     const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
@@ -1056,6 +1056,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       timeoutMs: subagentConfig.timeoutMs,
       depth: 1,
       resume: { sessionFile: rec.session_file, plan },
+      ...(conversation ? { conversation } : {}),
       ...(workKind ? { workKind } : {}),
     });
     return registry.get(rec.run_id);
