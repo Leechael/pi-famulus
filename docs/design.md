@@ -307,7 +307,9 @@ Protocol 5 preserves the immediate `global_capacity` rejection when the machine 
 
 Note: `task_exited`'s "always" means while the daemon lives. When the crash scan (§3.4) marks still-running records orphaned, it **pushes no events**—the old daemon is dead, with no session to push to. Clients learn the change through `list` after reconnect (the extension's reconnect reconcile) or `wait`; do not wait for an event that will never arrive.
 
-An `agent_rpc` event too large for a frame keeps its type, identifiers and lifecycle fields (the event's own and its `message`'s) however large its payload: identifiers are cut to 4 KiB, never dropped. Its payload is cut and the record gains `payload_truncated: true` and `original_bytes`.
+An event that fits a frame is sent unchanged. In one that does not, each string outside an `agent_rpc` record or a dialog request is cut, ending in `…`: `command`, `chunk`, `message` and `last_text` to 64 KiB, every other string (ids, names, paths) to 4 KiB. Ids such as `task_id`, `child_id` and `request_id` are cut, never dropped, so the receiver can still route the event. An `agent_rpc` record keeps its type, identifiers and lifecycle fields (its own and its `message`'s) however large its payload, with identifiers cut to 4 KiB; its payload is cut and the record gains `payload_truncated: true` and `original_bytes`. A dialog request (`agent_ui`) is reduced to its `id` and `method`, each cut to 4 KiB, plus `truncated: true` and `original_bytes`. An `intercom` frame is never cut: one over the limit is not written, its sender gets an error, and the connection stays open.
+
+<!-- deferred: refuse ids over 4 KiB where they come in | impact: only an event too large for a frame has them cut; a decision request with such a `request_id` is then named by a cut one, so the reply finds nothing and the child waits out the 10 minutes | trigger: a client that makes ids that long -->
 
 #### Event log (events.jsonl)
 
