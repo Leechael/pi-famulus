@@ -142,6 +142,8 @@ export interface SubagentToolDeps {
   registerResumeWatch?: (watch: (childId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
+  /** Receives the sender of a run's completion notice, for a run taken over after a restart. */
+  registerRunReport?: (report: (runId: string) => void) => void;
   /** Persist that a subagent-done wake still needs to reach the session file. */
   onTerminalWake?: (run: RunRecord) => void;
   /** Operator path when in-process inject retries are exhausted. */
@@ -332,7 +334,8 @@ export function createSubagentTool(
       // Persist is best-effort; inject still has to be attempted.
     }
     try {
-      deps.getNotifyCenter()?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
+      const center = deps.getNotifyCenter();
+      center?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
       runDoneSent.set(runId, terminalKey);
       clearWakeRetry(attemptKey);
       wakeAttempts.delete(attemptKey);
@@ -408,6 +411,10 @@ export function createSubagentTool(
     void registry.getResult(childId)?.then(onResumeSettled, onResumeSettled);
   };
   deps.registerResumeWatch?.(armResumeWake);
+  deps.registerRunReport?.((runId) => {
+    const registry = deps.getRegistry();
+    if (registry) notifyRunCompleted(registry, runId);
+  });
 
   const startRun = async (
     params: SubagentParams,

@@ -32,6 +32,8 @@ interface HostingView {
   cacheExpiresAt?: number;
   sessionFile?: string;
   sessionId?: string;
+  /** This session watches a run it did not prompt, reconnects included. */
+  following?: boolean;
 }
 
 /**
@@ -63,6 +65,8 @@ interface ActiveTurn {
 
 export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
   return async (req) => {
+    // Already listening to the running child; a spawn could start a second run.
+    if (req.session) return req.session;
     const client = deps.getClient();
     if (!client || !(await client.ensureAvailable())) {
       throw new Error("pi-famulus daemon is not connected; a subagent needs it to run pi --mode rpc.");
@@ -127,6 +131,39 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
   };
 }
 
+/** What the daemon reports while a child's run is still going. */
+export function isLiveChild(found: Record<string, unknown>): boolean {
+  return found.activity === "running" || found.activity === "starting";
+}
+
+/** How the last run of a child that is not live ended; undefined when the daemon does not say. */
+export function settledStatusOf(found: Record<string, unknown>): "completed" | "failed" | "interrupted" | undefined {
+  if (found.last_settle === "aborted") return "interrupted";
+  if (found.last_settle === "failed" || found.activity === "failed") return "failed";
+  return found.last_settle === "completed" ? "completed" : undefined;
+}
+
+/**
+ * Listen to a child that is running, without starting or prompting anything.
+ * Everything the child does from here on is heard, so the caller can ask the
+ * daemon once more whether it still runs and then wait for `joinLiveRun`.
+ */
+export async function watchHostedChild(
+  client: ManagerClient,
+  childId: string,
+  init: { resolvedModel?: string } = {},
+): Promise<ChildSessionAdapter> {
+  const session = new HostedRpcSession(client, childId, { ...init, sessionId: childId, activity: "running" });
+  session.followLiveRun();
+  try {
+    await client.agentWatch(childId);
+  } catch (error) {
+    session.dispose();
+    throw error;
+  }
+  return session;
+}
+
 class HostedRpcSession implements ChildSessionAdapter {
   readonly warning?: string;
   readonly resolvedModel?: string;
@@ -142,6 +179,11 @@ class HostedRpcSession implements ChildSessionAdapter {
   private activeTurn: ActiveTurn | null = null;
   private hostingView: HostingView;
   private disposed = false;
+  /** The run this session was attached to, when it did not prompt it. */
+  private liveTurn: ActiveTurn | null = null;
+  /** The daemon's account of that run, when a reconnect found it over; null: unknown child. */
+  private liveEnd: Record<string, unknown> | null | undefined;
+  private offReconnect: (() => void) | undefined;
 
   constructor(
     private readonly client: ManagerClient,
@@ -164,10 +206,11 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   hosting(): HostingView {
-    return { ...this.hostingView };
+    return { ...this.hostingView, ...(this.liveTurn ? { following: true } : {}) };
   }
 
   async prompt(text: string): Promise<void> {
+    this.liveTurn = null;
     // A run already in flight is not ours: a user/UI attach or a sibling drove
     // it. Steering delivers this prompt into that run, and its settle is this
     // turn's completion — returning early would report the child finished while
@@ -223,16 +266,48 @@ class HostedRpcSession implements ChildSessionAdapter {
     await turn.done;
   }
 
-  async joinLiveRun(): Promise<void> {
-    const live =
-      this.streaming || this.hostingView.activity === "running" || this.hostingView.activity === "starting";
-    if (!live) return;
+  followLiveRun(): void {
     this.streaming = true;
     const turn = this.beginTurn(true);
     turn.accepted = true;
     turn.disposition = "queued";
-    this.maybeFinishTurn(turn);
+    this.liveTurn = turn;
+    // A watch does not outlive the connection that asked for it, and the run
+    // may have ended while there was none.
+    this.offReconnect = this.client.onReconnect(() => void this.checkLiveRun(turn));
+  }
+
+  private async checkLiveRun(turn: ActiveTurn): Promise<void> {
+    if (this.activeTurn !== turn) return;
+    try {
+      // Refused for a child the daemon no longer knows; the lookup says so.
+      await this.client.agentWatch(this.childId).catch(() => {});
+      const found = await this.client.hostedLookup({ sessionId: this.childId });
+      if (this.activeTurn !== turn || (found && isLiveChild(found))) return;
+      this.liveEnd = found;
+      this.finishTurn(turn);
+    } catch {
+      // No answer says nothing about the child; the next reconnect asks again.
+    }
+  }
+
+  async joinLiveRun(): Promise<void | { interrupted: string }> {
+    const turn = this.liveTurn;
+    if (!turn) return;
     await turn.done;
+    this.offReconnect?.();
+    if (this.disposed) return;
+    if (this.liveEnd === null) return { interrupted: "parent session ended" };
+    // What the child said before it was watched is only in the daemon.
+    const found = this.liveEnd ?? await this.client.hostedLookup({ sessionId: this.childId }).catch(() => null);
+    if (found && !isLiveChild(found)) {
+      if (typeof found.last_text === "string" && found.last_text) this.lastText = found.last_text;
+      const status = settledStatusOf(found);
+      if (status === "interrupted") return { interrupted: "aborted" };
+      if (status === "failed") this.lastFailure ??= { stopReason: "error", errorMessage: "hosted child process failed" };
+      if (!status && this.liveEnd && !turn.settled) return { interrupted: "parent session ended" };
+    }
+    if (this.lastFailure?.stopReason === "aborted") return { interrupted: "aborted" };
   }
 
   getLastAssistantText(): string | undefined {
@@ -264,6 +339,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (this.disposed) return;
     this.disposed = true;
     this.unsubscribe();
+    this.offReconnect?.();
     if (this.activeTurn) this.finishTurn(this.activeTurn);
   }
 

@@ -61,6 +61,8 @@ export interface RunRecord {
     endedAt?: number;
     /** User turns so far: 1 for the launch, +1 per accepted resume. */
     turn?: number;
+    /** Known only from its disk record, which must not be rewritten from here. */
+    fromRecord?: boolean;
     tokenUsage?: ChildTokenUsage;
     wallUsage?: ChildWallUsage;
   }[];
@@ -86,6 +88,17 @@ export interface RunRegistry {
 export interface SubagentRegistryOptions {
   /** Shared time source. */
   clock?: Clock;
+}
+
+/** What a disk record says about a child this process did not run. */
+export interface PriorChild {
+  turn?: number;
+  model?: string;
+  /** Terminal records only. */
+  status?: ChildStatus;
+  endedAt?: number;
+  result?: ChildResult;
+  tokenUsage?: ChildTokenUsage;
 }
 
 export interface StartChildOptions {
@@ -131,6 +144,9 @@ interface InternalChild {
   /** Initial admission wait while runner.start() has not returned its handle. */
   queueStartedAt?: number;
   queueMs: number;
+  /** Taken from a disk record, which stays the truth until there is a handle. */
+  fromRecord?: boolean;
+  priorUsage?: ChildTokenUsage;
 }
 
 interface InternalRun {
@@ -217,7 +233,6 @@ export class SubagentRegistry implements RunRegistry {
   private readonly runs = new Map<string, InternalRun>();
   private readonly children = new Map<string, InternalChild>();
   private readonly transitionCbs = new Set<(run: RunRecord) => void>();
-
   constructor(opts: SubagentRegistryOptions = {}) {
     this.clock = opts.clock ?? realClock;
   }
@@ -344,6 +359,7 @@ export class SubagentRegistry implements RunRegistry {
     startedAt?: number;
     prompt?: string;
     live?: boolean;
+    prior?: PriorChild;
   }): void {
     if (this.children.has(info.childId)) return;
     let run = this.runs.get(info.runId);
@@ -363,15 +379,20 @@ export class SubagentRegistry implements RunRegistry {
       name: info.name,
       agent: info.agent,
       workKind: info.workKind ?? "other",
-      status: info.live ? "running" : "interrupted",
+      status: info.live ? "running" : info.prior?.status ?? "interrupted",
       startedAt: info.startedAt ?? this.now(),
-      endedAt: info.live ? undefined : this.now(),
-      turn: 1,
+      endedAt: info.live ? undefined : info.prior?.endedAt ?? this.now(),
+      turn: info.prior?.turn ?? 1,
       queueMs: 0,
       prompt: info.prompt,
+      model: info.prior?.model,
+      result: info.live ? undefined : info.prior?.result,
+      priorUsage: info.live ? undefined : info.prior?.tokenUsage,
+      fromRecord: !info.live,
     };
     run.children.push(child);
     this.children.set(child.childId, child);
+    this.recomputeRunStatus(run);
     this.emit(run);
   }
 
@@ -833,7 +854,8 @@ function snapshot(run: InternalRun, now: number): RunRecord {
       startedAt: c.startedAt,
       endedAt: c.endedAt,
       turn: c.turn,
-      tokenUsage: c.handle?.tokenUsage() ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      ...(c.fromRecord && !c.handle ? { fromRecord: true } : {}),
+      tokenUsage: c.handle?.tokenUsage() ?? c.priorUsage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       wallUsage: c.handle?.wallUsage() ?? {
         llmMs: 0,
         toolMs: 0,

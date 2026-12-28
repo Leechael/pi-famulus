@@ -82,6 +82,8 @@ export interface ChildRunRequest {
   /** Soft budget per turn: reaching it wakes the parent; it does not abort. */
   timeoutMs: number;
   depth: number; // main session = 0, child = 1
+  /** A session already attached to the running child; nothing is spawned. */
+  session?: ChildSessionAdapter;
 }
 
 export interface ChildTokenUsage {
@@ -175,8 +177,11 @@ export interface ChildSessionAdapter {
   /** Current queued steering drain mode, when supported by the runtime. */
   getSteeringMode?(): "all" | "one-at-a-time";
   subscribe(listener: (event: ChildSessionEvent) => void): () => void;
-  /** Wait until a hosted run already in flight settles. No-op if idle. */
-  joinLiveRun?(): Promise<void>;
+  /**
+   * Wait until a hosted run already in flight settles. No-op if idle. Returns
+   * why, when the run was cut short rather than finished or failed.
+   */
+  joinLiveRun?(): Promise<void | { interrupted: string }>;
   /** Await extension cleanup before releasing the underlying session. */
   dispose(): void | Promise<void>;
 }

@@ -147,8 +147,12 @@ export class FakeHostedManager {
     };
   }
 
-  onReconnect(handler: () => void): void {
+  onReconnect(handler: () => void): () => void {
     this.reconnectHandlers.push(handler);
+    return () => {
+      const i = this.reconnectHandlers.indexOf(handler);
+      if (i >= 0) this.reconnectHandlers.splice(i, 1);
+    };
   }
 
   emit(event: Record<string, unknown>): void {

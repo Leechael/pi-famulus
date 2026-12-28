@@ -63,7 +63,9 @@ describe("reconnect adoption", () => {
     hostedFakeState().lookups.set(childId, { activity: "running", residency: "warm" });
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {
-      expect(ext.manager.spawns.some((spawn) => spawn.childId === childId)).toBe(true);
+      // Listened to, not started again.
+      expect(ext.manager.spawns).toHaveLength(0);
+      expect(ext.manager.inputs).toHaveLength(0);
       ext.manager.finish(childId, { content: [{ type: "text", text: "pong from the adopted child" }] });
       await settleAsync(20);
       const done = wakeDetails(ext.pi.sent, "subagent-done");
