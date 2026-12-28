@@ -18,6 +18,7 @@ import {
   type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CHILD_BEHAVIOR_GUIDELINES } from "../../src/behavior-guidelines";
 import { famulusPaths } from "../../src/config";
 import famulus from "../../src/index";
 
@@ -33,13 +34,15 @@ interface FauxExports {
   fauxAssistantMessage(content: string | ToolCall, options?: { stopReason: "toolUse" }): Assistant;
   fauxToolCall(name: string, args: Record<string, unknown>): ToolCall;
   getCurrentTools(messages: RequestContext["messages"]): Array<{ name: string; description: string }>;
+  getCurrentSystemMessage(messages: RequestContext["messages"]): Extract<RequestContext["messages"][number], { role: "system" }>;
+  getSystemMessageText(message: Extract<RequestContext["messages"][number], { role: "system" }>): string;
 }
 const sdkPackage = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url)!;
 const sdkUrl = pathToFileURL(join(dirname(sdkPackage), "dist/index.js")).href;
 const aiPackage = findPackageJSON("@earendil-works/pi-ai", sdkUrl)!;
-const { fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } = createRequire(sdkUrl)(
-  join(dirname(aiPackage), "dist/index.js"),
-) as FauxExports;
+const {
+  fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemMessage, getSystemMessageText,
+} = createRequire(sdkUrl)(join(dirname(aiPackage), "dist/index.js")) as FauxExports;
 
 interface FakeDaemon {
   connections: number;
@@ -167,6 +170,7 @@ describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () =
     const daemon = await listen(famulusPaths(home).socket);
     const pi = await startPi(mode);
     const offered: Array<{ name: string; description: string }> = [];
+    let childPrompt = "";
     try {
       pi.faux.setResponses([
         (context) => {
@@ -178,7 +182,10 @@ describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () =
         call("task_list", {}),
         call("subagent", { async: true, tasks: [{ prompt: "run the child job", name: "kid" }] }),
         // The child's two requests: it blocks the parent's subagent call.
-        call("bash", { command: "echo child-shell" }),
+        (context) => {
+          childPrompt = getSystemMessageText(getCurrentSystemMessage(context.messages));
+          return call("bash", { command: "echo child-shell" })();
+        },
         say("child final answer"),
         say("parent done"),
       ]);
@@ -208,6 +215,7 @@ describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () =
       expect(results[3].text).toContain("not found");
       expect(results[4].text).toContain("child final answer");
       expect(results[4].text).toContain("1/1 subagents completed");
+      expect(childPrompt).toContain(CHILD_BEHAVIOR_GUIDELINES);
     } finally {
       await daemon.close();
     }
