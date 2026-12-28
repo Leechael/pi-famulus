@@ -50,8 +50,12 @@ fn config_duration(home: &Path, key: &str, default: u64) -> Result<u64, String> 
     };
     match v.get(key) {
         None | Some(serde_json::Value::Null) => Ok(default),
-        Some(serde_json::Value::String(s)) => crate::fmt::parse_duration(s).map_err(|e| format!("{key}: {e}")),
-        Some(other) => Err(format!("{key} must be a duration string such as \"24h\", got {other}")),
+        Some(serde_json::Value::String(s)) => {
+            crate::fmt::parse_duration(s).map_err(|e| format!("{key}: {e}"))
+        }
+        Some(other) => Err(format!(
+            "{key} must be a duration string such as \"24h\", got {other}"
+        )),
     }
 }
 
@@ -147,7 +151,10 @@ mod tests {
         let ids: Vec<String> = (1..=12).map(|i| format!("sh_{i}")).collect();
         assert_eq!(log_ids(&ids[..3]), "sh_1 sh_2 sh_3");
         assert_eq!(log_ids(&ids[..LOG_IDS]), ids[..LOG_IDS].join(" "));
-        assert_eq!(log_ids(&ids), format!("{} (+2 more)", ids[..LOG_IDS].join(" ")));
+        assert_eq!(
+            log_ids(&ids),
+            format!("{} (+2 more)", ids[..LOG_IDS].join(" "))
+        );
     }
 
     fn home(tag: &str) -> std::path::PathBuf {
