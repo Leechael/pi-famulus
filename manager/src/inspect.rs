@@ -2028,10 +2028,12 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
             load.reniced_shells
         );
     }
-    let (total, connected_total) = st.session_counts.as_ref().map_or_else(
-        || (st.sessions.len(), connected.len()),
-        |c| (c.total, c.connected),
-    );
+    let (total, connected_total) = st
+        .session_counts
+        .as_ref()
+        .map_or((st.sessions.len(), connected.len()), |c| {
+            (c.total, c.connected)
+        });
     outln!("sessions: {total} ({connected_total} connected)");
     outln!(
         "tasks:    {} running, {} finished (shells {}/{}, agents {}/{})",
