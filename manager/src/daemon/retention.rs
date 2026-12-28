@@ -1544,8 +1544,8 @@ mod tests {
     impl Fixture {
         /// Sessions, records, prompts, the task's files and the trash left.
         fn left(&self) -> (Vec<String>, Vec<String>, Vec<String>, usize, usize) {
-            let trash = std::fs::read_dir(crate::gc::trash_dir(&self.home))
-                .map_or(0, |d| d.count());
+            let trash =
+                std::fs::read_dir(crate::gc::trash_dir(&self.home)).map_or(0, |d| d.count());
             (
                 self.sessions(),
                 self.records(),
@@ -1604,7 +1604,10 @@ mod tests {
         let clock = fx.state.lock().unwrap().clock.clone();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while fx.state.lock().unwrap().hold_idle {
-            assert!(std::time::Instant::now() < deadline, "the grace never ended");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the grace never ended"
+            );
             clock.manual().unwrap().advance(30_000);
             tokio::task::yield_now().await;
         }
@@ -1667,7 +1670,10 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let graces = || {
                 let pending = manual.status().pending;
-                pending.iter().filter(|t| t.label == "handover-grace").count()
+                pending
+                    .iter()
+                    .filter(|t| t.label == "handover-grace")
+                    .count()
             };
             while graces() != n {
                 assert!(std::time::Instant::now() < deadline, "not {n} graces");

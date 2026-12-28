@@ -7923,10 +7923,8 @@ for raw in sys.stdin:
     /// A daemon over a home of its own, on the manual clock.
     #[cfg(unix)]
     fn upgrading_daemon(tag: &str) -> (PathBuf, Shared) {
-        let home = std::env::temp_dir().join(format!(
-            "pi-famulus-upgrade-{tag}-{}",
-            std::process::id()
-        ));
+        let home =
+            std::env::temp_dir().join(format!("pi-famulus-upgrade-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let mut st = DaemonState::new(home.clone(), Registry::new(home.clone()), false);
