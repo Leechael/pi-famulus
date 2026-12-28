@@ -2933,7 +2933,7 @@ fn send_event_to_session(state: &Shared, session_id: &str, kind: EventKind) {
             .map(|h| h.tx.clone())
     };
     if let Some(tx) = tx {
-        let _ = tx.try_send(encode_event(&kind));
+        let _ = tx.try_send(encode_bounded_event(&kind));
     }
 }
 
@@ -4755,69 +4755,63 @@ fn encode_trimmed_rpc(child_id: &str, record: &serde_json::Value, original: usiz
     identified(serde_json::json!({}), false)
 }
 
-/// Encode an `EventKind` safely within `MAX_FRAME_SIZE`, replacing an oversized
-/// `AgentRpc` / `AgentUi` / `AgentDetach` / `AgentCommsEvent` payload with a
-/// compact truncated event instead of letting `writer_task` drop it silently.
+/// Cut every string of an oversized event: free text to
+/// [`MAX_LAST_TEXT_BYTES`], ids, names and paths to [`EVENT_ID_MAX_BYTES`].
+/// `record` and `request` are payload, trimmed by their own rules.
+///
+/// [`MAX_LAST_TEXT_BYTES`]: crate::proto::MAX_LAST_TEXT_BYTES
+fn cut_event_strings(value: &mut serde_json::Value, key: &str) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            let max = match key {
+                "command" | "chunk" | "message" | "last_text" => crate::proto::MAX_LAST_TEXT_BYTES,
+                _ => EVENT_ID_MAX_BYTES,
+            };
+            *s = crate::proto::truncate_utf8_bytes(s, max);
+        }
+        Value::Array(list) => list.iter_mut().for_each(|v| cut_event_strings(v, key)),
+        Value::Object(fields) => fields
+            .iter_mut()
+            .filter(|(key, _)| !matches!(key.as_str(), "record" | "request"))
+            .for_each(|(key, v)| cut_event_strings(v, key)),
+        _ => {}
+    }
+}
+
+/// Encode an `EventKind` within `MAX_FRAME_SIZE`, cutting an oversized one
+/// down instead of letting `writer_task` drop it silently. An intercom frame
+/// is left whole: [`relay_push`] tells its sender that it did not fit.
+// deferred: refusing ids over `EVENT_ID_MAX_BYTES` where they come in; only an event too large for a frame has them cut | impact: a decision request with such a `request_id` is named by a cut one, so the reply finds nothing and the child waits out the 10 minutes | trigger: a client that makes ids that long
 fn encode_bounded_event(event: &EventKind) -> OutFrame {
     let frame = encode_event(event);
-    if frame.bytes.len() <= MAX_FRAME_SIZE as usize {
+    if frame.bytes.len() <= MAX_FRAME_SIZE as usize || matches!(event, EventKind::Intercom { .. }) {
         return frame;
     }
-    let fallback = match event {
+    let mut value = serde_json::json!(event);
+    cut_event_strings(&mut value, "");
+    let Ok(cut) = serde_json::from_value::<EventKind>(value) else {
+        return frame;
+    };
+    match cut {
         EventKind::AgentRpc { child_id, record } => {
-            return encode_trimmed_rpc(child_id, record, frame.bytes.len());
+            encode_trimmed_rpc(&child_id, &record, frame.bytes.len())
         }
         EventKind::AgentUi { child_id, request } => {
-            let id = request
-                .get("id")
-                .filter(|v| !v.is_object() && !v.is_array())
-                .map(|v| trim_payload(v, EVENT_ID_MAX_BYTES, 0))
-                .unwrap_or(serde_json::Value::Null);
-            let method = crate::proto::truncate_utf8_bytes(
-                request
-                    .get("method")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown"),
-                EVENT_ID_MAX_BYTES,
-            );
-            EventKind::AgentUi {
-                child_id: child_id.clone(),
-                request: serde_json::json!({
-                    "id": id,
-                    "method": method,
-                    "truncated": true,
-                    "original_bytes": frame.bytes.len(),
-                }),
-            }
+            let mut named = serde_json::json!({
+                "id": request.get("id").filter(|v| !v.is_object() && !v.is_array()),
+                "method": request.get("method").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                "truncated": true,
+                "original_bytes": frame.bytes.len(),
+            });
+            cut_event_strings(&mut named, "");
+            encode_event(&EventKind::AgentUi {
+                child_id,
+                request: named,
+            })
         }
-        EventKind::AgentDetach {
-            child_id,
-            name,
-            last_text,
-        } => EventKind::AgentDetach {
-            child_id: child_id.clone(),
-            name: name.clone(),
-            last_text: crate::proto::truncate_utf8_bytes(
-                last_text,
-                crate::proto::MAX_LAST_TEXT_BYTES,
-            ),
-        },
-        EventKind::AgentCommsEvent {
-            child_id,
-            request_id,
-            reason,
-            message,
-            name,
-        } => EventKind::AgentCommsEvent {
-            child_id: child_id.clone(),
-            request_id: request_id.clone(),
-            reason: reason.clone(),
-            message: crate::proto::truncate_utf8_bytes(message, crate::proto::MAX_LAST_TEXT_BYTES),
-            name: name.clone(),
-        },
-        _ => return frame,
-    };
-    encode_event(&fallback)
+        cut => encode_event(&cut),
+    }
 }
 
 /// The bridge's mesh state. Takes the state lock only to clone the bridge
@@ -8027,6 +8021,126 @@ mod tests {
         assert!(record["message"]["role"]
             .as_str()
             .is_some_and(|role| role.starts_with('\u{1}')));
+    }
+
+    /// Whatever any field of an event holds, a client gets a frame it can
+    /// read, naming what the event is about.
+    #[test]
+    fn every_event_fits_a_frame_whatever_its_fields_hold() {
+        // Six bytes each once escaped, and past the limit on its own.
+        let big = "\u{1}".repeat(MAX_FRAME_SIZE as usize / 4);
+        let text = || big.clone();
+        let some = || Some(big.clone());
+        let child = ["child_id"];
+        let task = ["task_id"];
+        let cases: Vec<(EventKind, &[&str])> = vec![
+            (
+                EventKind::TaskStarted {
+                    task_id: text(),
+                    kind: TaskKind::Shell,
+                    command: text(),
+                    pid: 1,
+                    ts: 1,
+                    origin: Some(crate::proto::Origin {
+                        via: text(),
+                        child_id: some(),
+                        run_id: some(),
+                    }),
+                },
+                &["task_id", "/origin/child_id"],
+            ),
+            (
+                EventKind::Output {
+                    task_id: text(),
+                    chunk: text(),
+                    next_cursor: 1,
+                    monitor_records: None,
+                },
+                &task,
+            ),
+            (
+                EventKind::TaskExited {
+                    task_id: text(),
+                    exit_code: None,
+                    signal: some(),
+                    duration_ms: 1,
+                    output_path: text(),
+                    output_size: 1,
+                    ts: 1,
+                    end_reason: some(),
+                },
+                &task,
+            ),
+            (
+                EventKind::AgentRpc {
+                    child_id: text(),
+                    record: serde_json::json!({"type": "message_end", "text": text()}),
+                },
+                &child,
+            ),
+            (
+                EventKind::AgentState {
+                    child_id: text(),
+                    residency: text(),
+                    activity: text(),
+                    driver: text(),
+                    pid: 1,
+                    session_file: some(),
+                    cache_expires_at: None,
+                    session_id: some(),
+                    cache_lifetime_ms: None,
+                    pi_version: some(),
+                    had_turn: true,
+                },
+                &child,
+            ),
+            (
+                EventKind::AgentCommsEvent {
+                    child_id: text(),
+                    request_id: text(),
+                    reason: text(),
+                    message: text(),
+                    name: text(),
+                },
+                &["child_id", "request_id"],
+            ),
+            (
+                EventKind::AgentDetach {
+                    child_id: text(),
+                    name: text(),
+                    last_text: text(),
+                },
+                &child,
+            ),
+            (
+                EventKind::AgentUi {
+                    child_id: text(),
+                    request: serde_json::json!({"id": text(), "method": text()}),
+                },
+                &["child_id", "/request/id"],
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (event, routes) in cases {
+            let frame = encode_bounded_event(&event);
+            let sent: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+            let name = sent["event"].as_str().unwrap().to_string();
+            if frame.bytes.len() > MAX_FRAME_SIZE as usize {
+                wrong.push(format!("{name}: {} bytes", frame.bytes.len()));
+            }
+            for route in routes {
+                let id = match route.starts_with('/') {
+                    true => sent.pointer(route),
+                    false => sent.get(route),
+                };
+                let id = id.and_then(|v| v.as_str()).unwrap_or_default();
+                if !(id.len() > 4000 && big.starts_with(id.trim_end_matches('…'))) {
+                    wrong.push(format!("{name}: {route} lost"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The fallback for a dialog names it, however long its names are.
