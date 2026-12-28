@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -137,32 +138,38 @@ pub fn interval_ms(retention_ms: u64) -> u64 {
     retention_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
 }
 
+/// What `looked` found, `None` for what is not there.
+fn if_present<T>(looked: io::Result<T>) -> io::Result<Option<T>> {
+    match looked {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Newest mtime under a session directory (two levels: files and
 /// tasks/ / agents/ contents), in epoch ms.
-fn last_activity_ms(dir: &Path) -> u64 {
-    fn mtime_ms(p: &Path) -> u64 {
-        fs::metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
-    let mut newest = mtime_ms(dir);
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            newest = newest.max(mtime_ms(&p));
-            if p.is_dir() {
-                if let Ok(inner) = fs::read_dir(&p) {
-                    for f in inner.flatten() {
-                        newest = newest.max(mtime_ms(&f.path()));
-                    }
-                }
+fn last_activity_ms(dir: &Path) -> io::Result<u64> {
+    let mut newest = 0;
+    let mut stamp = |p: &Path| -> io::Result<bool> {
+        let Some(meta) = if_present(fs::metadata(p))? else {
+            return Ok(false);
+        };
+        if let Ok(at) = meta.modified()?.duration_since(UNIX_EPOCH) {
+            newest = newest.max(at.as_millis() as u64);
+        }
+        Ok(meta.is_dir())
+    };
+    stamp(dir)?;
+    for e in if_present(fs::read_dir(dir))?.into_iter().flatten() {
+        let p = e?.path();
+        if stamp(&p)? {
+            for f in if_present(fs::read_dir(&p))?.into_iter().flatten() {
+                stamp(&f?.path())?;
             }
         }
     }
-    newest
+    Ok(newest)
 }
 
 fn now_ms() -> u64 {
@@ -173,16 +180,15 @@ fn now_ms() -> u64 {
 }
 
 /// True if a session directory has at least one file under `tasks/` or `agents/`.
-pub fn session_dir_has_artifacts(dir: &Path) -> bool {
+fn session_dir_has_artifacts(dir: &Path) -> io::Result<bool> {
     for sub in ["tasks", "agents"] {
-        let p = dir.join(sub);
-        if let Ok(mut rd) = fs::read_dir(&p) {
-            if rd.next().is_some() {
-                return true;
+        if let Some(mut entries) = if_present(fs::read_dir(dir.join(sub)))? {
+            if entries.next().transpose()?.is_some() {
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 // Here, not `sys::pid_alive`: on Windows that one answers "no" when it cannot
@@ -220,22 +226,26 @@ fn pid_may_be_alive(pid: u32) -> bool {
 
 /// Whether the pi named in `<session dir>/owner.json` is still running. A
 /// session with such a pi may be written to without being connected. A pid
-/// that cannot be checked counts as alive; no marker, or one that does not
-/// parse, as no owner.
+/// that cannot be checked, or a marker that cannot be read, counts as alive;
+/// no marker, or one that does not parse, as no owner.
 pub fn owner_alive(session_dir: &Path) -> bool {
+    read_owner(session_dir).unwrap_or(true)
+}
+
+/// [`owner_alive`], with a marker that cannot be read as the error.
+fn read_owner(session_dir: &Path) -> io::Result<bool> {
     #[derive(serde::Deserialize)]
     struct Owner {
         pid: u64,
     }
-    let owner = fs::read(session_dir.join("owner.json"))
-        .ok()
+    let owner = if_present(fs::read(session_dir.join("owner.json")))?
         .and_then(|b| serde_json::from_slice::<Owner>(&b).ok());
-    match owner.map(|o| u32::try_from(o.pid)) {
+    Ok(match owner.map(|o| u32::try_from(o.pid)) {
         None => false,
         // 0 and what does not fit a pid_t would probe something else.
         Some(Ok(pid)) if pid > 0 && i32::try_from(pid).is_ok() => pid_may_be_alive(pid),
         Some(_) => true,
-    }
+    })
 }
 
 /// A gone session directory the scan found removable. Nothing is deleted
@@ -275,7 +285,7 @@ enum AgentsStamp {
 fn agents_stamp(session_dir: &Path) -> Option<AgentsStamp> {
     match fs::metadata(session_dir.join("agents")) {
         Ok(meta) => meta.modified().ok().map(AgentsStamp::Modified),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(AgentsStamp::Absent),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(AgentsStamp::Absent),
         Err(_) => None,
     }
 }
@@ -318,38 +328,94 @@ thread_local! {
 }
 
 /// Whether a finished agent of the session still owes its parent the
-/// completion wake (`docs/decisions/async-rejection-delivery.md`). What
-/// cannot be read is taken to; what does not parse, not.
-fn owes_wake(session_dir: &Path) -> bool {
+/// completion wake (`docs/decisions/async-rejection-delivery.md`). What does
+/// not parse does not; what cannot be read is an error, unless another record
+/// owes one.
+fn owes_wake(session_dir: &Path) -> io::Result<bool> {
     #[derive(serde::Deserialize)]
     struct Record {
         status: Option<String>,
         #[serde(default)]
         wake_due: bool,
     }
-    let unreadable = |e: std::io::Error| e.kind() != std::io::ErrorKind::NotFound;
-    let entries = match fs::read_dir(session_dir.join("agents")) {
-        Ok(entries) => entries,
-        Err(e) => return unreadable(e),
+    let Some(entries) = if_present(fs::read_dir(session_dir.join("agents")))? else {
+        return Ok(false);
     };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
+    let mut unread = None;
+    for entry in entries {
+        let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            return false;
+            continue;
         }
         #[cfg(test)]
         RECORD_READS.with(|n| n.set(n.get() + 1));
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Record>(&bytes).is_ok_and(|r| {
-                r.wake_due
-                    && matches!(
-                        r.status.as_deref(),
-                        Some("completed" | "failed" | "interrupted")
-                    )
-            }),
-            Err(e) => unreadable(e),
+        match if_present(fs::read(&path)) {
+            Ok(bytes) => {
+                let record = bytes.and_then(|b| serde_json::from_slice::<Record>(&b).ok());
+                if record.is_some_and(|r| {
+                    r.wake_due
+                        && matches!(
+                            r.status.as_deref(),
+                            Some("completed" | "failed" | "interrupted")
+                        )
+                }) {
+                    return Ok(true);
+                }
+            }
+            Err(e) => unread = Some(e),
         }
-    })
+    }
+    unread.map_or(Ok(false), Err)
+}
+
+/// What one session sweep leaves for the next: each directory's [`owes_wake`]
+/// answer, with the records stamp it was read under.
+#[derive(Default)]
+pub struct ScanCache {
+    wakes: HashMap<String, (AgentsStamp, bool)>,
+}
+
+impl ScanCache {
+    /// [`owes_wake`], reading only when the records may have changed. An error
+    /// is not remembered: it may pass without any file changing.
+    fn owes_wake(&mut self, session: &Candidate) -> io::Result<bool> {
+        if let (Some(now), Some(&(then, owes))) = (session.agents, self.wakes.get(&session.sid)) {
+            if now == then {
+                return Ok(owes);
+            }
+        }
+        self.wakes.remove(&session.sid);
+        let owes = owes_wake(&session.path)?;
+        if let Some(stamp) = session.agents {
+            self.wakes.insert(session.sid.clone(), (stamp, owes));
+        }
+        Ok(owes)
+    }
+}
+
+/// The sessions a sweep kept because it could not look at them.
+#[derive(Default)]
+struct Unseen {
+    count: usize,
+    first: Option<(String, io::Error)>,
+}
+
+impl Unseen {
+    fn keep(&mut self, sid: &str, error: io::Error) {
+        self.count += 1;
+        self.first.get_or_insert_with(|| (sid.to_string(), error));
+    }
+
+    /// One line for the whole sweep.
+    fn log(&self, home: &Path) {
+        if let Some((sid, error)) = &self.first {
+            let count = self.count;
+            crate::lifecycle::log_line(
+                home,
+                &format!("gc: kept {count} session(s) it could not look at, first {sid}: {error}"),
+            );
+        }
+    }
 }
 
 /// Tiered session GC, scan only:
@@ -360,12 +426,15 @@ fn owes_wake(session_dir: &Path) -> bool {
 ///
 /// Sessions in `keep` (connected, or owning running/lingering work) are never
 /// candidates, nor are those whose pi is alive ([`owner_alive`]). Neither is
-/// one that [`owes_wake`], however old. None of these counts toward a cap.
+/// one that [`owes_wake`], however old, nor one that cannot be looked at.
+/// None of these counts toward a cap. `cache` carries what was read from one
+/// sweep to the next.
 pub fn scan_tiered(
     home: &Path,
     keep: &HashSet<String>,
     retention_ms: u64,
     empty_retention_ms: u64,
+    cache: &mut ScanCache,
 ) -> Vec<Candidate> {
     scan_tiered_at(
         home,
@@ -375,9 +444,11 @@ pub fn scan_tiered(
         MAX_RETAINED_SESSIONS,
         MAX_EMPTY_SESSIONS,
         now_ms(),
+        cache,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn scan_tiered_at(
     home: &Path,
     keep: &HashSet<String>,
@@ -386,6 +457,7 @@ pub fn scan_tiered_at(
     max_retained: usize,
     max_empty: usize,
     now: u64,
+    cache: &mut ScanCache,
 ) -> Vec<Candidate> {
     let mut found = Vec::new();
     let Ok(dirs) = fs::read_dir(home.join("sessions")) else {
@@ -393,32 +465,48 @@ pub fn scan_tiered_at(
     };
     let mut kept_empty: Vec<(u64, Candidate)> = Vec::new();
     let mut kept_artifacts: Vec<(u64, Candidate)> = Vec::new();
+    let mut unseen = Unseen::default();
+    let mut present = HashSet::new();
     for d in dirs.flatten() {
         if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
         let sid = d.file_name().to_string_lossy().into_owned();
+        present.insert(sid.clone());
         if keep.contains(&sid) {
             continue;
         }
         let path = d.path();
         // Not left to the commit: by then its teardown may have removed the
         // marker and written what this scan did not read.
-        if owner_alive(&path) {
-            continue;
+        match read_owner(&path) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(e) => {
+                unseen.keep(&sid, e);
+                continue;
+            }
         }
         // Stamped before anything in it is read.
         let candidate = Candidate::new(sid, path, now);
         let path = &candidate.path;
-        let has_artifacts = session_dir_has_artifacts(path);
+        let looked = session_dir_has_artifacts(path)
+            .and_then(|artifacts| Ok((artifacts, last_activity_ms(path)?)));
+        let (has_artifacts, last) = match looked {
+            Ok(looked) => looked,
+            Err(e) => {
+                unseen.keep(&candidate.sid, e);
+                continue;
+            }
+        };
         let ttl = if has_artifacts {
             retention_ms
         } else {
             empty_retention_ms
         };
-        let last = last_activity_ms(path);
         if now.saturating_sub(last) >= ttl {
-            if !(has_artifacts && owes_wake(path)) {
+            let owes = has_artifacts && removal_barred(cache, &candidate, &mut unseen);
+            if !owes {
                 found.push(candidate);
             }
             continue;
@@ -437,15 +525,26 @@ pub fn scan_tiered_at(
     }
     // Read only when the cap bites: it takes every record of every session.
     if kept_artifacts.len() > max_retained {
-        kept_artifacts.retain(|(_, c)| !owes_wake(&c.path));
+        kept_artifacts.retain(|(_, c)| !removal_barred(cache, c, &mut unseen));
     }
     if kept_artifacts.len() > max_retained {
         kept_artifacts.sort_by_key(|(ts, _)| *ts);
         let excess = kept_artifacts.len() - max_retained;
         found.extend(kept_artifacts.into_iter().take(excess).map(|(_, c)| c));
     }
+    cache.wakes.retain(|sid, _| present.contains(sid));
+    unseen.log(home);
     found.sort_by(|a, b| a.sid.cmp(&b.sid));
     found
+}
+
+/// Whether the session's records keep it: a wake is owed, or they cannot be
+/// read to tell.
+fn removal_barred(cache: &mut ScanCache, session: &Candidate, unseen: &mut Unseen) -> bool {
+    cache.owes_wake(session).unwrap_or_else(|e| {
+        unseen.keep(&session.sid, e);
+        true
+    })
 }
 
 /// Youngest age at which a prompt without a record counts as orphaned: the
@@ -732,6 +831,22 @@ pub fn scan_subagent_sessions_at(home: &Path, retention_ms: u64, now: u64) -> Ve
     found
 }
 
+/// Put a directory's mtime well behind the clock, as of a session at rest.
+#[cfg(test)]
+pub(crate) fn age_dir(dir: &Path) {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS: without it a directory does not open.
+        options.write(true).custom_flags(0x0200_0000);
+    }
+    let at = SystemTime::now() - Duration::from_secs(10);
+    options.open(dir).unwrap().set_modified(at).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,6 +930,7 @@ mod tests {
             max_retained,
             max_empty,
             now,
+            &mut ScanCache::default(),
         ))
     }
 
@@ -850,6 +966,119 @@ mod tests {
         // task file keeps it within a one-minute retention.
         assert!(sweep_at(&h, &HashSet::new(), 60_000, now).is_empty());
         assert_eq!(sweep_at(&h, &HashSet::new(), 60_000, now + 120_000), ["s"]);
+        fs::remove_dir_all(&h).ok();
+    }
+
+    /// A gone session with one finished agent record, at rest.
+    fn agent_session(h: &Path, sid: &str, wake_due: bool) {
+        let agents = h.join("sessions").join(sid).join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        write_record(h, sid, wake_due);
+        age_dir(&agents);
+    }
+
+    /// Replaced by rename, as the extension writes it.
+    fn write_record(h: &Path, sid: &str, wake_due: bool) {
+        let agents = h.join("sessions").join(sid).join("agents");
+        let record = serde_json::json!({"status": "completed", "wake_due": wake_due});
+        fs::write(agents.join("record.tmp"), record.to_string()).unwrap();
+        fs::rename(agents.join("record.tmp"), agents.join("ch_a.json")).unwrap();
+    }
+
+    fn record_reads() -> u64 {
+        RECORD_READS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_sweep_over_unchanged_sessions_reads_no_record_again() {
+        let h = home("unchanged");
+        for sid in ["a", "b", "c"] {
+            agent_session(&h, sid, false);
+        }
+        agent_session(&h, "owes", true);
+        let day = 86_400_000;
+        // Over the cap of one, and nothing expired; then everything expired.
+        for retention in [day, 0] {
+            let mut cache = ScanCache::default();
+            let mut scan = || {
+                let keep = HashSet::new();
+                let found =
+                    scan_tiered_at(&h, &keep, retention, retention, 1, 1, now_ms(), &mut cache);
+                found.into_iter().map(|c| c.sid).collect::<Vec<_>>()
+            };
+            let first = scan();
+            let before = record_reads();
+            assert_eq!(scan(), first);
+            assert_eq!(record_reads(), before, "retention {retention}");
+            assert!(!first.contains(&"owes".to_string()), "{first:?}");
+        }
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[test]
+    fn a_session_whose_records_changed_is_read_again() {
+        let h = home("changed");
+        agent_session(&h, "s", false);
+        let mut cache = ScanCache::default();
+        let mut scan = || {
+            let keep = HashSet::new();
+            scan_tiered_at(&h, &keep, 0, 0, 10, 10, now_ms(), &mut cache).len()
+        };
+        // Aged again each time: at rest, but not as the cache saw it.
+        let rewrite = |wake_due| {
+            write_record(&h, "s", wake_due);
+            age_dir(&h.join("sessions/s/agents"));
+        };
+        assert_eq!(scan(), 1);
+        rewrite(true);
+        assert_eq!(scan(), 0);
+        rewrite(false);
+        assert_eq!(scan(), 1);
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_cannot_be_looked_at_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let h = home("unreadable");
+        let locked = |sid: &str, name: &str| {
+            let dir = h.join("sessions").join(sid);
+            fs::create_dir_all(dir.join("agents")).unwrap();
+            fs::create_dir_all(dir.join("tasks")).unwrap();
+            let path = dir.join(name);
+            if name == "owner.json" {
+                fs::write(&path, r#"{"pid":1}"#).unwrap();
+            } else {
+                fs::write(path.join("kept.json"), "{}").unwrap();
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            path
+        };
+        let paths = [
+            locked("agents", "agents"),
+            locked("tasks", "tasks"),
+            locked("owner", "owner.json"),
+        ];
+        // As an empty session it would be long expired; as one with
+        // artifacts too.
+        for retention in [86_400_000, 0] {
+            let mut cache = ScanCache::default();
+            let (keep, now) = (HashSet::new(), now_ms() + 1);
+            let found = scan_tiered_at(&h, &keep, retention, 0, 10, 10, now, &mut cache);
+            let sids: Vec<String> = found.into_iter().map(|c| c.sid).collect();
+            assert_eq!(sids, [""; 0], "retention {retention}");
+        }
+        assert!(owner_alive(&h.join("sessions/owner")));
+        let log = fs::read_to_string(h.join("manager.log")).unwrap();
+        assert_eq!(log.matches("could not look at").count(), 2, "{log}");
+        for path in paths {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::remove_dir_all(&h).ok();
     }
 

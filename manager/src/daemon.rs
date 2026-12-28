@@ -165,6 +165,9 @@ pub struct DaemonState {
     pub sessions: HashMap<String, SessionEntry>,
     /// Set once session GC is running (`spawn_session_gc`).
     sweeper: Option<Arc<SessionSweeper>>,
+    /// What session GC has read, so that an unchanged session is not read
+    /// again. Held for a whole scan, so never taken under this state's lock.
+    gc_cache: Arc<Mutex<crate::gc::ScanCache>>,
     /// Counts session connects and disconnects, so that session GC can tell
     /// what happened after its scan began without comparing clock readings.
     pub activity_seq: u64,
@@ -274,6 +277,7 @@ impl DaemonState {
             conns: HashMap::new(),
             sessions: HashMap::new(),
             sweeper: None,
+            gc_cache: Arc::default(),
             activity_seq: 0,
             next_conn_id: 1,
             idle_timer: None,
@@ -2020,7 +2024,7 @@ fn commit_session_removals(
 async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u64, limit: usize) {
     // Snapshot active sessions and release `state.lock()` BEFORE scanning on
     // disk so a large `sessions/` directory never blocks RPCs or heartbeats.
-    let (home, keep, since) = {
+    let (home, keep, since, cache) = {
         let mut st = state.lock().unwrap();
         // Nothing could be committed: do not scan for nothing.
         if st.hold_idle {
@@ -2031,13 +2035,19 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
             st.home.clone(),
             active_session_ids_locked(&st),
             st.activity_seq,
+            st.gc_cache.clone(),
         )
     };
     let home_sweep = home.clone();
     let state_sweep = state.clone();
     let removed = tokio::task::spawn_blocking(move || {
-        let mut found =
-            crate::gc::scan_tiered(&home_sweep, &keep, retention_ms, empty_retention_ms);
+        let mut found = crate::gc::scan_tiered(
+            &home_sweep,
+            &keep,
+            retention_ms,
+            empty_retention_ms,
+            &mut cache.lock().unwrap(),
+        );
         found.truncate(limit);
         let mut removed = Vec::new();
         for batch in found.chunks(SESSION_GC_COMMIT_BATCH) {
@@ -6757,7 +6767,7 @@ mod tests {
             st.sessions.insert((*sid).into(), gc_session(None, 1));
         }
         let since = st.activity_seq;
-        let found = crate::gc::scan_tiered(&home, &HashSet::new(), 0, 0);
+        let found = crate::gc::scan_tiered(&home, &HashSet::new(), 0, 0, &mut Default::default());
         assert_eq!(found.len(), sids.len());
         (Arc::new(Mutex::new(st)), found, since)
     }
@@ -7502,7 +7512,7 @@ mod tests {
         let dir = home.join("sessions").join(sid);
         std::fs::create_dir_all(dir.join("agents")).unwrap();
         write_agent_record(&dir, false);
-        age_dir(&dir.join("agents"));
+        crate::gc::age_dir(&dir.join("agents"));
         let owner = serde_json::json!({"pid": pid, "started_at": 1, "extension_version": "t"});
         std::fs::write(dir.join("owner.json"), owner.to_string()).unwrap();
     }
@@ -7530,7 +7540,7 @@ mod tests {
     fn scan_gone(home: &std::path::Path) -> (Shared, Vec<crate::gc::Candidate>, u64) {
         let state = daemon_over(home);
         let since = state.lock().unwrap().activity_seq;
-        let found = crate::gc::scan_tiered(home, &HashSet::new(), 0, 0);
+        let found = crate::gc::scan_tiered(home, &HashSet::new(), 0, 0, &mut Default::default());
         (state, found, since)
     }
 
@@ -7576,21 +7586,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Put a directory's mtime well behind the clock, as of a session at rest.
-    fn age_dir(dir: &std::path::Path) {
-        let mut options = std::fs::OpenOptions::new();
-        #[cfg(unix)]
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // FILE_FLAG_BACKUP_SEMANTICS: without it a directory does not open.
-            options.write(true).custom_flags(0x0200_0000);
-        }
-        let at = std::time::SystemTime::now() - Duration::from_secs(10);
-        options.open(dir).unwrap().set_modified(at).unwrap();
-    }
-
     #[test]
     fn committing_a_session_removal_reads_no_agent_record() {
         let home = gc_home("commit-reads");
@@ -7621,8 +7616,8 @@ mod tests {
         assert!(commit_session_removals(&mut state.lock().unwrap(), &found, since).is_empty());
         assert!(agents.is_dir());
 
-        age_dir(&agents);
-        let found = crate::gc::scan_tiered(&home, &HashSet::new(), 0, 0);
+        crate::gc::age_dir(&agents);
+        let found = crate::gc::scan_tiered(&home, &HashSet::new(), 0, 0, &mut Default::default());
         let removed = commit_session_removals(&mut state.lock().unwrap(), &found, since);
         assert_eq!(removed, ["s"]);
         let _ = std::fs::remove_dir_all(&home);
