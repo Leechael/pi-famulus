@@ -93,6 +93,9 @@ struct Agent {
     idle_since: Option<u64>,
     last_user_ms: Option<u64>,
     user_spoke: bool,
+    /// Prompts a user typed that pi has not answered: one it accepts attaches
+    /// the user.
+    user_input: HashSet<String>,
     last_text: String,
     /// completed / aborted / failed; None while a turn is in flight.
     last_settle: Option<String>,
@@ -765,23 +768,23 @@ impl Hosted {
                     "the child was restarted while the request was on its way; nothing was sent",
                 ));
             }
-            if source == "user" {
-                agent.driver = "user".into();
-                agent.last_user_ms = Some(now_ms());
-                agent.user_spoke = true;
-                agent.idle_since = None;
-            }
             let stdin = agent
                 .stdin
                 .clone()
                 .ok_or_else(|| ProtoError::new(crate::proto::E_INTERNAL, "child has no stdin"))?;
-            agent.pending.insert(id, tx);
+            agent.pending.insert(id.clone(), tx);
             stdin
                 .send(line)
                 .map_err(|_| ProtoError::new(crate::proto::E_INTERNAL, "child stdin closed"))?;
-        }
-        if source == "user" {
-            self.emit_state(child_id);
+            // A look at a child, or an abort, attaches nobody and leaves its
+            // idle clock. A prompt restarts the clock, which runs until a
+            // turn starts, and attaches the user once pi accepts it.
+            if source == "user" && adds_to_conversation(op) {
+                agent.user_input.insert(id);
+                if !matches!(agent.activity.as_str(), "running" | "starting") {
+                    agent.idle_since = Some(now_ms());
+                }
+            }
         }
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await {
             Ok(Ok(v)) => {
@@ -1399,6 +1402,7 @@ impl Hosted {
         let mut cancel_to = None;
         let mut capped = Vec::new();
         let mut persist_settle = false;
+        let mut attached = false;
         {
             let mut g = self.inner.lock().unwrap();
             let Some(agent) = g.agents.get_mut(child_id) else {
@@ -1412,6 +1416,14 @@ impl Hosted {
             if typ == "response" {
                 if let Some(id) = value.get("id").and_then(|i| i.as_str()) {
                     completed = agent.pending.remove(id);
+                    let accepted = value.get("success").and_then(|s| s.as_bool()) != Some(false);
+                    // Not a child that has been parked meanwhile.
+                    if agent.user_input.remove(id) && accepted && agent.stdin.is_some() {
+                        agent.driver = "user".into();
+                        agent.last_user_ms = Some(now_ms());
+                        agent.user_spoke = true;
+                        attached = true;
+                    }
                 }
             } else {
                 forward = true;
@@ -1467,6 +1479,9 @@ impl Hosted {
             if let Some(agent) = g.agents.get(child_id) {
                 agent.persist(&home);
             }
+        }
+        if attached {
+            self.emit_state(child_id);
         }
         if let Some(tx) = completed {
             let _ = tx.send(value.clone());
@@ -1564,6 +1579,7 @@ impl Hosted {
                 failed = true;
             }
             agent.idle_since = Some(now_ms());
+            agent.user_input.clear();
             for (_, tx) in agent.pending.drain() {
                 let _ = tx.send(json!({"success": false, "error": "process exited"}));
             }
@@ -1772,6 +1788,7 @@ impl Agent {
             idle_since: None,
             last_user_ms: None,
             user_spoke: false,
+            user_input: HashSet::new(),
             last_text: String::new(),
             last_settle: None,
             child_conn: None,
@@ -1997,6 +2014,21 @@ async fn spawn_rpc(
         stderr,
         pid,
     })
+}
+
+/// Whether `op` puts something into the child's conversation: not a read, an
+/// abort, a queue clear or a setting.
+fn adds_to_conversation(op: &str) -> bool {
+    !matches!(
+        op,
+        "abort"
+            | "clear_queue"
+            | "get_state"
+            | "get_entries"
+            | "get_last_assistant_text"
+            | "get_session_stats"
+            | "set_steering_mode"
+    )
 }
 
 fn rpc_line(id: &str, op: &str, text: &str, since: Option<&str>) -> String {
@@ -2471,5 +2503,69 @@ mod process_tests {
         ));
         assert_eq!(hosted.reclaim_records(Some(0)), ["ch_a"]);
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Send `op` for a user and have the process answer it.
+    async fn asked_by_user(
+        hosted: &Hosted,
+        sent: &mut mpsc::UnboundedReceiver<String>,
+        op: &str,
+        accept: bool,
+    ) {
+        let asking = hosted.rpc_ready("ch_a", op, "hi", "user", None, 5);
+        let answering = async {
+            let line: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            let reply = json!({"type": "response", "id": line["id"], "success": accept});
+            hosted.on_line("ch_a", 5, &reply.to_string());
+        };
+        let _ = tokio::join!(asking, answering);
+    }
+
+    /// Past the time an idle child is kept warm.
+    fn parks_when_idle(hosted: &Hosted) -> bool {
+        hosted.tick(now_ms() + 30 * 60 * 1000);
+        hosted.inner.lock().unwrap().agents["ch_a"].residency == "parked"
+    }
+
+    #[tokio::test]
+    async fn a_look_does_not_restart_the_idle_clock() {
+        for op in [
+            "get_entries",
+            "get_state",
+            "get_session_stats",
+            "get_last_assistant_text",
+            "abort",
+            "clear_queue",
+        ] {
+            let (home, hosted, mut sent) = warm_child("look", 5);
+            let clock = |hosted: &Hosted| hosted.inner.lock().unwrap().agents["ch_a"].idle_since;
+            hosted
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get_mut("ch_a")
+                .unwrap()
+                .idle_since = Some(1);
+
+            asked_by_user(&hosted, &mut sent, op, true).await;
+
+            assert_eq!(clock(&hosted), Some(1), "{op}");
+            std::fs::remove_dir_all(&home).ok();
+        }
+    }
+
+    /// A prompt pi refuses, or takes without starting a turn, leaves a clock
+    /// running.
+    #[tokio::test]
+    async fn a_users_prompt_with_no_turn_still_leaves_the_child_to_be_parked() {
+        for accept in [false, true] {
+            let (home, hosted, mut sent) = warm_child("no-turn", 5);
+
+            asked_by_user(&hosted, &mut sent, "prompt", accept).await;
+
+            assert!(parks_when_idle(&hosted), "accepted: {accept}");
+            std::fs::remove_dir_all(&home).ok();
+        }
     }
 }

@@ -774,6 +774,36 @@ fn a_start_that_fails_ends_its_own_process_and_no_other() {
     assert!(pid_running(launches(&home, "ch_0000000f")[0].0));
 }
 
+#[test]
+fn a_look_or_a_refused_prompt_attaches_no_user() {
+    let home = Home::new("hosted-one-look");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-look");
+    let id = "ch_00000012";
+    conn.request_ok(gated_spawn(&home, id));
+    for op in [
+        "get_entries",
+        "get_state",
+        "get_session_stats",
+        "abort",
+        "clear_queue",
+    ] {
+        let reply = input(&mut conn, id, op, "user");
+        assert_eq!(reply["driver"], "parent", "{op}: {reply}");
+        assert_eq!(looked_up(&mut conn, id)["driver"], "parent", "{op}");
+    }
+    gate(&home, id, "refuse-prompt");
+    let refused = input(&mut conn, id, "prompt", "user");
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert_eq!(looked_up(&mut conn, id)["driver"], "parent");
+
+    fs::remove_file(home.path.join(format!("{id}.refuse-prompt"))).unwrap();
+    let taken = input(&mut conn, id, "prompt", "user");
+    assert_eq!(taken["driver"], "user", "{taken}");
+    assert_eq!(looked_up(&mut conn, id)["driver"], "user");
+}
+
 /// The children `status` holds as alive.
 fn alive_children(conn: &mut Conn) -> Value {
     conn.request_ok(json!({"type": "status", "include_sessions": false}))["warm_agents"].clone()
