@@ -150,6 +150,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
             }
             sweeping(&state, move |state| {
                 crate::gc::log_linked(&state.lock().unwrap().home.clone());
+                prune_claims(&state.lock().unwrap());
                 run_session_gc(state, keep.gone, keep.empty, usize::MAX);
                 run_task_gc(state, keep.task);
                 run_record_gc(state, Some(keep.parked));
@@ -157,6 +158,13 @@ pub(super) fn spawn_sweeps(state: &Shared) {
             .await;
         }
     });
+}
+
+/// Drop the claims that have nothing left to claim.
+fn prune_claims(st: &DaemonState) {
+    if removals_allowed(st) {
+        st.hosted.prune_claims();
+    }
 }
 
 /// Run a sweep off the async workers: it walks and deletes files.
@@ -1141,7 +1149,10 @@ mod tests {
         {
             let st = fx.state.lock().unwrap();
             st.hosted.insert_warm_for_test("ch_warm", "p");
-            assert!(st.hosted.claim_owner("user", Some("/s.jsonl")).is_some());
+            assert!(st
+                .hosted
+                .open_session(1, "user", "/s.jsonl", false)
+                .is_some());
         }
         run_record_gc(&fx.state, Some(0));
         assert_eq!(fx.records(), ["ch_claimed"]);

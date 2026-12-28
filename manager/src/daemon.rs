@@ -1198,10 +1198,15 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         } else {
             None
         };
-        if notice_role == ConnRole::Parent {
-            if let Some(file) = notice_file.as_deref() {
-                st.hosted
-                    .claim_owner(notice_session.as_deref().unwrap_or(""), Some(file));
+        // Still registered: an upgrade may have closed it meanwhile.
+        if let Some(file) = notice_file.as_deref() {
+            if st.conns.contains_key(&conn_id) {
+                st.hosted.open_session(
+                    conn_id,
+                    notice_session.as_deref().unwrap_or(""),
+                    file,
+                    notice_role == ConnRole::Child,
+                );
             }
         }
         (st.started_at_ms, notice)

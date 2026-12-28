@@ -4,6 +4,9 @@
 //! three signals (`agent_start`, `agent_settled`, process exit) plus the
 //! retention timer, and it moves JSONL between the extension and the child.
 
+mod claims;
+mod session_files;
+
 use crate::proto::{self, now_ms, EventKind, ProtoError, E_BAD_REQUEST, E_FORBIDDEN, E_NOT_FOUND};
 use crate::task;
 use serde::{Deserialize, Serialize};
@@ -39,6 +42,9 @@ struct Inner {
     home: PathBuf,
     agents: HashMap<String, Agent>,
     by_file: HashMap<String, String>,
+    /// The session file each connection named in its Hello.
+    open_files: HashMap<u64, session_files::OpenFile>,
+    claims: claims::Claims,
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
 }
@@ -55,6 +61,10 @@ struct Agent {
     residency: String,
     activity: String,
     driver: String,
+    /// The connections of the pis that have this child while `driver` is
+    /// external, the latest last, and the parent it goes back to.
+    claimers: Vec<(u64, String)>,
+    claimed_from: Option<String>,
     pid: u32,
     session_file: Option<String>,
     pi_session_id: Option<String>,
@@ -123,6 +133,8 @@ impl Hosted {
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
+                open_files: HashMap::new(),
+                claims: claims::Claims::new(&home),
                 parent_close: HashMap::new(),
             })),
             notices,
@@ -417,22 +429,6 @@ impl Hosted {
         }
     }
 
-    /// Interactive pi opened a parked session file: the daemon will not respawn it.
-    pub fn claim_owner(&self, session_id: &str, session_file: Option<&str>) -> Option<String> {
-        let mut g = self.inner.lock().unwrap();
-        let id = session_file
-            .and_then(|f| g.by_file.get(f).cloned())
-            .filter(|id| g.agents.get(id).is_some_and(|a| a.residency == "parked"))?;
-        let home = g.home.clone();
-        if let Some(agent) = g.agents.get_mut(&id) {
-            agent.parent_session = session_id.to_string();
-            agent.driver = "external".into();
-            agent.persist(&home);
-            return Some(id);
-        }
-        None
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         &self,
@@ -698,11 +694,16 @@ impl Hosted {
 
     pub fn drop_conn(&self, conn_id: u64) {
         let mut g = self.inner.lock().unwrap();
+        let released = session_files::release(&mut g, conn_id);
         for agent in g.agents.values_mut() {
             agent.watchers.remove(&conn_id);
             if agent.child_conn == Some(conn_id) {
                 agent.child_conn = None;
             }
+        }
+        drop(g);
+        for id in released {
+            self.emit_state(&id);
         }
     }
 
@@ -1029,7 +1030,10 @@ impl Hosted {
             if agent.activity == "running" || agent.activity == "starting" {
                 agent.activity = "idle".into();
             }
-            agent.driver = "parent".into();
+            // A user's pi that has the child keeps it.
+            if agent.claimers.is_empty() {
+                agent.driver = "parent".into();
+            }
             agent.persist(&home);
             (agent.parent_session.clone(), agent.name.clone())
         };
@@ -1375,10 +1379,8 @@ impl Hosted {
     fn load(&self) {
         let home = self.inner.lock().unwrap().home.clone();
         let dir = home.join("agents");
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
+        let mut claimed = false;
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -1410,6 +1412,14 @@ impl Hosted {
                 proto::truncate_utf8_bytes(&disk.last_text, proto::MAX_LAST_TEXT_BYTES);
             agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
+            // A record an earlier version left claimed says so only here, and
+            // the rewrite below drops it.
+            if disk.driver == "external" {
+                if let Some(file) = disk.session_file.as_deref() {
+                    self.inner.lock().unwrap().claims.add(Path::new(file));
+                    claimed = true;
+                }
+            }
             // Before the rewrite below, which moves the mtime.
             agent.idle_since = disk.idle_since.or_else(|| {
                 let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
@@ -1422,6 +1432,12 @@ impl Hosted {
                 g.by_file.insert(file, agent.child_id.clone());
             }
             g.agents.insert(agent.child_id.clone(), agent);
+        }
+        if claimed {
+            let mut g = self.inner.lock().unwrap();
+            if let Err(e) = session_files::sync_claims(&mut g, false) {
+                crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
+            }
         }
     }
 }
@@ -1480,7 +1496,7 @@ fn resolve_id(g: &Inner, session_id: Option<&str>, session_file: Option<&str>) -
             return Some(id);
         }
     }
-    session_file.and_then(|f| g.by_file.get(f).cloned())
+    session_file.and_then(|f| session_files::child_by_file(g, f))
 }
 
 async fn wait_pid_gone(pid: u32) {
@@ -1522,6 +1538,8 @@ impl Agent {
             residency: "none".into(),
             activity: "starting".into(),
             driver: "parent".into(),
+            claimers: Vec::new(),
+            claimed_from: None,
             pid: 0,
             session_file: None,
             pi_session_id: None,
@@ -1614,7 +1632,12 @@ impl Agent {
         let _ = std::fs::create_dir_all(&dir);
         let disk = DiskAgent {
             child_id: self.child_id.clone(),
-            parent_session: self.parent_session.clone(),
+            // The parent's, not a pi's that has the child for now: none is
+            // connected to a daemon that reads this.
+            parent_session: self
+                .claimed_from
+                .clone()
+                .unwrap_or_else(|| self.parent_session.clone()),
             run_id: self.run_id.clone(),
             name: self.name.clone(),
             token: self.token.clone(),

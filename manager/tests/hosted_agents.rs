@@ -88,6 +88,47 @@ fn hosted_prompt_is_relayed_and_lookup_sees_the_session() {
 }
 
 #[test]
+fn a_users_pi_that_opens_a_parked_childs_file_has_it_until_it_leaves() {
+    let home = Home::new("hosted-claim");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-parent");
+    spawn_fake(&home, &mut parent, "ch_0000000a");
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0000000a"}));
+    // The stand-in wrote nothing; a child's pi would have.
+    let file = home.path.join("ch_0000000a.jsonl");
+    fs::write(&file, "conversation").unwrap();
+
+    let mut user = home.connect();
+    user.hello(
+        json!({"type": "hello", "client_kind": "extension", "session_id": "sess-user",
+        "pi_pid": std::process::id(), "session_file": file}),
+    );
+    let held = |conn: &mut Conn| {
+        conn.request_ok(json!({"type": "hosted_lookup", "session_id": "ch_0000000a"}))["hosted"]
+            .clone()
+    };
+    let seen = held(&mut user);
+    assert_eq!(seen["driver"], "external", "{seen}");
+    assert_eq!(seen["parent_session"], "sess-user", "{seen}");
+    let refused = parent.request(json!({"type": "agent_input", "child_id": "ch_0000000a",
+        "op": "prompt", "text": "hi", "source": "parent"}));
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    let claims: Vec<std::path::PathBuf> =
+        serde_json::from_slice(&fs::read(home.path.join("claimed-sessions.json")).unwrap())
+            .unwrap();
+    assert_eq!(claims, [file.canonicalize().unwrap()]);
+
+    drop(user);
+    let back = poll_until(Duration::from_secs(5), || {
+        let seen = held(&mut parent);
+        (seen["driver"] == "parent").then_some(seen)
+    })
+    .expect("the child goes back to its parent");
+    assert_eq!(back["parent_session"], "sess-parent", "{back}");
+}
+
+#[test]
 fn a_warm_agent_keeps_the_daemon_alive_after_its_parent_disconnects() {
     let home = Home::new("hosted-lifetime");
     let daemon = home.start_daemon();
