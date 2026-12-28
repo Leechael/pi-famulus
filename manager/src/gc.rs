@@ -243,6 +243,52 @@ pub fn owner_alive(session_dir: &Path) -> bool {
 pub struct Candidate {
     pub sid: String,
     pub path: PathBuf,
+    /// The records the scan answered for, `None` if a later write might not
+    /// show.
+    agents: Option<AgentsStamp>,
+}
+
+impl Candidate {
+    fn new(sid: String, path: PathBuf, now: u64) -> Self {
+        let agents = settled_agents_stamp(&path, now);
+        Self { sid, path, agents }
+    }
+
+    /// Whether the scan's answer about owed wakes still holds. Looks, and
+    /// reads nothing: the daemon asks under its state lock.
+    pub(crate) fn records_unchanged(&self) -> bool {
+        self.agents.is_some() && self.agents == agents_stamp(&self.path)
+    }
+}
+
+/// `<session dir>/agents` as one stat finds it. Every extension that writes
+/// `wake_due` replaces a record by rename (the daemon writes none), and each
+/// rename or unlink moves the directory's mtime. Older extensions rewrote in
+/// place, but knew no `wake_due` to add.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentsStamp {
+    Absent,
+    Modified(SystemTime),
+}
+
+/// `None`: it cannot be looked at.
+fn agents_stamp(session_dir: &Path) -> Option<AgentsStamp> {
+    match fs::metadata(session_dir.join("agents")) {
+        Ok(meta) => meta.modified().ok().map(AgentsStamp::Modified),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(AgentsStamp::Absent),
+        Err(_) => None,
+    }
+}
+
+/// The stamp, if a write from now on is sure to change it: file times are
+/// coarse, so one taken within [`MTIME_SLACK_MS`] of its mtime is not.
+fn settled_agents_stamp(session_dir: &Path, now: u64) -> Option<AgentsStamp> {
+    agents_stamp(session_dir).filter(|stamp| match stamp {
+        AgentsStamp::Absent => true,
+        AgentsStamp::Modified(at) => at
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|d| (d.as_millis() as u64).saturating_add(MTIME_SLACK_MS) < now),
+    })
 }
 
 /// Where committed session directories are renamed to. Deliberately outside
@@ -265,10 +311,16 @@ pub fn empty_trash(home: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Agent records this thread has read for [`owes_wake`].
+    pub(crate) static RECORD_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a finished agent of the session still owes its parent the
 /// completion wake (`docs/decisions/async-rejection-delivery.md`). What
 /// cannot be read is taken to; what does not parse, not.
-pub(crate) fn owes_wake(session_dir: &Path) -> bool {
+fn owes_wake(session_dir: &Path) -> bool {
     #[derive(serde::Deserialize)]
     struct Record {
         status: Option<String>,
@@ -285,6 +337,8 @@ pub(crate) fn owes_wake(session_dir: &Path) -> bool {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             return false;
         }
+        #[cfg(test)]
+        RECORD_READS.with(|n| n.set(n.get() + 1));
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<Record>(&bytes).is_ok_and(|r| {
                 r.wake_due
@@ -337,8 +391,8 @@ pub fn scan_tiered_at(
     let Ok(dirs) = fs::read_dir(home.join("sessions")) else {
         return found;
     };
-    let mut kept_empty: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
-    let mut kept_artifacts: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
+    let mut kept_empty: Vec<(u64, Candidate)> = Vec::new();
+    let mut kept_artifacts: Vec<(u64, Candidate)> = Vec::new();
     for d in dirs.flatten() {
         if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
@@ -353,43 +407,42 @@ pub fn scan_tiered_at(
         if owner_alive(&path) {
             continue;
         }
-        let has_artifacts = session_dir_has_artifacts(&path);
+        // Stamped before anything in it is read.
+        let candidate = Candidate::new(sid, path, now);
+        let path = &candidate.path;
+        let has_artifacts = session_dir_has_artifacts(path);
         let ttl = if has_artifacts {
             retention_ms
         } else {
             empty_retention_ms
         };
-        let last = last_activity_ms(&path);
+        let last = last_activity_ms(path);
         if now.saturating_sub(last) >= ttl {
-            if !(has_artifacts && owes_wake(&path)) {
-                found.push(Candidate { sid, path });
+            if !(has_artifacts && owes_wake(path)) {
+                found.push(candidate);
             }
             continue;
         }
         if has_artifacts {
-            kept_artifacts.push((last, sid, path));
+            kept_artifacts.push((last, candidate));
         } else {
-            kept_empty.push((last, sid, path));
+            kept_empty.push((last, candidate));
         }
     }
     // Enforce cardinality caps oldest-first so burst workloads cannot blow disk/RAM.
     if kept_empty.len() > max_empty {
-        kept_empty.sort_by_key(|(ts, _, _)| *ts);
+        kept_empty.sort_by_key(|(ts, _)| *ts);
         let excess = kept_empty.len() - max_empty;
-        for (_, sid, path) in kept_empty.into_iter().take(excess) {
-            found.push(Candidate { sid, path });
-        }
+        found.extend(kept_empty.into_iter().take(excess).map(|(_, c)| c));
     }
     // Read only when the cap bites: it takes every record of every session.
     if kept_artifacts.len() > max_retained {
-        kept_artifacts.retain(|(_, _, path)| !owes_wake(path));
+        kept_artifacts.retain(|(_, c)| !owes_wake(&c.path));
     }
     if kept_artifacts.len() > max_retained {
-        kept_artifacts.sort_by_key(|(ts, _, _)| *ts);
+        kept_artifacts.sort_by_key(|(ts, _)| *ts);
         let excess = kept_artifacts.len() - max_retained;
-        for (_, sid, path) in kept_artifacts.into_iter().take(excess) {
-            found.push(Candidate { sid, path });
-        }
+        found.extend(kept_artifacts.into_iter().take(excess).map(|(_, c)| c));
     }
     found.sort_by(|a, b| a.sid.cmp(&b.sid));
     found

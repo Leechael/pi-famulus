@@ -1964,9 +1964,11 @@ const SESSION_GC_COMMIT_BATCH: usize = 256;
 ///
 /// Spared: sessions active now, sessions that connected or disconnected after
 /// `since` (`activity_seq` before the scan), sessions whose owning pi is alive
-/// ([`crate::gc::owner_alive`]) or that owe a wake now
-/// ([`crate::gc::owes_wake`]), and all of them during the post-upgrade grace
-/// (`hold_idle`), when restored sessions have not reconnected yet.
+/// ([`crate::gc::owner_alive`]), sessions whose agent records may have changed
+/// since the scan found no wake owed
+/// ([`crate::gc::Candidate::records_unchanged`]; a later sweep reads them
+/// again), and all of them during the post-upgrade grace (`hold_idle`), when
+/// restored sessions have not reconnected yet. No agent record is read here.
 fn commit_session_removals(
     st: &mut DaemonState,
     batch: &[crate::gc::Candidate],
@@ -1984,12 +1986,12 @@ fn commit_session_removals(
     let mut removed = Vec::new();
     for c in batch {
         let seen_since = st.sessions.get(&c.sid).is_some_and(|s| s.activity > since);
-        // The owner before the wake: a pi records the wake before it lets go
-        // of its marker, so one found gone has written all it will.
+        // The owner before the records: a pi records the wake before it lets
+        // go of its marker, so one found gone has written all it will.
         if seen_since
             || active.contains(&c.sid)
             || crate::gc::owner_alive(&c.path)
-            || crate::gc::owes_wake(&c.path)
+            || !c.records_unchanged()
         {
             continue;
         }
@@ -7500,6 +7502,7 @@ mod tests {
         let dir = home.join("sessions").join(sid);
         std::fs::create_dir_all(dir.join("agents")).unwrap();
         write_agent_record(&dir, false);
+        age_dir(&dir.join("agents"));
         let owner = serde_json::json!({"pid": pid, "started_at": 1, "extension_version": "t"});
         std::fs::write(dir.join("owner.json"), owner.to_string()).unwrap();
     }
@@ -7570,6 +7573,58 @@ mod tests {
         assert_eq!(removed, ["unchanged"]);
         assert!(home.join("sessions/owes/agents/ch_0000000a.json").is_file());
         assert!(!home.join("sessions/unchanged").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Put a directory's mtime well behind the clock, as of a session at rest.
+    fn age_dir(dir: &std::path::Path) {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS: without it a directory does not open.
+            options.write(true).custom_flags(0x0200_0000);
+        }
+        let at = std::time::SystemTime::now() - Duration::from_secs(10);
+        options.open(dir).unwrap().set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn committing_a_session_removal_reads_no_agent_record() {
+        let home = gc_home("commit-reads");
+        let dead = dead_pid();
+        for sid in ["a", "b", "c"] {
+            gone_session(&home, sid, dead);
+        }
+        let (state, found, since) = scan_gone(&home);
+        let reads = || crate::gc::RECORD_READS.with(std::cell::Cell::get);
+        let before = reads();
+        assert!(before > 0, "the scan reads the records");
+
+        let removed = commit_session_removals(&mut state.lock().unwrap(), &found, since);
+
+        assert_eq!(removed, ["a", "b", "c"]);
+        assert_eq!(reads(), before);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// File times are too coarse to show a second write this close.
+    #[test]
+    fn a_session_whose_records_were_just_written_waits_for_a_later_sweep() {
+        let home = gc_home("commit-fresh");
+        gone_session(&home, "s", dead_pid());
+        let agents = home.join("sessions/s/agents");
+        write_agent_record(&home.join("sessions/s"), false);
+        let (state, found, since) = scan_gone(&home);
+        assert!(commit_session_removals(&mut state.lock().unwrap(), &found, since).is_empty());
+        assert!(agents.is_dir());
+
+        age_dir(&agents);
+        let found = crate::gc::scan_tiered(&home, &HashSet::new(), 0, 0);
+        let removed = commit_session_removals(&mut state.lock().unwrap(), &found, since);
+        assert_eq!(removed, ["s"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
