@@ -240,6 +240,14 @@ const START_KEYS_MAX: usize = 512;
 /// Bytes the `status` session list may take of the 4 MiB frame.
 const STATUS_SESSIONS_BUDGET: usize = 2 * 1024 * 1024;
 
+/// How deep the `record` or `request` of an event may be for its frame to go
+/// as it is, and how deep a trimmed one is left.
+const PAYLOAD_MAX_DEPTH: usize = 64;
+/// The same for the `usage` a trimmed record keeps.
+const USAGE_MAX_DEPTH: usize = 8;
+/// Longest identifier or path a cut event carries.
+const EVENT_ID_MAX_BYTES: usize = 4 << 10;
+
 /// Longest error message a reply carries.
 const ERROR_MESSAGE_MAX_BYTES: usize = 64 * 1024;
 
@@ -2384,8 +2392,228 @@ fn encode_event(kind: &EventKind) -> OutFrame {
     OutFrame::plain(encode_event_bytes(kind))
 }
 
-fn encode_event_bytes(kind: &EventKind) -> Arc<Vec<u8>> {
-    Arc::new(encode(&Event::new(kind.clone())))
+/// Every event frame is built here, so that its readers can take it: within
+/// `MAX_FRAME_SIZE`, and its payload within [`PAYLOAD_MAX_DEPTH`], since a
+/// frame parses only 127 levels deep and its envelope is one of them. What is
+/// not is cut down instead of being dropped by the writer or refused by the
+/// reader. An intercom frame is left whole: [`relay_push`] tells its sender
+/// that it did not fit.
+// deferred: refusing ids over `EVENT_ID_MAX_BYTES` where they come in; only an event too large for a frame has them cut | impact: a decision request with such a `request_id` is named by a cut one, so the reply finds nothing and the child waits out the 10 minutes | trigger: a client that makes ids that long
+fn encode_event_bytes(event: &EventKind) -> Arc<Vec<u8>> {
+    let bytes = event_bytes(event);
+    let original = bytes.len();
+    let fits = original <= MAX_FRAME_SIZE as usize;
+    let cut_id = |id: &str| truncate_utf8_bytes(id, EVENT_ID_MAX_BYTES);
+    Arc::new(match event {
+        EventKind::AgentRpc { child_id, record }
+            if !fits || deeper_than(record, PAYLOAD_MAX_DEPTH) =>
+        {
+            encode_trimmed_rpc(&cut_id(child_id), record, original)
+        }
+        EventKind::AgentUi { child_id, request }
+            if !fits || deeper_than(request, PAYLOAD_MAX_DEPTH) =>
+        {
+            let mut named = serde_json::json!({
+                "id": request.get("id").filter(|v| !v.is_object() && !v.is_array()),
+                "method": request.get("method").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                "truncated": true,
+                "original_bytes": original,
+            });
+            cut_event_strings(&mut named, "");
+            event_bytes(&EventKind::AgentUi {
+                child_id: cut_id(child_id),
+                request: named,
+            })
+        }
+        EventKind::Intercom { .. } => bytes,
+        _ if fits => bytes,
+        // The client frames the records' lines from the chunk again.
+        EventKind::Output {
+            task_id,
+            chunk,
+            next_cursor,
+            monitor_records: Some(records),
+            ..
+        } => {
+            return encode_event_bytes(&EventKind::Output {
+                task_id: task_id.clone(),
+                chunk: chunk.clone(),
+                next_cursor: *next_cursor,
+                monitor_records: None,
+                monitor_records_dropped: Some(records.len() as u64),
+            })
+        }
+        // What is left holds only strings.
+        _ => {
+            let mut value = serde_json::json!(event);
+            cut_event_strings(&mut value, "");
+            serde_json::from_value::<EventKind>(value).map_or(bytes, |cut| event_bytes(&cut))
+        }
+    })
+}
+
+/// An event's frame as it is, whatever its size.
+fn event_bytes(kind: &EventKind) -> Vec<u8> {
+    encode(&Event::new(kind.clone()))
+}
+
+/// `value` with its payload cut down: strings to `text` bytes, arrays and
+/// objects to `items` entries. What names a part of it stays, as do the other
+/// lifecycle fields, cut down like any value.
+fn trim_payload(
+    value: &serde_json::Value,
+    text: usize,
+    items: usize,
+    depth: usize,
+) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(truncate_utf8_bytes(s, text)),
+        Value::Array(_) | Value::Object(_) if depth == 0 => Value::Null,
+        Value::Array(list) => list
+            .iter()
+            .take(items)
+            .map(|v| trim_payload(v, text, items, depth - 1))
+            .collect(),
+        Value::Object(fields) => {
+            let mut others = 0;
+            let kept = fields.iter().filter_map(|(key, v)| {
+                let v = match key.as_str() {
+                    // A name only while it is a plain value: anything nested
+                    // under such a key is payload like the rest.
+                    "type" | "id" | "role" | "toolCallId" | "toolName" | "stopReason"
+                        if !v.is_object() && !v.is_array() =>
+                    {
+                        trim_payload(v, EVENT_ID_MAX_BYTES, items, 0)
+                    }
+                    "usage" | "isError" | "aborted" | "message" | "errorMessage" | "content"
+                    | "args" => trim_payload(v, text, items, depth - 1),
+                    _ => {
+                        others += 1;
+                        if others > items {
+                            return None;
+                        }
+                        trim_payload(v, text, items, depth - 1)
+                    }
+                };
+                Some((key.clone(), v))
+            });
+            Value::Object(kept.collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Copy onto `trimmed` what says which event `record` is, of what and how it
+/// ended: its own fields and its `message`'s, however large the rest of either.
+/// Identifiers are cut to [`EVENT_ID_MAX_BYTES`], never dropped. No deeper
+/// `message` is looked at: what is kept must not grow with the record's depth.
+fn keep_identity(trimmed: &mut serde_json::Value, record: &serde_json::Value, usage: bool) {
+    keep_fields(trimmed, record, usage);
+    let Some(message) = record.get("message").filter(|m| m.is_object()) else {
+        return;
+    };
+    let mut kept = serde_json::json!({});
+    keep_fields(&mut kept, message, usage);
+    let (Some(kept), Some(fields)) = (kept.as_object_mut(), trimmed.as_object_mut()) else {
+        return;
+    };
+    if !kept.is_empty() {
+        let into = fields
+            .entry("message")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(into) = into.as_object_mut() {
+            into.append(kept);
+        }
+    }
+}
+
+/// [`keep_identity`] for one level.
+fn keep_fields(trimmed: &mut serde_json::Value, record: &serde_json::Value, usage: bool) {
+    for key in [
+        "type",
+        "id",
+        "role",
+        "toolCallId",
+        "toolName",
+        "stopReason",
+        "isError",
+        "aborted",
+    ] {
+        if let Some(v) = record.get(key).filter(|v| !v.is_object() && !v.is_array()) {
+            trimmed[key] = trim_payload(v, EVENT_ID_MAX_BYTES, 0, 0);
+        }
+    }
+    if let Some(v) = record.get("usage").filter(|_| usage) {
+        trimmed["usage"] = trim_payload(v, 64, 16, USAGE_MAX_DEPTH);
+    }
+}
+
+/// An oversized `agent_rpc` record: the same event, marked
+/// `payload_truncated`, with as much of its payload as fits a frame.
+fn encode_trimmed_rpc(child_id: &str, record: &serde_json::Value, original: usize) -> Vec<u8> {
+    let encode = |mut record: serde_json::Value| {
+        if let Some(fields) = record.as_object_mut() {
+            fields.insert("payload_truncated".into(), true.into());
+            fields.insert("original_bytes".into(), original.into());
+        }
+        event_bytes(&EventKind::AgentRpc {
+            child_id: child_id.to_string(),
+            record,
+        })
+    };
+    let fits = |frame: &Vec<u8>| frame.len() <= MAX_FRAME_SIZE as usize;
+    let identified = |mut trimmed: serde_json::Value, usage: bool| {
+        if trimmed.is_object() {
+            keep_identity(&mut trimmed, record, usage);
+        }
+        encode(trimmed)
+    };
+    for (text, items) in [(64 << 10, 1_000), (4 << 10, 100), (256, 8), (64, 0)] {
+        let frame = identified(trim_payload(record, text, items, PAYLOAD_MAX_DEPTH), true);
+        if fits(&frame) {
+            return frame;
+        }
+    }
+    // No payload at all. Without `usage` this is a handful of bounded strings.
+    let frame = identified(serde_json::json!({}), true);
+    if fits(&frame) {
+        return frame;
+    }
+    identified(serde_json::json!({}), false)
+}
+
+/// Cut every string of an oversized event: free text to
+/// [`MAX_LAST_TEXT_BYTES`], ids, names and paths to [`EVENT_ID_MAX_BYTES`].
+/// `record` and `request` are payload, trimmed by their own rules.
+fn cut_event_strings(value: &mut serde_json::Value, key: &str) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            let max = match key {
+                "command" | "chunk" | "message" | "last_text" => MAX_LAST_TEXT_BYTES,
+                _ => EVENT_ID_MAX_BYTES,
+            };
+            *s = truncate_utf8_bytes(s, max);
+        }
+        Value::Array(list) => list.iter_mut().for_each(|v| cut_event_strings(v, key)),
+        Value::Object(fields) => fields
+            .iter_mut()
+            .filter(|(key, _)| !matches!(key.as_str(), "record" | "request"))
+            .for_each(|(key, v)| cut_event_strings(v, key)),
+        _ => {}
+    }
+}
+
+/// Whether `value` holds objects and arrays more than `levels` deep.
+fn deeper_than(value: &serde_json::Value, levels: usize) -> bool {
+    use serde_json::Value;
+    let below = |v| deeper_than(v, levels - 1);
+    match value {
+        Value::Array(list) => levels == 0 || list.iter().any(below),
+        Value::Object(fields) => levels == 0 || fields.values().any(below),
+        _ => false,
+    }
 }
 
 fn access_for(st: &DaemonState, conn_id: u64) -> Result<Access, ProtoError> {
@@ -3876,6 +4104,7 @@ fn queue_output_replay(
                 chunk: String::new(),
                 next_cursor: cursor,
                 monitor_records: Some(records),
+                monitor_records_dropped: None,
             });
             if tx.try_send(OutFrame::output(ev, task_id, cursor)).is_err() {
                 return;
@@ -3908,6 +4137,7 @@ fn queue_output_replay(
             chunk: String::from_utf8_lossy(chunk).into_owned(),
             next_cursor: cursor,
             monitor_records: monitor.and_then(|m| m.replay(start, cursor)),
+            monitor_records_dropped: None,
         });
         if tx.try_send(OutFrame::output(ev, task_id, cursor)).is_err() {
             break; // queue full: the client catches up with output(cursor)
@@ -5136,6 +5366,7 @@ fn emit_monitor_output(
         chunk: String::from_utf8_lossy(bytes.unwrap_or_default()).into_owned(),
         next_cursor: cursor,
         monitor_records: records,
+        monitor_records_dropped: None,
     });
     for cid in watchers {
         if let Some(h) = st.conns.get(&cid) {
@@ -6339,6 +6570,466 @@ mod tests {
             .unwrap()
             .starts_with("unknown session xxx"));
         assert_eq!(read[2]["ok"], true);
+    }
+
+    fn delivered_record(record: serde_json::Value) -> (usize, serde_json::Value) {
+        let frame = encode_event(&EventKind::AgentRpc {
+            child_id: "ch_0000000a".into(),
+            record,
+        });
+        let event: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+        (frame.bytes.len(), event["record"].clone())
+    }
+
+    /// The extension pairs a tool's end with its start by `toolCallId`.
+    #[test]
+    fn a_trimmed_agent_event_keeps_its_lifecycle_fields() {
+        let big = "x".repeat(MAX_FRAME_SIZE as usize);
+        let call = "call_".repeat(100);
+        let (len, record) = delivered_record(serde_json::json!({
+            "type": "tool_execution_end", "toolCallId": call, "toolName": "read",
+            "isError": true, "args": {"path": "/a"},
+            "result": {"content": [{"type": "text", "text": big}]},
+        }));
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(record["type"], "tool_execution_end");
+        assert_eq!(record["toolCallId"], serde_json::json!(call));
+        assert_eq!(record["toolName"], "read");
+        assert_eq!(record["isError"], true);
+        assert_eq!(record["args"], serde_json::json!({"path": "/a"}));
+        assert_eq!(record["payload_truncated"], true);
+
+        // Too many parts for any per-string cut to be enough.
+        let parts: Vec<_> = (0..200_000)
+            .map(|_| serde_json::json!({"type": "text", "text": "y".repeat(40)}))
+            .collect();
+        let (len, record) = delivered_record(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "stopReason": "error", "errorMessage": "boom",
+                "usage": {"input": 7, "output": 9}, "content": parts,
+            },
+        }));
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(record["type"], "message_end");
+        assert_eq!(record["message"]["role"], "assistant");
+        assert_eq!(record["message"]["stopReason"], "error");
+        assert_eq!(record["message"]["errorMessage"], "boom");
+        assert_eq!(record["message"]["usage"]["output"], 9);
+        assert_eq!(record["payload_truncated"], true);
+
+        let small = serde_json::json!({"type": "tool_execution_end", "toolCallId": "c"});
+        assert_eq!(delivered_record(small.clone()).1, small);
+    }
+
+    /// A child's record arrives as deep as the parser lets one be, and every
+    /// level of `message` may claim an identity of its own.
+    #[test]
+    fn a_trimmed_agent_event_fits_however_deep_its_messages_go() {
+        // Six bytes each once escaped, so no cut by length bounds the frame.
+        let id = "\u{1}".repeat(EVENT_ID_MAX_BYTES);
+        let mut level = serde_json::Map::new();
+        for key in ["type", "id", "role", "toolCallId", "toolName", "stopReason"] {
+            level.insert(key.into(), id.clone().into());
+        }
+        let level = serde_json::Value::Object(level).to_string();
+        let open = level.trim_end_matches('}');
+        let nested = |levels: usize| {
+            let line = format!(
+                "{}{level}{}",
+                format!("{open},\"message\":").repeat(levels - 1),
+                "}".repeat(levels - 1)
+            );
+            serde_json::from_str::<serde_json::Value>(&line)
+        };
+        assert!(nested(128).is_err(), "the input can be deeper than tested");
+
+        let frame = encode_event(&EventKind::AgentRpc {
+            child_id: "ch_0000000a".into(),
+            record: nested(127).unwrap(),
+        });
+
+        let len = frame.bytes.len();
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        let event: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+        let record = &event["record"];
+        assert_eq!(record["payload_truncated"], true);
+        assert!(record["message"]["role"]
+            .as_str()
+            .is_some_and(|role| role.starts_with('\u{1}')));
+    }
+
+    /// Whatever any field of an event holds, a client gets a frame it can
+    /// read, naming what the event is about.
+    #[test]
+    fn every_event_fits_a_frame_whatever_its_fields_hold() {
+        // Six bytes each once escaped, and past the limit on its own.
+        let big = "\u{1}".repeat(MAX_FRAME_SIZE as usize / 4);
+        let text = || big.clone();
+        let some = || Some(big.clone());
+        let child = ["child_id"];
+        let task = ["task_id"];
+        let cases: Vec<(EventKind, &[&str])> = vec![
+            (
+                EventKind::TaskStarted {
+                    task_id: text(),
+                    kind: TaskKind::Shell,
+                    command: text(),
+                    pid: 1,
+                    ts: 1,
+                    origin: Some(crate::proto::Origin {
+                        via: text(),
+                        child_id: some(),
+                        run_id: some(),
+                    }),
+                },
+                &["task_id", "/origin/child_id"],
+            ),
+            (
+                EventKind::Output {
+                    task_id: text(),
+                    chunk: text(),
+                    next_cursor: 1,
+                    monitor_records: None,
+                    monitor_records_dropped: None,
+                },
+                &task,
+            ),
+            (
+                EventKind::TaskExited {
+                    task_id: text(),
+                    exit_code: None,
+                    signal: some(),
+                    duration_ms: 1,
+                    output_path: text(),
+                    output_size: 1,
+                    ts: 1,
+                    end_reason: some(),
+                },
+                &task,
+            ),
+            (
+                EventKind::AgentRpc {
+                    child_id: text(),
+                    record: serde_json::json!({"type": "message_end", "text": text()}),
+                },
+                &child,
+            ),
+            (
+                EventKind::AgentState {
+                    child_id: text(),
+                    residency: text(),
+                    activity: text(),
+                    driver: text(),
+                    pid: 1,
+                    session_file: some(),
+                    cache_expires_at: None,
+                    session_id: some(),
+                    cache_lifetime_ms: None,
+                    pi_version: some(),
+                },
+                &child,
+            ),
+            (
+                EventKind::AgentCommsEvent {
+                    child_id: text(),
+                    request_id: text(),
+                    reason: text(),
+                    message: text(),
+                    name: text(),
+                },
+                &["child_id", "request_id"],
+            ),
+            (
+                EventKind::AgentDetach {
+                    child_id: text(),
+                    name: text(),
+                    last_text: text(),
+                },
+                &child,
+            ),
+            (
+                EventKind::AgentUi {
+                    child_id: text(),
+                    request: serde_json::json!({"id": text(), "method": text()}),
+                },
+                &["child_id", "/request/id"],
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (event, routes) in cases {
+            let frame = encode_event(&event);
+            let sent: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+            let name = sent["event"].as_str().unwrap().to_string();
+            if frame.bytes.len() > MAX_FRAME_SIZE as usize {
+                wrong.push(format!("{name}: {} bytes", frame.bytes.len()));
+            }
+            for route in routes {
+                let id = match route.starts_with('/') {
+                    true => sent.pointer(route),
+                    false => sent.get(route),
+                };
+                let id = id.and_then(|v| v.as_str()).unwrap_or_default();
+                if !(id.len() > 4000 && big.starts_with(id.trim_end_matches('…'))) {
+                    wrong.push(format!("{name}: {route} lost"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The fallback for a dialog names it, however long its names are.
+    #[test]
+    fn a_trimmed_ui_request_fits_whatever_it_is_named() {
+        let big = "x".repeat(MAX_FRAME_SIZE as usize);
+
+        let frame = encode_event(&EventKind::AgentUi {
+            child_id: "ch_0000000a".into(),
+            request: serde_json::json!({"id": big, "method": big}),
+        });
+
+        let len = frame.bytes.len();
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        let event: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+        assert_eq!(event["request"]["truncated"], true);
+        let id = event["request"]["id"].as_str().expect("id");
+        assert!(big.starts_with(id.trim_end_matches('…')) && id.len() > 4000);
+    }
+
+    /// However large the payload, and wherever in it: the event still says
+    /// what it is and of which call.
+    #[test]
+    fn a_trimmed_agent_event_keeps_its_identity_whatever_the_payload_holds() {
+        let big = "x".repeat(MAX_FRAME_SIZE as usize);
+        let many: Vec<_> = (0..200_000).map(|i| format!("{i:032}")).collect();
+        for args in [
+            serde_json::json!({"id": big}),
+            serde_json::json!({"usage": {"all": many}}),
+            serde_json::json!({"type": many, "toolName": {"deeper": big}}),
+        ] {
+            let (len, record) = delivered_record(serde_json::json!({
+                "type": "tool_execution_end", "toolCallId": "call_1", "toolName": "read",
+                "isError": true, "args": args,
+            }));
+            assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+            assert_eq!(record["type"], "tool_execution_end");
+            assert_eq!(record["toolCallId"], "call_1");
+            assert_eq!(record["toolName"], "read");
+            assert_eq!(record["isError"], true);
+        }
+
+        // An identifier too long to carry is cut, not dropped.
+        let (len, record) = delivered_record(serde_json::json!({
+            "type": "message_end",
+            "toolCallId": big,
+            "message": {
+                "role": "toolResult", "toolCallId": "call_2", "toolName": big,
+                "stopReason": "stop", "usage": {"output": 9},
+                "content": [{"type": "text", "id": big}],
+            },
+        }));
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(record["type"], "message_end");
+        let cut = record["toolCallId"].as_str().expect("toolCallId");
+        assert!(cut.len() <= 4096, "{}", cut.len());
+        assert!(cut.len() > 4000 && big.starts_with(cut.trim_end_matches('…')));
+        assert_eq!(record["message"]["role"], "toolResult");
+        assert_eq!(record["message"]["toolCallId"], "call_2");
+        assert_eq!(record["message"]["stopReason"], "stop");
+        assert_eq!(record["message"]["usage"]["output"], 9);
+        assert!(record["message"]["toolName"]
+            .as_str()
+            .is_some_and(|n| n.len() <= 4096));
+    }
+
+    /// As `top` reads a frame, and as the protocol's own type: both give up
+    /// past 127 levels.
+    fn readable(frame: &OutFrame) -> Result<serde_json::Value, String> {
+        let len = frame.bytes.len();
+        if len > MAX_FRAME_SIZE as usize {
+            return Err(format!("{len} bytes"));
+        }
+        serde_json::from_slice::<crate::proto::Event>(&frame.bytes).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&frame.bytes).map_err(|e| e.to_string())
+    }
+
+    /// `levels` objects, each the `message` of the one before, as a child's
+    /// line is parsed.
+    fn nested_messages(level: serde_json::Value, levels: usize) -> serde_json::Value {
+        let level = level.to_string();
+        let open = level.trim_end_matches('}');
+        let line = format!(
+            "{}{level}{}",
+            format!("{open},\"message\":").repeat(levels - 1),
+            "}".repeat(levels - 1)
+        );
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// The envelope is a level of its own, so a record as deep as a child's
+    /// line may be is one too deep for its reader.
+    #[test]
+    fn a_frame_is_shallow_enough_to_read_however_deep_its_payload() {
+        let kind = |text: String| {
+            let mut record = serde_json::json!({"text": text});
+            for _ in 0..126 {
+                record = serde_json::json!({"type": "message_end", "message": record});
+            }
+            record
+        };
+        for text in ["x".repeat(MAX_FRAME_SIZE as usize + 1), "small".into()] {
+            let record = kind(text);
+            serde_json::from_str::<serde_json::Value>(&record.to_string()).expect("a line");
+            let child = || "ch_0000000a".to_string();
+            for event in [
+                EventKind::AgentRpc {
+                    child_id: child(),
+                    record: record.clone(),
+                },
+                EventKind::AgentUi {
+                    child_id: child(),
+                    request: record.clone(),
+                },
+            ] {
+                let sent = readable(&encode_event(&event)).expect("readable");
+                if let Some(record) = sent.get("record") {
+                    assert_eq!(record["payload_truncated"], true);
+                    assert_eq!(record["type"], "message_end");
+                }
+            }
+        }
+    }
+
+    /// Trimmed to a readable depth, `usage` and all.
+    #[test]
+    fn a_deep_usage_is_cut_with_the_rest() {
+        let mut usage = serde_json::json!(1);
+        for _ in 0..125 {
+            usage = serde_json::json!({"input": usage});
+        }
+        let event = EventKind::AgentRpc {
+            child_id: "ch_0000000a".into(),
+            record: serde_json::json!({"type": "message_end", "message": {
+                "role": "assistant", "usage": usage,
+                "content": "x".repeat(MAX_FRAME_SIZE as usize),
+            }}),
+        };
+        let sent = readable(&encode_event(&event)).expect("readable");
+        assert_eq!(sent["record"]["message"]["role"], "assistant");
+    }
+
+    #[test]
+    fn output_with_too_many_records_is_sent_without_them_and_says_so() {
+        let record = crate::monitor::MonitorOutputRecord {
+            version: 1,
+            kind: "line".into(),
+            observed_at: 1,
+            cursor_start: 0,
+            cursor_end: 1,
+            preview: "p".repeat(2_000),
+            truncated: true,
+            fingerprint: None,
+            timestamp_fingerprint: None,
+        };
+        let event: EventKind = serde_json::from_value(serde_json::json!({
+            "event": "output", "task_id": "mon_00000001", "chunk": "c".repeat(100_000),
+            "next_cursor": 100_000, "monitor_records": vec![record; 3_000],
+        }))
+        .unwrap();
+
+        let sent = readable(&encode_event(&event)).expect("readable");
+        assert_eq!(sent.get("monitor_records"), None);
+        assert_eq!(sent["monitor_records_dropped"], 3_000);
+        // Whole: the client frames the lines from it.
+        assert_eq!(sent["chunk"], "c".repeat(100_000));
+        assert_eq!(sent["next_cursor"], 100_000);
+    }
+
+    #[test]
+    fn a_trimmed_record_invents_no_message() {
+        let mut level = serde_json::Map::new();
+        for key in ["type", "id", "role", "toolCallId", "toolName", "stopReason"] {
+            level.insert(key.into(), "\u{1}".repeat(EVENT_ID_MAX_BYTES).into());
+        }
+        // No kept field of its own, and too much below to carry.
+        let (len, record) = delivered_record(serde_json::json!({
+            "type": "message_end",
+            "message": {"message": nested_messages(level.into(), 100)},
+        }));
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(record["payload_truncated"], true);
+        assert_eq!(record.get("message"), None);
+    }
+
+    /// Every variant of an event, small and oversized or deep, parses back.
+    #[test]
+    fn every_event_variant_is_sent_as_a_frame_its_reader_parses() {
+        let big = "\u{1}".repeat(MAX_FRAME_SIZE as usize / 4);
+        let deep = nested_messages(serde_json::json!({"type": "x"}), 127);
+        let mut wrong = Vec::new();
+        for text in ["t".to_string(), big] {
+            let t = || text.clone();
+            let mut events = vec![
+                serde_json::json!({"event": "task_started", "task_id": t(), "kind": "shell",
+                    "command": t(), "pid": 1, "ts": 1, "origin": {"via": t()}}),
+                serde_json::json!({"event": "output", "task_id": t(), "chunk": t(),
+                    "next_cursor": 1, "monitor_records": []}),
+                serde_json::json!({"event": "task_exited", "task_id": t(), "exit_code": 0,
+                    "signal": t(), "duration_ms": 1, "output_path": t(), "output_size": 1,
+                    "ts": 1, "end_reason": t()}),
+                serde_json::json!({"event": "session_rebound"}),
+                serde_json::json!({"event": "agent_rpc", "child_id": t(), "record": {"a": t()}}),
+                serde_json::json!({"event": "agent_state", "child_id": t(), "residency": t(),
+                    "activity": t(), "driver": t(), "pid": 1, "session_file": t()}),
+                serde_json::json!({"event": "agent_comms", "child_id": t(), "request_id": t(),
+                    "reason": t(), "message": t(), "name": t()}),
+                serde_json::json!({"event": "agent_detach", "child_id": t(), "name": t(),
+                    "last_text": t()}),
+                serde_json::json!({"event": "agent_ui", "child_id": t(),
+                    "request": {"id": t(), "method": t()}}),
+                serde_json::json!({"event": "intercom_reset"}),
+            ];
+            // Left whole: one that does not fit is refused to its sender.
+            if text.len() == 1 {
+                events.push(serde_json::json!({"event": "intercom", "frame": {"type": "deliver"}}));
+            }
+            events.push(serde_json::json!({"event": "agent_rpc", "child_id": "c",
+                "record": null}));
+            events.push(serde_json::json!({"event": "agent_ui", "child_id": "c",
+                "request": null}));
+            for mut event in events {
+                let name = event["event"].as_str().unwrap().to_string();
+                for payload in ["record", "request"] {
+                    if event.get(payload).is_some_and(serde_json::Value::is_null) {
+                        event[payload] = deep.clone();
+                    }
+                }
+                let event: EventKind = serde_json::from_value(event).unwrap();
+                match readable(&encode_event(&event)) {
+                    Ok(sent) => assert_eq!(sent["event"], name.as_str()),
+                    Err(e) => wrong.push(format!("{name}, {} bytes of text: {e}", text.len())),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A cross-session message is not cut: its sender is told.
+    #[tokio::test]
+    async fn an_oversized_cross_session_message_is_refused_to_its_sender() {
+        let (out, mut rx) = mpsc::channel(1);
+        let (written, refused) = tokio::sync::oneshot::channel();
+        let push = crate::intercom::Push {
+            value: serde_json::json!({"body": "x".repeat(MAX_FRAME_SIZE as usize)}),
+            written: Some(written),
+            fence: None,
+        };
+
+        assert!(relay_push(push, &out).await);
+
+        assert!(refused.await.unwrap().unwrap_err().contains("4 MiB"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
