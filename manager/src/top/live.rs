@@ -157,6 +157,8 @@ async fn send_input(
         v: Some(PROTO_VERSION),
         id: id.clone(),
         kind: RequestKind::AgentInput {
+            // A user's own typing says nothing of what it assumes.
+            conversation: None,
             child_id: child_id.to_string(),
             op: op.to_string(),
             text: text.to_string(),

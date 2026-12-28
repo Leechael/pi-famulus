@@ -188,10 +188,32 @@ pub(super) fn with_session_dir(mut argv: Vec<String>, archive: &Path) -> Vec<Str
     argv
 }
 
+/// `argv` with pi's own flags for where the conversation is replaced by
+/// `flags`.
+pub(super) fn with_session_flags(argv: &[String], flags: &[&str]) -> Vec<String> {
+    let mut argv = argv.to_vec();
+    let mut first = None;
+    for name in ["--session", "--session-dir", "--session-id"] {
+        while let Some(at) = flag_at(&argv, name) {
+            let end = match argv[at].contains('=') {
+                true => at + 1,
+                false => (at + 2).min(argv.len()),
+            };
+            argv.drain(at..end);
+            first = Some(first.map_or(at, |f: usize| f.min(at)));
+        }
+    }
+    let at = first
+        .unwrap_or_else(|| pi_args(&argv).end)
+        .min(pi_args(&argv).end);
+    argv.splice(at..at, flags.iter().map(|f| f.to_string()));
+    argv
+}
+
 /// Whether the pi started for `child_id` belongs in the archive: its
 /// conversation is there, or it has none anywhere. `recorded` is what the
 /// control record names; `known`, that there is a record.
-// deferred: a child whose record is gone and whose file was never moved nor claimed (a link, a duplicate), once the migration has finished and forgotten its directory | impact: it is started on a new, empty conversation | trigger: the `conversation` contract and resume by path, where the caller names the file and states that it is required
+// deferred: a caller that states no `conversation`, for a child whose record is gone and whose file was never moved nor claimed (a link, a duplicate), once the migration has finished and forgotten its directory | impact: it is started on a new, empty conversation | trigger: reports from such callers; one that states `required` is refused instead
 pub(super) fn keeps_in_archive(
     home: &Path,
     claimed: &BTreeSet<PathBuf>,

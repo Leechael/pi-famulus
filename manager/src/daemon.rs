@@ -3,6 +3,7 @@
 //! the anti-zombie lifecycle — zero active connections for 5s -> graceful
 //! shutdown (SIGTERM all task groups -> 2s -> SIGKILL -> clean socket/pid).
 
+use crate::hosted::Conversation;
 use crate::lifecycle::{self, Claim};
 use crate::proto::*;
 use crate::registry::{self, Access, Registry, TaskEntry};
@@ -1891,32 +1892,45 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             argv,
             cwd,
             env,
-        } => match parent_session(&state, conn_id) {
-            Ok(parent) => {
-                let hosted = {
-                    let st = state.lock().unwrap();
-                    st.hosted.clone()
-                };
-                respond(
-                    &tx,
-                    &id,
-                    hosted
-                        .spawn(&parent, &child_id, &run_id, &name, argv, cwd, env)
-                        .await,
-                )
-                .await
+            session_file,
+            conversation,
+        } => {
+            let asked = parent_session(&state, conn_id)
+                .and_then(|parent| Ok((parent, Conversation::parse(conversation.as_deref())?)));
+            match asked {
+                Ok((parent, conversation)) => {
+                    let hosted = {
+                        let st = state.lock().unwrap();
+                        st.hosted.clone()
+                    };
+                    let spawned = hosted.spawn(
+                        &parent,
+                        &child_id,
+                        &run_id,
+                        &name,
+                        argv,
+                        cwd,
+                        env,
+                        session_file,
+                        conversation,
+                    );
+                    respond(&tx, &id, spawned.await).await
+                }
+                Err(e) => respond(&tx, &id, Err::<serde_json::Value, _>(e)).await,
             }
-            Err(e) => respond(&tx, &id, Err::<serde_json::Value, _>(e)).await,
-        },
+        }
         RequestKind::AgentInput {
             child_id,
             op,
             text,
             source,
             since,
-        } => match authorize_agent(&state, conn_id, &child_id, true) {
+            conversation,
+        } => match authorize_agent(&state, conn_id, &child_id, true)
+            .and_then(|()| Conversation::parse(conversation.as_deref()))
+        {
             Err(e) => respond(&tx, &id, Err::<serde_json::Value, _>(e)).await,
-            Ok(()) => {
+            Ok(conversation) => {
                 let hosted = {
                     let st = state.lock().unwrap();
                     st.hosted.clone()
@@ -1930,7 +1944,14 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
                     &tx,
                     &id,
                     hosted
-                        .rpc(&child_id, &op, &text, &source, since.as_deref())
+                        .rpc(
+                            &child_id,
+                            &op,
+                            &text,
+                            &source,
+                            since.as_deref(),
+                            conversation,
+                        )
                         .await,
                 )
                 .await
@@ -7649,7 +7670,17 @@ for raw in sys.stdin:
         );
         let argv = vec!["python3".into(), script.display().to_string()];
         hosted
-            .spawn("sess", id, "r", "worker", argv, "/tmp".into(), env)
+            .spawn(
+                "sess",
+                id,
+                "r",
+                "worker",
+                argv,
+                "/tmp".into(),
+                env,
+                None,
+                Conversation::Unsaid,
+            )
             .await
             .unwrap();
     }
@@ -7673,7 +7704,7 @@ for raw in sys.stdin:
     #[cfg(unix)]
     async fn say(hosted: &crate::hosted::Hosted, id: &str, text: &str) {
         hosted
-            .rpc(id, "prompt", text, "parent", None)
+            .rpc(id, "prompt", text, "parent", None, Conversation::Unsaid)
             .await
             .unwrap();
     }
@@ -7784,7 +7815,9 @@ for raw in sys.stdin:
         spawn_echo(&home, &hosted, id).await;
         let old_shell = shell();
         // Fails instead of answering.
-        let _ = hosted.rpc(id, "prompt", "die", "parent", None).await;
+        let _ = hosted
+            .rpc(id, "prompt", "die", "parent", None, Conversation::Unsaid)
+            .await;
         until_true(|| {
             hosted
                 .lookup(Some(id), None)
