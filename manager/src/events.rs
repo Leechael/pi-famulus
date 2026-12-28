@@ -145,7 +145,14 @@ pub fn append_line(path: &Path, line: &[u8]) -> io::Result<()> {
 /// Manager-side emit: best effort, never fails the caller.
 pub fn emit(home: &Path, session_id: Option<&str>, ty: &str, id: Option<&str>, fields: Value) {
     let path = match session_id {
-        Some(sid) => session_events_path(home, sid),
+        Some(sid) => {
+            let path = session_events_path(home, sid);
+            // One old file is kept. The daemon-level log is rotated with
+            // manager.log instead.
+            let (max_bytes, _) = crate::lifecycle::log_limits(home);
+            crate::lifecycle::rotate_if_needed(&path, max_bytes, 2);
+            path
+        }
         None => daemon_events_path(home),
     };
     let line = encode_line(crate::proto::now_ms(), "manager", ty, id, fields);
@@ -277,5 +284,34 @@ mod tests {
         let types: Vec<_> = evs.iter().map(|e| e.ty.as_str()).collect();
         assert_eq!(types, ["a", "d"]);
         assert_eq!(evs[1].src, "?");
+    }
+
+    #[test]
+    fn a_session_log_rotates_keeping_one_old_file() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-ev-rotate-{}-{}",
+            std::process::id(),
+            crate::proto::now_ms()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.json"), r#"{"logMaxBytes":200}"#).unwrap();
+        for i in 0..40 {
+            emit(&home, Some("s1"), "test.line", None, json!({ "n": i }));
+        }
+        let dir = home.join("sessions/s1");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["events.jsonl", "events.jsonl.1"]);
+        for name in names {
+            let len = std::fs::metadata(dir.join(name)).unwrap().len();
+            // Rotated before the line that would follow the limit.
+            assert!(len < 200 + MAX_LINE as u64, "{len}");
+        }
+        let current = std::fs::read(session_events_path(&home, "s1")).unwrap();
+        assert_eq!(parse_bytes(&current, None).last().unwrap().raw["n"], 39);
+        std::fs::remove_dir_all(&home).ok();
     }
 }
