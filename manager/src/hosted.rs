@@ -257,7 +257,7 @@ impl Hosted {
         let mut removed = 0;
         for batch in candidates.chunks(ARCHIVE_COMMIT_BATCH) {
             let mut g = self.inner.lock().unwrap();
-            let claimed = g.claims.sync()?;
+            let claimed = sync_claims(&mut g)?;
             let referenced: HashSet<PathBuf> = g
                 .agents
                 .values()
@@ -539,7 +539,7 @@ impl Hosted {
     /// The claimed session files, merged with the set on disk and saved.
     /// `Err`: no session file may be moved or deleted.
     pub fn claimed_files(&self) -> Result<std::collections::BTreeSet<PathBuf>, String> {
-        self.inner.lock().unwrap().claims.sync()
+        sync_claims(&mut self.inner.lock().unwrap())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -622,6 +622,13 @@ impl Hosted {
             // Only this process is started on the result; the stored argv
             // stays as sent, but for a lost file.
             let named = session_file.as_deref().filter(|f| !f.is_empty());
+            // Asked before the file is looked for: an open one may not be
+            // written yet, and is refused as open, not as lost.
+            let asked_for = recorded
+                .or(named)
+                .map(str::to_string)
+                .or_else(|| session_migration::session_file_of(&argv));
+            refuse_if_open(&g, child_id, &cwd, asked_for.as_deref())?;
             let start_argv =
                 session_migration::session_argv(argv.clone(), &cwd, &archive, recorded, named)
                     .map_err(|e| ProtoError::new(E_BAD_REQUEST, e))?;
@@ -639,14 +646,8 @@ impl Hosted {
                 }
             }
             // Claimed or not, loaded or not: one file has one writer.
-            if let Some(holder) = holder_of(&g, &cwd, &start_argv) {
-                return Err(ProtoError::new(
-                    E_FORBIDDEN,
-                    format!(
-                        "the session file of {child_id} is open in pi session {holder}; close it there first"
-                    ),
-                ));
-            }
+            let chosen = session_migration::session_file_of(&start_argv);
+            refuse_if_open(&g, child_id, &cwd, chosen.as_deref())?;
             let generation = g
                 .agents
                 .get(child_id)
@@ -1658,7 +1659,7 @@ impl Hosted {
                     }
                 }
             }
-            if let Err(e) = g.claims.sync() {
+            if let Err(e) = sync_claims(&mut g) {
                 crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
             }
         }
@@ -1861,15 +1862,45 @@ fn child_by_file(g: &Inner, file: &str) -> Option<String> {
         .map(|(_, id)| id.clone())
 }
 
-/// The connected pi session, other than a hosted child, that has open the
-/// file `argv` would open.
-fn holder_of(g: &Inner, cwd: &str, argv: &[String]) -> Option<String> {
-    let wanted = session_migration::session_file_of(argv)?;
+/// [`Claims::sync`] against what connected pis have open now.
+///
+/// [`Claims::sync`]: claims::Claims::sync
+fn sync_claims(g: &mut Inner) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+    let open = g
+        .open_files
+        .values()
+        .filter(|o| !o.by_child)
+        .map(|o| o.file.as_path())
+        .collect();
+    g.claims.sync(&open)
+}
+
+/// Refuse to start `child_id` on a session file that a connected pi session,
+/// other than a hosted child, has open.
+fn refuse_if_open(
+    g: &Inner,
+    child_id: &str,
+    cwd: &str,
+    wanted: Option<&str>,
+) -> Result<(), ProtoError> {
+    let Some(wanted) = wanted else {
+        return Ok(());
+    };
     let real = canonical(&Path::new(cwd).join(wanted));
-    g.open_files
+    let Some((conn, _)) = g
+        .open_files
         .iter()
         .find(|(_, open)| !open.by_child && open.file == real)
-        .map(|(conn, _)| g.connected.get(conn).cloned().unwrap_or_default())
+    else {
+        return Ok(());
+    };
+    let holder = g.connected.get(conn).cloned().unwrap_or_default();
+    Err(ProtoError::new(
+        E_FORBIDDEN,
+        format!(
+            "the session file of {child_id} is open in pi session {holder}; close it there first"
+        ),
+    ))
 }
 
 /// Someone other than the child opened a child's session file, record or no
@@ -1884,7 +1915,7 @@ fn claim_child_file(g: &mut Inner, file: &Path) {
         return;
     }
     g.claims.add(&real);
-    if let Err(e) = g.claims.sync() {
+    if let Err(e) = sync_claims(g) {
         crate::lifecycle::log_line(&g.home, &format!("claimed sessions not saved: {e}"));
     }
 }
@@ -1903,7 +1934,7 @@ fn claim_locked(g: &mut Inner, conn_id: u64, session_id: &str, file: &str) -> Op
     agent.claimers.insert(conn_id);
     agent.persist(&home);
     g.claims.add(Path::new(file));
-    if let Err(e) = g.claims.sync() {
+    if let Err(e) = sync_claims(g) {
         crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
     }
     Some(id)

@@ -795,6 +795,59 @@ fn opening_a_child_file_without_a_record_claims_it() {
     assert!(!unopened.exists());
 }
 
+/// pi writes its session file at the first reply, so a user's pi may say
+/// hello with a child's file open before there is one.
+#[test]
+fn a_child_file_is_claimed_before_it_exists_and_while_it_is_open() {
+    let home = Home::new("hosted-early-claim");
+    let _daemon = home.start_daemon();
+    let mut cli = home.connect();
+    cli.hello_cli();
+    home.wait_timer("gc", 10_000);
+    let root = home.path.canonicalize().unwrap();
+    let [written, never] = ["2026_ch_0c1a8000.jsonl", "2026_ch_0c1a8001.jsonl"]
+        .map(|name| home.path.join("agents/sessions").join(name));
+    let real =
+        |file: &std::path::Path| root.join("agents/sessions").join(file.file_name().unwrap());
+
+    let user = open_as_parent(&home, "sess-user", &written);
+    let other = open_as_parent(&home, "sess-other", &never);
+
+    assert_eq!(claimed_set(&home), [real(&written), real(&never)]);
+    let mut parent = home.connect();
+    parent.hello_ext("sess-origin");
+    let flags = ["--session", written.to_str().unwrap()];
+    let (refused, log) = spawn_with(&home, &mut parent, "ch_0c1a8000", "r", &flags);
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    assert!(started_with(&log).is_empty());
+
+    fs::create_dir_all(written.parent().unwrap()).unwrap();
+    fs::write(&written, "{}\n").unwrap();
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+    assert_eq!(claimed_set(&home), [real(&written), real(&never)]);
+    let (refused, _) = spawn_with(&home, &mut parent, "ch_0c1a8000", "r", &flags);
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+
+    drop((user, other));
+    for session in ["sess-user", "sess-other"] {
+        let events = home.path.join(format!("sessions/{session}/events.jsonl"));
+        let gone = poll_until(Duration::from_secs(5), || {
+            fs::read_to_string(&events)
+                .ok()?
+                .contains("session.disconnect")
+                .then_some(())
+        });
+        assert!(gone.is_some(), "{session}: disconnect was never recorded");
+    }
+    home.advance("gc", 60_000);
+    home.wait_timer("gc", 60_000);
+    let pruned = poll_until(Duration::from_secs(5), || {
+        (claimed_set(&home) == [real(&written)]).then_some(())
+    });
+    assert!(pruned.is_some(), "{:?}", claimed_set(&home));
+}
+
 /// A hosted child reports its own session file in every Hello.
 #[test]
 fn a_child_naming_its_own_file_claims_nothing() {
