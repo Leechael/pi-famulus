@@ -262,7 +262,13 @@ impl Candidate {
     /// Whether the scan's answer about owed wakes still holds. Looks, and
     /// reads nothing: the daemon asks under its state lock.
     pub(crate) fn records_unchanged(&self) -> bool {
-        agents_stamp(&self.path) == Some(self.agents)
+        self.records_unchanged_at(&self.path)
+    }
+
+    /// [`Candidate::records_unchanged`] of the directory wherever it now is:
+    /// a rename of it moves no mtime under it.
+    pub(crate) fn records_unchanged_at(&self, session_dir: &Path) -> bool {
+        agents_stamp(session_dir) == Some(self.agents)
     }
 }
 
@@ -340,13 +346,23 @@ pub fn trash_dir(home: &Path) -> PathBuf {
     home.join("trash")
 }
 
-/// Delete everything in the trash, including what an earlier daemon left.
+/// The name, in the trash, of a session directory that is not to be deleted:
+/// one under its removal's last look, or one found written to that could not
+/// be put back.
+// deferred: returning or deleting a `held-` directory in the trash | impact: one that could not be put back, or whose daemon died between the rename and the last look, stays on disk, and what it held (records, a wake owed) is not seen by its pi until moved back by hand | trigger: a report of such a directory, or of the log line naming one
+pub(crate) const HELD_PREFIX: &str = "held-";
+
+/// Delete everything in the trash, including what an earlier daemon left,
+/// but for [`HELD_PREFIX`] entries.
 // deferred: leaving alone a `trash/` that is itself a link to a directory | impact: a user who links `trash/` to a directory with other files loses them | trigger: a report of files gone from a linked trash
 pub fn empty_trash(home: &Path) {
     let Ok(entries) = fs::read_dir(trash_dir(home)) else {
         return;
     };
     for e in entries.flatten() {
+        if e.file_name().to_string_lossy().starts_with(HELD_PREFIX) {
+            continue;
+        }
         let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
             fs::remove_dir_all(e.path())
         } else {

@@ -167,6 +167,10 @@ pub struct DaemonState {
     pub sessions: HashMap<String, SessionEntry>,
     /// Set once session GC is running (`spawn_session_gc`).
     sweeper: Option<Arc<SessionSweeper>>,
+    /// The latest [`SessionEntry::activity`] of any session evicted from
+    /// `sessions`: session GC cannot tell which of those it no longer finds
+    /// there was active since its scan began.
+    evicted_activity: u64,
     /// What session GC has read, so that an unchanged session is not read
     /// again. Held for a whole scan, so never taken under this state's lock.
     gc_cache: Arc<Mutex<crate::gc::ScanCache>>,
@@ -220,6 +224,10 @@ pub struct DaemonState {
     /// Wakes the load-scheduler loop when a shell exits, CPU samples refresh,
     /// or load config changes.
     pub load_notify: Arc<Notify>,
+    /// Runs on both sides of the rename of a session removal, `true` after
+    /// it, with the session's path: what another process does then.
+    #[cfg(test)]
+    gc_commit_hook: Option<GcCommitHook>,
     /// Hosted `pi --mode rpc` subagents.
     pub hosted: crate::hosted::Hosted,
     agent_notices: Option<mpsc::UnboundedReceiver<crate::hosted::Notice>>,
@@ -258,6 +266,9 @@ struct IntercomOp {
     req: serde_json::Value,
 }
 
+#[cfg(test)]
+type GcCommitHook = Arc<dyn Fn(bool, &std::path::Path) + Send + Sync>;
+
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
 /// Bound on remembered revoked script leases.
@@ -284,7 +295,10 @@ impl DaemonState {
             conns: HashMap::new(),
             sessions: HashMap::new(),
             sweeper: None,
+            evicted_activity: 0,
             gc_cache: Arc::default(),
+            #[cfg(test)]
+            gc_commit_hook: None,
             activity_seq: 0,
             next_conn_id: 1,
             idle_timer: None,
@@ -1711,7 +1725,9 @@ pub(crate) fn prune_disconnected_sessions_locked(st: &mut DaemonState) {
         .map(|(_, sid)| sid.clone())
         .collect();
     for sid in gone {
-        st.sessions.remove(&sid);
+        if let Some(evicted) = st.sessions.remove(&sid) {
+            st.evicted_activity = st.evicted_activity.max(evicted.activity);
+        }
     }
 }
 
@@ -2100,16 +2116,24 @@ const SESSION_GC_COMMIT_BATCH: usize = 256;
 /// Returns the ids removed.
 ///
 /// Spared: sessions active now, sessions that connected or disconnected after
-/// `since` (`activity_seq` before the scan), sessions whose owning pi is alive
+/// `since` (`activity_seq` before the scan; one no longer in memory may have,
+/// if any evicted since did), sessions whose owning pi is alive
 /// ([`crate::gc::owner_alive`]), sessions whose agent records may have changed
 /// since the scan found no wake owed
 /// ([`crate::gc::Candidate::records_unchanged`]; a later sweep reads them
 /// again), and all of them during the post-upgrade grace (`hold_idle`), when
 /// restored sessions have not reconnected yet. No agent record is read here.
+///
+/// A pi outside this daemon's lock may write between those looks and the
+/// rename, so the directory is looked at once more where it then is, and put
+/// back if an owner appeared or the records changed. One whose path has been
+/// made anew with anything in it by then stays in the trash, not to be
+/// emptied, and is added to `stranded`.
 fn commit_session_removals(
     st: &mut DaemonState,
     batch: &[crate::gc::Candidate],
     since: u64,
+    stranded: &mut Vec<PathBuf>,
 ) -> Vec<String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let gate = st.hosted.gate();
@@ -2123,7 +2147,11 @@ fn commit_session_removals(
     let trash = crate::gc::trash_dir(&st.home);
     let mut removed = Vec::new();
     for c in batch {
-        let seen_since = st.sessions.get(&c.sid).is_some_and(|s| s.activity > since);
+        let seen_since = st
+            .sessions
+            .get(&c.sid)
+            .map_or(st.evicted_activity, |s| s.activity)
+            > since;
         // The owner before the records: a pi records the wake before it lets
         // go of its marker, so one found gone has written all it will.
         if seen_since
@@ -2134,8 +2162,27 @@ fn commit_session_removals(
             continue;
         }
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if std::fs::rename(&c.path, trash.join(format!("{}-{seq}", now_ms()))).is_ok() {
+        #[cfg(test)]
+        if let Some(hook) = &st.gc_commit_hook {
+            hook(false, &c.path);
+        }
+        let name = format!("{}-{seq}", now_ms());
+        // Held: another sweep may be emptying the trash.
+        let held = trash.join(format!("{}{}-{name}", crate::gc::HELD_PREFIX, c.sid));
+        if std::fs::rename(&c.path, &held).is_err() {
+            continue;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &st.gc_commit_hook {
+            hook(true, &c.path);
+        }
+        if !crate::gc::owner_alive(&held) && c.records_unchanged_at(&held) {
+            // A failure leaves it held: on disk, never overwritten.
+            let _ = std::fs::rename(&held, trash.join(name));
             removed.push(c.sid.clone());
+        } else if std::fs::rename(&held, &c.path).is_err() {
+            // The rename replaces no directory that holds anything.
+            stranded.push(held);
         }
     }
     if !removed.is_empty() {
@@ -2187,6 +2234,7 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
         let _ = std::fs::create_dir_all(crate::gc::trash_dir(&home_sweep));
         let mut removed = Vec::new();
         // The limit is of removals: what the commit spares does not use it up.
+        let mut stranded = Vec::new();
         let mut rest = &found[..];
         while !rest.is_empty() && removed.len() < limit {
             let next = rest
@@ -2196,7 +2244,22 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
             let (batch, after) = rest.split_at(next);
             rest = after;
             let mut st = state_sweep.lock().unwrap();
-            removed.extend(commit_session_removals(&mut st, batch, since));
+            removed.extend(commit_session_removals(
+                &mut st,
+                batch,
+                since,
+                &mut stranded,
+            ));
+        }
+        // Off the state lock.
+        for held in stranded {
+            crate::lifecycle::log_line(
+                &home_sweep,
+                &format!(
+                    "gc: a session directory written to as it was removed is left in the trash: {}",
+                    held.display()
+                ),
+            );
         }
         crate::gc::empty_trash(&home_sweep);
         removed
@@ -7138,6 +7201,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A session evicted from memory takes "seen since the scan" with it.
+    #[tokio::test]
+    async fn session_removal_spares_a_visit_that_memory_has_since_forgotten() {
+        let (state, found, since) = gc_fixture("evicted", &["sess"]);
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, _rx) = mpsc::channel(8);
+        install_test_session(&state, tx, writer);
+        let mut st = state.lock().unwrap();
+        let task = st.home.join("sessions/sess/tasks/sh_new.json");
+        std::fs::write(&task, "{}").unwrap();
+        for n in 0..DISCONNECTED_SESSIONS_MEM_MAX {
+            st.sessions
+                .insert(format!("other-{n}"), gc_session(None, u64::MAX));
+        }
+
+        remove_conn(&mut st, 1, "closed");
+        assert!(!st.sessions.contains_key("sess"), "not evicted");
+
+        assert_eq!(commit_session_removals(&mut st, &found, since), [""; 0]);
+        assert!(task.is_file());
+        // A scan that begins afterwards has nothing to miss.
+        let since = st.activity_seq;
+        assert_eq!(commit_session_removals(&mut st, &found, since), ["sess"]);
+        let _ = std::fs::remove_dir_all(&st.home);
+    }
+
+    /// A gone session, and a daemon that runs `hook` around its rename.
+    fn hooked_removal(tag: &str, hook: GcCommitHook) -> (PathBuf, Shared) {
+        let home = gc_home(tag);
+        std::fs::create_dir_all(home.join("sessions/s/tasks")).unwrap();
+        std::fs::write(home.join("sessions/s/tasks/sh_1.json"), "old").unwrap();
+        let state = daemon_over(&home);
+        state.lock().unwrap().gc_commit_hook = Some(hook);
+        (home, state)
+    }
+
+    fn entries(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    fn own_marker(session: &std::path::Path) {
+        let owner = serde_json::json!({"pid": std::process::id()});
+        std::fs::write(session.join("owner.json"), owner.to_string()).unwrap();
+    }
+
+    /// A `pi --resume` may write between the commit's last look and its
+    /// rename.
+    #[tokio::test]
+    async fn a_session_written_to_as_it_is_removed_is_put_back() {
+        let owner: fn(&std::path::Path) = own_marker;
+        let wake: fn(&std::path::Path) = |session| {
+            std::fs::create_dir_all(session.join("agents")).unwrap();
+            write_agent_record(session, true);
+        };
+        for (tag, write, written) in [
+            ("late-owner", owner, "owner.json"),
+            ("late-wake", wake, "agents/ch_0000000a.json"),
+        ] {
+            let (home, state) = hooked_removal(
+                tag,
+                Arc::new(move |renamed, path| {
+                    if !renamed {
+                        write(path);
+                    }
+                }),
+            );
+
+            run_session_gc(&state, 0, 0, usize::MAX).await;
+
+            let session = home.join("sessions/s");
+            assert!(session.join(written).is_file(), "{tag}");
+            assert!(session.join("tasks/sh_1.json").is_file(), "{tag}");
+            assert_eq!(entries(&crate::gc::trash_dir(&home)), Vec::<PathBuf>::new());
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    /// The writer may have made the directory anew by then: neither is
+    /// overwritten or deleted.
+    #[tokio::test]
+    async fn a_removed_session_that_cannot_be_put_back_is_left_in_the_trash() {
+        let (home, state) = hooked_removal(
+            "late-recreated",
+            Arc::new(|renamed, path| {
+                if !renamed {
+                    own_marker(path);
+                } else {
+                    std::fs::create_dir_all(path.join("tasks")).unwrap();
+                    std::fs::write(path.join("tasks/sh_1.json"), "new").unwrap();
+                }
+            }),
+        );
+
+        run_session_gc(&state, 0, 0, usize::MAX).await;
+        // Nor by a later sweep.
+        state.lock().unwrap().gc_commit_hook = None;
+        run_session_gc(&state, 86_400_000, 86_400_000, usize::MAX).await;
+        crate::gc::empty_trash(&home);
+
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(home.join("sessions/s/tasks/sh_1.json")), "new");
+        let kept = entries(&crate::gc::trash_dir(&home));
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(read(kept[0].join("tasks/sh_1.json")), "old");
+        assert!(kept[0].join("owner.json").is_file());
+        let log = read(home.join("manager.log"));
+        let lines = log.lines().filter(|l| l.contains("left in the trash"));
+        assert_eq!(lines.count(), 1, "{log}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// As `run_session_gc` commits: with the trash it has made.
     fn commit_session_removals(
         st: &mut DaemonState,
@@ -7145,7 +7321,10 @@ mod tests {
         since: u64,
     ) -> Vec<String> {
         std::fs::create_dir_all(crate::gc::trash_dir(&st.home)).unwrap();
-        super::commit_session_removals(st, batch, since)
+        let mut stranded = Vec::new();
+        let removed = super::commit_session_removals(st, batch, since, &mut stranded);
+        assert_eq!(stranded, Vec::<PathBuf>::new());
+        removed
     }
 
     /// Yield until `ready`, for what another task is about to do.
