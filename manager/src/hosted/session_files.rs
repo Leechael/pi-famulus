@@ -271,6 +271,37 @@ impl Hosted {
         taken
     }
 
+    /// Delete those of `batch`, expired files the scan found in the archive,
+    /// that nothing keeps. Returns their names. `Err`: nothing may be deleted.
+    pub fn remove_archived(
+        &self,
+        batch: &[PathBuf],
+        retention_ms: u64,
+    ) -> Result<Vec<String>, String> {
+        let mut g = self.inner.lock().unwrap();
+        if crate::gc::is_link(&archive_dir(&g.home)) {
+            return Ok(Vec::new());
+        }
+        let used = in_use(&mut g)?;
+        let removed = batch.iter().filter(|file| {
+            let Some(real) = claims::resolve(file) else {
+                return false;
+            };
+            let kept = g.claims.holds(&real)
+                || used.open.contains(&real)
+                || used.referenced.contains_key(&real)
+                || child_id_of(file).is_some_and(|id| g.agents.contains_key(id));
+            // Asked again: written since, or no longer a file.
+            !kept
+                && crate::gc::archive_expired(file, retention_ms)
+                && std::fs::remove_file(file).is_ok()
+        });
+        Ok(removed
+            .filter_map(|file| file.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect())
+    }
+
     /// Drop the claims of files that are gone and open in no user's pi. Only
     /// once the pis of before a start have had time to say what they have open.
     pub fn prune_claims(&self) {
@@ -662,5 +693,187 @@ mod start_tests {
             "gone, and the archive has it"
         );
         assert!(keeps(&none, None, false));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cleanup_tests {
+    use super::fixtures::*;
+    use super::*;
+    use std::fs;
+
+    const A: &str = "ch_0000000a";
+    const B: &str = "ch_0000000b";
+    const KEEP: u64 = crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS;
+
+    /// A home with one expired conversation of `A` in the archive, no record
+    /// of anyone, and another nothing keeps.
+    fn expired(tag: &str) -> (Home, PathBuf, PathBuf) {
+        let fx = Home::new(tag);
+        fs::create_dir_all(archive_dir(&fx.home)).unwrap();
+        let old = |name: &str| {
+            let file = archive_dir(&fx.home).join(name);
+            fs::write(&file, "x").unwrap();
+            touch(&file, KEEP + HOUR);
+            file
+        };
+        let file = old(&format!("2026-01-01_{A}.jsonl"));
+        let other = old("2026-01-01_ch_0000000f.jsonl");
+        (fx, file, other)
+    }
+
+    fn sweep(fx: &Home, hosted: &Hosted) -> Result<Vec<String>, String> {
+        hosted.remove_archived(&crate::gc::scan_archive(&fx.home, KEEP), KEEP)
+    }
+
+    /// What `arrange` says keeps the first file, and only it.
+    fn kept_when(tag: &str, arrange: impl FnOnce(&Home, &Hosted, &Path)) {
+        let (fx, file, other) = expired(tag);
+        let hosted = fx.load();
+        arrange(&fx, &hosted, &file);
+        sweep(&fx, &hosted).unwrap();
+        assert!(file.exists(), "kept");
+        assert!(!other.exists(), "the one nothing keeps goes");
+    }
+
+    /// A parked child of another name, to hang a reference on.
+    fn other_child(hosted: &Hosted, change: impl FnOnce(&mut super::super::Agent)) {
+        hosted.insert_warm_for_test(B, "p");
+        let mut g = hosted.inner.lock().unwrap();
+        let agent = g.agents.get_mut(B).unwrap();
+        agent.residency = "parked".into();
+        change(agent);
+    }
+
+    #[test]
+    fn an_expired_conversation_that_nothing_keeps_goes() {
+        let (fx, file, other) = expired("clean");
+        let young = archive_dir(&fx.home).join("young.jsonl");
+        fs::write(&young, "x").unwrap();
+        touch(&young, KEEP - HOUR);
+        let deeper = archive_dir(&fx.home).join("sub/2026-01-01_ch_0000000e.jsonl");
+        fs::create_dir_all(deeper.parent().unwrap()).unwrap();
+        fs::write(&deeper, "x").unwrap();
+        touch(&deeper, KEEP + HOUR);
+        let note = archive_dir(&fx.home).join("note.txt");
+        fs::write(&note, "x").unwrap();
+        touch(&note, KEEP + HOUR);
+
+        assert_eq!(sweep(&fx, &fx.load()).unwrap().len(), 2);
+
+        assert!(!file.exists() && !other.exists());
+        assert!(young.exists() && deeper.exists() && note.exists());
+    }
+
+    #[test]
+    fn a_claimed_conversation_stays() {
+        kept_when("clean-claimed", |_, hosted, file| {
+            hosted.open_session(1, "u", &text(file), false);
+            hosted.drop_conn(1);
+        });
+    }
+
+    #[test]
+    fn a_conversation_a_connection_has_open_stays() {
+        kept_when("clean-open", |_, hosted, file| {
+            hosted.open_session(1, "u", &text(file), true);
+        });
+    }
+
+    #[test]
+    fn a_conversation_a_record_names_stays() {
+        kept_when("clean-named", |fx, hosted, file| {
+            let alias = fx.home.join("alias.jsonl");
+            std::os::unix::fs::symlink(file, &alias).unwrap();
+            other_child(hosted, |a| a.session_file = Some(text(&alias)));
+        });
+    }
+
+    #[test]
+    fn a_conversation_a_child_is_being_started_on_stays() {
+        kept_when("clean-pinned", |_, hosted, file| {
+            other_child(hosted, |a| a.pinned = Some(text(file)));
+        });
+    }
+
+    #[test]
+    fn a_conversation_of_a_child_still_in_memory_stays() {
+        kept_when("clean-known", |_, hosted, _| {
+            hosted.insert_warm_for_test(A, "p");
+        });
+    }
+
+    #[test]
+    fn a_conversation_written_since_the_scan_stays() {
+        let (fx, file, other) = expired("clean-written");
+        let hosted = fx.load();
+        let found = crate::gc::scan_archive(&fx.home, KEEP);
+        fs::write(&file, "more").unwrap();
+        hosted.remove_archived(&found, KEEP).unwrap();
+        assert!(file.exists() && !other.exists());
+    }
+
+    #[test]
+    fn a_file_just_written_stays_whatever_the_retention() {
+        let fx = Home::new("clean-fresh");
+        fs::create_dir_all(archive_dir(&fx.home)).unwrap();
+        fs::write(archive_dir(&fx.home).join("new.jsonl"), "x").unwrap();
+        assert!(crate::gc::scan_archive(&fx.home, 0).is_empty());
+    }
+
+    #[test]
+    fn what_is_no_longer_a_file_of_the_archive_stays() {
+        let (fx, file, other) = expired("clean-replaced");
+        let hosted = fx.load();
+        let found = crate::gc::scan_archive(&fx.home, KEEP);
+        let outside = fx.home.join("outside.jsonl");
+        fs::rename(&file, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        hosted.remove_archived(&found, 0).unwrap();
+        assert!(fs::symlink_metadata(&file).unwrap().is_symlink());
+        assert!(outside.exists() && !other.exists());
+        assert!(
+            crate::gc::scan_archive(&fx.home, 0).is_empty(),
+            "no link is taken"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_claims_file_stops_the_round() {
+        let (fx, file, other) = expired("clean-claims");
+        let hosted = fx.load();
+        fs::write(fx.home.join("claimed-sessions.json"), "{").unwrap();
+        assert!(sweep(&fx, &hosted).is_err());
+        assert!(file.exists() && other.exists());
+    }
+
+    #[test]
+    fn an_open_path_that_cannot_be_resolved_stops_the_round() {
+        let (fx, file, other) = expired("clean-loop");
+        let hosted = fx.load();
+        let (a, b) = (fx.home.join("a.jsonl"), fx.home.join("b.jsonl"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        hosted.open_session(1, "u", &text(&a), true);
+        assert!(sweep(&fx, &hosted).is_err());
+        assert!(file.exists() && other.exists());
+        hosted.drop_conn(1);
+        assert_eq!(sweep(&fx, &hosted).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_removed_from_an_archive_that_is_a_link() {
+        let (fx, file, other) = expired("clean-linked");
+        let hosted = fx.load();
+        let found = crate::gc::scan_archive(&fx.home, KEEP);
+        let elsewhere = fx.home.join("elsewhere");
+        fs::rename(archive_dir(&fx.home), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, archive_dir(&fx.home)).unwrap();
+
+        // Linked between the scan and the removal, and at the scan.
+        assert!(hosted.remove_archived(&found, KEEP).unwrap().is_empty());
+        assert!(crate::gc::scan_archive(&fx.home, KEEP).is_empty());
+
+        assert!(file.exists() && other.exists());
     }
 }

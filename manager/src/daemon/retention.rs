@@ -18,6 +18,7 @@ struct Retentions {
     empty: u64,
     task: u64,
     parked: u64,
+    archive: u64,
 }
 
 impl Retentions {
@@ -45,11 +46,16 @@ impl Retentions {
                 crate::gc::parked_agent_retention_ms(home),
                 crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS,
             ),
+            archive: read(
+                crate::gc::subagent_session_retention_ms(home),
+                crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
+            ),
         }
     }
 
     fn shortest(&self) -> u64 {
-        self.gone.min(self.empty).min(self.task).min(self.parked)
+        let records = self.gone.min(self.empty).min(self.task).min(self.parked);
+        records.min(self.archive)
     }
 }
 
@@ -57,6 +63,8 @@ impl Retentions {
 const IDLE_SWEEP_MAX_SESSIONS: usize = 256;
 /// Most child session files it moves.
 const IDLE_SWEEP_MAX_MOVES: usize = 64;
+/// Most expired files of the archive it looks at.
+const IDLE_SWEEP_MAX_ARCHIVED: usize = 256;
 
 /// What the sweep before an idle exit needs from the schedule.
 pub(super) struct Sweeper {
@@ -106,6 +114,7 @@ pub(super) async fn sweep_before_idle_exit(state: Shared) {
         let sessions = keep_sessions(&state.lock().unwrap());
         let found = tokio::task::spawn_blocking(move || {
             session_migration::pending(&home)
+                || !crate::gc::scan_archive(&home, keep.archive).is_empty()
                 || !crate::gc::scan_sessions(&home, &sessions, keep.gone, keep.empty).is_empty()
         });
         if !found.await.unwrap_or_default() {
@@ -119,6 +128,7 @@ pub(super) async fn sweep_before_idle_exit(state: Shared) {
         crate::gc::log_linked(&state.lock().unwrap().home.clone());
         run_session_gc(state, keep.gone, keep.empty, IDLE_SWEEP_MAX_SESSIONS);
         run_session_migration(state, IDLE_SWEEP_MAX_MOVES);
+        run_archive_gc(state, keep.archive, IDLE_SWEEP_MAX_ARCHIVED);
     })
     .await;
 }
@@ -145,6 +155,45 @@ fn run_session_migration(state: &Shared, limit: usize) {
             true
         },
     );
+}
+
+/// Most archived files looked at per hold of the state lock.
+const ARCHIVE_BATCH: usize = 64;
+
+/// Delete the conversations in the archive past `retention_ms` that nothing
+/// keeps, looking at no more than `limit` of the expired ones.
+fn run_archive_gc(state: &Shared, retention_ms: u64, limit: usize) {
+    let home = state.lock().unwrap().home.clone();
+    let mut found = crate::gc::scan_archive(&home, retention_ms);
+    // deferred: passing over the files that are always kept before the bound is taken | impact: in a daemon that only ever idles out, 256 expired files that stay (claimed ones) keep the ones after them from being looked at | trigger: a report of expired conversations piling up where pi only runs briefly
+    found.truncate(limit);
+    let mut removed = Vec::new();
+    for batch in found.chunks(ARCHIVE_BATCH) {
+        let done = {
+            let st = state.lock().unwrap();
+            if !removals_allowed(&st) {
+                break;
+            }
+            st.hosted.remove_archived(batch, retention_ms)
+        };
+        match done {
+            Ok(names) => removed.extend(names),
+            Err(e) => {
+                lifecycle::log_line(&home, &format!("gc: child conversations kept: {e}"));
+                break;
+            }
+        }
+    }
+    if !removed.is_empty() {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: removed {} child conversation(s): {}",
+                removed.len(),
+                crate::gc::log_ids(&removed)
+            ),
+        );
+    }
 }
 
 /// Run the sweeps: at once the trash, tasks and control records; every tick
@@ -184,6 +233,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
                 run_session_migration(state, MIGRATION_BATCH);
                 run_task_gc(state, keep.task);
                 run_record_gc(state, Some(keep.parked));
+                run_archive_gc(state, keep.archive, usize::MAX);
             })
             .await;
         }
@@ -1334,6 +1384,65 @@ mod tests {
             Some(Arc::new(Sweeper::new(Retentions::read(&fx.home), 0)));
         sweep_before_idle_exit(fx.state.clone()).await;
         assert_eq!(archived(&fx), 64);
+    }
+
+    /// `n` expired conversations in the archive.
+    fn archived_old(fx: &Fixture, n: usize) {
+        let dir = fx.home.join("agents/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..n {
+            let file = dir.join(format!("2026-01-01_ch_{i:08x}.jsonl"));
+            std::fs::write(&file, "x").unwrap();
+            set_age(&file, 61 * 24 * HOUR);
+        }
+    }
+
+    const ARCHIVE_KEEP: u64 = crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS;
+
+    #[test]
+    fn no_conversation_is_removed_while_removals_are_held() {
+        let fx = Fixture::new("archive-held");
+        archived_old(&fx, 1);
+        for hold in [
+            |st: &mut DaemonState, on| st.hold_idle = on,
+            |st: &mut DaemonState, on| st.upgrading = on,
+            |st: &mut DaemonState, on| st.shutdown = on,
+        ] {
+            hold(&mut fx.state.lock().unwrap(), true);
+            run_archive_gc(&fx.state, ARCHIVE_KEEP, usize::MAX);
+            assert_eq!(archived(&fx), 1);
+            hold(&mut fx.state.lock().unwrap(), false);
+        }
+        run_archive_gc(&fx.state, ARCHIVE_KEEP, usize::MAX);
+        assert_eq!(archived(&fx), 0);
+    }
+
+    /// S5: a file older than the retention when it is moved is not removed by
+    /// the cleanup that follows.
+    #[test]
+    fn a_file_just_moved_outlives_the_cleanup_after_it() {
+        let fx = with_old_files("move-then-clean", 1);
+        set_age(
+            &fx.home
+                .join("pi/sessions/--w--/2026-01-01_ch_00000000.jsonl"),
+            90 * 24 * HOUR,
+        );
+        run_session_migration(&fx.state, MIGRATION_BATCH);
+        // With no record left to keep it.
+        run_record_gc(&fx.state, Some(0));
+        assert!(fx.records().is_empty());
+        run_archive_gc(&fx.state, ARCHIVE_KEEP, usize::MAX);
+        assert_eq!(archived(&fx), 1);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_before_an_idle_exit_looks_at_no_more_than_256_conversations() {
+        let fx = Fixture::new("idle-archive");
+        archived_old(&fx, 300);
+        fx.state.lock().unwrap().sweeper =
+            Some(Arc::new(Sweeper::new(Retentions::read(&fx.home), 0)));
+        sweep_before_idle_exit(fx.state.clone()).await;
+        assert_eq!(archived(&fx), 300 - 256);
     }
 
     #[tokio::test]

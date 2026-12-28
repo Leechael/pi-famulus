@@ -27,6 +27,8 @@ pub const DEFAULT_RETENTION_MS: u64 = 24 * 3_600_000;
 pub const DEFAULT_EMPTY_RETENTION_MS: u64 = 5 * 60_000;
 /// Default retention for the control record of a parked hosted child.
 pub const DEFAULT_PARKED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
+/// Default retention for a child's conversation in the archive.
+pub const DEFAULT_SUBAGENT_SESSION_RETENTION_MS: u64 = 60 * 24 * 3_600_000;
 /// Default retention for a finished task's files.
 pub const DEFAULT_TASK_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Finished tasks kept per session and in all; over either the oldest go.
@@ -69,6 +71,15 @@ pub fn parked_agent_retention_ms(home: &Path) -> Result<u64, String> {
         home,
         "parkedAgentRetention",
         DEFAULT_PARKED_AGENT_RETENTION_MS,
+    )
+}
+
+/// `subagentSessionRetention` from `<home>/config.json`, like [`retention_ms`].
+pub fn subagent_session_retention_ms(home: &Path) -> Result<u64, String> {
+    config_duration(
+        home,
+        "subagentSessionRetention",
+        DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
     )
 }
 
@@ -423,6 +434,42 @@ pub(crate) fn prompt_is_old(path: &Path) -> bool {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .is_some_and(|at| now_ms().saturating_sub(at.as_millis() as u64) >= PROMPT_GRACE_MS)
+}
+
+/// Whether `file` is a regular file last written `retention_ms` ago, and not
+/// just now whatever the retention.
+pub(crate) fn archive_expired(file: &Path, retention_ms: u64) -> bool {
+    let Ok(meta) = fs::symlink_metadata(file) else {
+        return false;
+    };
+    let written = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    meta.is_file()
+        && written.is_some_and(|at| {
+            now_ms().saturating_sub(at.as_millis() as u64) >= retention_ms.max(MTIME_SLACK_MS)
+        })
+}
+
+/// The expired conversations in the archive, scan only: the `.jsonl` files
+/// directly in it, no link followed. None when the archive is a link.
+pub fn scan_archive(home: &Path, retention_ms: u64) -> Vec<PathBuf> {
+    let archive = home.join("agents").join("sessions");
+    if is_link(&archive) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(archive) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .filter(|p| archive_expired(p, retention_ms))
+        .collect();
+    found.sort();
+    found
 }
 
 /// Where committed session directories are renamed to. Outside `sessions/`,
