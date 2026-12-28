@@ -21,7 +21,7 @@ pi (`@earendil-works/pi-coding-agent`) deliberately leaves subagents, background
 | Synchronous strategy | Smart budget mode: wait synchronously by default, automatically switch to asynchronous execution when the foreground budget expires (grok style) |
 | Child-agent process model | Each subagent is a `pi --mode rpc` process owned by the daemon, with a normal pi session file kept in `<home>/agents/sessions/`, apart from the user's own sessions (in a one-shot session it runs inside pi, §4.0). The runner seam stays in the extension (budgets, stalls, wakes). See `docs/plans/2026-10-17-rpc-hosted-subagents.md` |
 | Process management | Standalone Rust binary `pi-famulus`, machine-wide singleton, conventional paths, isolation through session_id namespaces |
-| Manager lifecycle | **Lives while a pi session is connected or a hosted subagent is alive** (warm, or with a process that has not exited): zero session connections and no such child → kill remaining tasks → exit. Started under a lock when needed. Never resurrects itself; only clients have spawn authority |
+| Manager lifecycle | **Lives while a pi session is connected or a hosted subagent is at work** (warm, or parked with its process still starting or in a turn): zero session connections and no such child → kill remaining tasks → exit. Started under a lock when needed. Never resurrects itself; only clients have spawn authority |
 | Manager language | Rust (tokio + usage-rs + serde_json + interprocess + fd-lock) |
 
 ### Research sources (findings incorporated; no implementation dependency)
@@ -42,7 +42,7 @@ pi instance C (session c) ──┘                                ├─ proces
                                                             ├─ session_id namespaces
     pi extension (TS, in the parent)                        ├─ dual output writes (bounded memory + full disk log)
     ├─ bash override ────► manager client ──────────────────┤─ event push (task_started/exited/output)
-    ├─ monitor tool ────► start + watch output stream        └─ lifecycle: no sessions and no live child → exit
+    ├─ monitor tool ────► start + watch output stream        └─ lifecycle: no sessions and no child at work → exit
     ├─ task_list/output/stop
     ├─ subagent tool ───► ChildRunner seam (hosted pi --mode rpc, via the daemon)
     ├─ comms ──► daemon relay for child messages; mailbox stays in the extension
@@ -113,7 +113,7 @@ Ownership of `manager.pid` and the socket: daemon identity = the exclusive flock
 
 - Each extension connection registers `{session_id, pi_pid}` at `hello`; that connection is the session's control channel
 - Connection closes (process death necessarily causes this with Unix sockets, including kill -9) → mark that session disconnected
-- **Zero session connections and no live hosted subagent for 5s → graceful shutdown** (a warm child keeps the daemon up after its parent disconnects, and so does a parked one whose process has not exited, still starting or in a turn; child connections do not count as sessions). Unless a sweep has completed in this daemon's lifetime, a bounded one runs first (§3.2, "Disconnected-session retention"), and whether the daemon is still idle is asked again after it:
+- **Zero session connections and no hosted subagent at work for 5s → graceful shutdown** (a warm child keeps the daemon up after its parent disconnects, and so does a parked one whose process is still starting or in a turn; a parked idle child does not while its process exits; child connections do not count as sessions). No connection closes when the last child at work finishes, so the agent tick starts the countdown. Unless a sweep has completed in this daemon's lifetime, a bounded one runs first (§3.2, "Disconnected-session retention"), and whether the daemon is still idle is asked again after it:
   1. Send SIGTERM to all running tasks (process groups); include tasks whose leader exited but whose group still contains members (background children)
   2. 2s grace → send SIGKILL to **process groups** that may still have members (even with a dead leader, SIGTERM-ignoring descendants are killed)
   3. Persist task state as `killed` (`end_reason: "manager-shutdown"`)
