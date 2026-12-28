@@ -25,6 +25,8 @@ use tokio::sync::{mpsc, oneshot};
 const USER_DRIVER_MS: u64 = 10 * 60 * 1000;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the output of a process that has exited is read for.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 /// Most control records removed per hold of the agents lock.
 const RECLAIM_BATCH: usize = 64;
 /// Numbers the processes started for children. One counter for all of them,
@@ -79,6 +81,8 @@ struct Agent {
     starting: bool,
     /// The file that start was told to open with `--session`.
     pinned: Option<String>,
+    /// The files of the starts waiting for the previous process to exit.
+    awaited: Vec<String>,
     pi_session_id: Option<String>,
     cache_expires_at: Option<u64>,
     cache_lifetime_ms: Option<u64>,
@@ -101,6 +105,9 @@ struct Agent {
     process: u64,
     /// When that process was started.
     process_since: u64,
+    /// That process has not yet exited and had its output read. No other is
+    /// started for this child until it has.
+    unexited: bool,
     /// Connections that earlier processes of this child opened.
     retired_conns: HashSet<u64>,
     park_scheduled: bool,
@@ -199,6 +206,7 @@ impl Hosted {
     pub(crate) fn set_pid_for_test(&self, child_id: &str, pid: u32) {
         if let Some(a) = self.inner.lock().unwrap().agents.get_mut(child_id) {
             a.pid = pid;
+            a.unexited = pid != 0;
         }
     }
 
@@ -478,77 +486,108 @@ impl Hosted {
         if argv.is_empty() || argv.iter().any(|a| a.is_empty()) {
             return Err(ProtoError::new(E_BAD_REQUEST, "agent argv is empty"));
         }
-        {
-            let g = self.inner.lock().unwrap();
-            if let Some(agent) = g.agents.get(child_id) {
-                if agent.parent_session_claimed_externally() {
-                    return Err(ProtoError::new(
-                        E_FORBIDDEN,
-                        format!(
-                            "{child_id} is open in pi session {}; ask the user or wait",
-                            agent.parent_session
-                        ),
-                    ));
+        let token = fresh_token();
+        env.insert("PI_FAMULUS_CHILD_ID".into(), child_id.to_string());
+        env.insert("PI_FAMULUS_CHILD_TOKEN".into(), token.clone());
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
+        // The file this start was told to open, in use from here on.
+        let chosen = session_files::session_flag(&argv)
+            .map(|file| Path::new(&cwd).join(file).to_string_lossy().into_owned());
+        let mut waiting = false;
+        let (process, known, recorded, home, claimed) = loop {
+            // One hold of the lock from the checks to the occupying of the
+            // child's process: two starts cannot both pass.
+            let (previous, pid) = {
+                let mut g = self.inner.lock().unwrap();
+                // What was held over the wait is taken again below, or let go
+                // with a refusal.
+                if std::mem::take(&mut waiting) {
+                    if let Some(agent) = g.agents.get_mut(child_id) {
+                        agent.stop_awaiting(chosen.as_deref());
+                    }
                 }
-                if agent.residency == "warm" {
-                    if agent.parent_session != parent_session {
+                if let Some(agent) = g.agents.get(child_id) {
+                    if agent.parent_session_claimed_externally() {
                         return Err(ProtoError::new(
                             E_FORBIDDEN,
                             format!(
-                                "child {child_id} is hosted for session {}",
+                                "{child_id} is open in pi session {}; ask the user or wait",
                                 agent.parent_session
                             ),
                         ));
                     }
-                    return Ok((agent.public_json(), agent.process));
+                    if agent.residency == "warm" {
+                        if agent.parent_session != parent_session {
+                            return Err(ProtoError::new(
+                                E_FORBIDDEN,
+                                format!(
+                                    "child {child_id} is hosted for session {}",
+                                    agent.parent_session
+                                ),
+                            ));
+                        }
+                        return Ok((agent.public_json(), agent.process));
+                    }
                 }
+                let previous = g.agents.get(child_id).filter(|a| a.unexited);
+                match previous.map(|a| (a.process, a.pid)) {
+                    Some(previous) => {
+                        if let Some(agent) = g.agents.get_mut(child_id) {
+                            agent.awaited.extend(chosen.clone());
+                            waiting = true;
+                        }
+                        previous
+                    }
+                    None => {
+                        let home = g.home.clone();
+                        let record = home.join("agents").join(format!("{child_id}.json"));
+                        let known = g.agents.contains_key(child_id) || record.exists();
+                        let recorded = g.agents.get(child_id).and_then(|a| a.session_file.clone());
+                        let claimed = g.claims.files.clone();
+                        env.insert("PI_FAMULUS_HOME".into(), g.home.display().to_string());
+                        let process = NEXT_PROCESS.fetch_add(1, Ordering::Relaxed);
+                        let agent = g.agents.entry(child_id.to_string()).or_insert_with(|| {
+                            Agent::new(
+                                child_id,
+                                parent_session,
+                                run_id,
+                                name,
+                                &token,
+                                argv.clone(),
+                                cwd.clone(),
+                            )
+                        });
+                        agent.parent_session = parent_session.to_string();
+                        agent.run_id = run_id.to_string();
+                        agent.name = name.to_string();
+                        agent.token = token;
+                        agent.argv = argv.clone();
+                        agent.cwd = cwd.clone();
+                        agent.env = env.clone();
+                        agent.residency = "warm".into();
+                        agent.activity = "starting".into();
+                        agent.retired_conns.extend(agent.child_conn.take());
+                        agent.process = process;
+                        agent.process_since = now_ms();
+                        agent.unexited = true;
+                        agent.stdin = Some(stdin_tx);
+                        agent.park_scheduled = false;
+                        agent.idle_since = None;
+                        agent.starting = true;
+                        agent.pinned = session_files::session_flag(&argv).map(str::to_string);
+                        break (process, known, recorded, home, claimed);
+                    }
+                }
+            };
+            if let Err(e) = self.end_previous(child_id, previous, pid).await {
+                if waiting {
+                    let mut g = self.inner.lock().unwrap();
+                    if let Some(agent) = g.agents.get_mut(child_id) {
+                        agent.stop_awaiting(chosen.as_deref());
+                    }
+                }
+                return Err(e);
             }
-        }
-        let token = fresh_token();
-        env.insert("PI_FAMULUS_CHILD_ID".into(), child_id.to_string());
-        env.insert("PI_FAMULUS_CHILD_TOKEN".into(), token.clone());
-        env.insert(
-            "PI_FAMULUS_HOME".into(),
-            self.inner.lock().unwrap().home.display().to_string(),
-        );
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
-        let (process, known, recorded, home, claimed) = {
-            let mut g = self.inner.lock().unwrap();
-            let home = g.home.clone();
-            let record = home.join("agents").join(format!("{child_id}.json"));
-            let known = g.agents.contains_key(child_id) || record.exists();
-            let recorded = g.agents.get(child_id).and_then(|a| a.session_file.clone());
-            let claimed = g.claims.files.clone();
-            let process = NEXT_PROCESS.fetch_add(1, Ordering::Relaxed);
-            let agent = g.agents.entry(child_id.to_string()).or_insert_with(|| {
-                Agent::new(
-                    child_id,
-                    parent_session,
-                    run_id,
-                    name,
-                    &token,
-                    argv.clone(),
-                    cwd.clone(),
-                )
-            });
-            agent.parent_session = parent_session.to_string();
-            agent.run_id = run_id.to_string();
-            agent.name = name.to_string();
-            agent.token = token;
-            agent.argv = argv.clone();
-            agent.cwd = cwd.clone();
-            agent.env = env.clone();
-            agent.residency = "warm".into();
-            agent.activity = "starting".into();
-            agent.retired_conns.extend(agent.child_conn.take());
-            agent.process = process;
-            agent.process_since = now_ms();
-            agent.stdin = Some(stdin_tx);
-            agent.park_scheduled = false;
-            agent.idle_since = None;
-            agent.starting = true;
-            agent.pinned = session_files::session_flag(&argv).map(str::to_string);
-            (process, known, recorded, home, claimed)
         };
         // Looked up now that the child is marked as starting, so that nothing
         // moves its file away between the look and the start.
@@ -564,6 +603,9 @@ impl Hosted {
         }
         let proc = spawn_rpc(&argv, &cwd, &env).await.map_err(|e| {
             self.mark_failed(child_id, &e.to_string());
+            if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+                agent.unexited &= agent.process != process;
+            }
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
         })?;
         let pid = proc.pid;
@@ -641,6 +683,34 @@ impl Hosted {
             .get(child_id)
             .map(|a| (a.public_json(), process))
             .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "child vanished"))
+    }
+
+    /// Before a child's next process is started: wait, not under the lock,
+    /// for `process` to exit and have its output read, ending its group by
+    /// the pid it was spawned with if it takes more than 5 s.
+    async fn end_previous(&self, child_id: &str, process: u64, pid: u32) -> Result<(), ProtoError> {
+        wait_pid_gone(pid).await;
+        // What it left is read a moment after it has gone.
+        let deadline = tokio::time::Instant::now() + OUTPUT_DRAIN + Duration::from_secs(1);
+        while self
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get(child_id)
+            .is_some_and(|a| a.process == process && a.unexited)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ProtoError::new(
+                    crate::proto::E_INTERNAL,
+                    format!(
+                        "the previous process of {child_id} has not exited; nothing was started"
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
     }
 
     pub async fn rpc(
@@ -1217,7 +1287,7 @@ impl Hosted {
     ) {
         let hosted = self.clone();
         let out_id = child_id.clone();
-        tokio::spawn(async move {
+        let mut reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 hosted.on_line(&out_id, process, &line);
@@ -1250,6 +1320,13 @@ impl Hosted {
         let hosted_wait = self.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
+            // The exit counts once what was said before it has been taken.
+            if tokio::time::timeout(OUTPUT_DRAIN, &mut reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+            }
             hosted_wait.on_exit(&child_id, process, status.ok().and_then(|s| s.code()));
         });
     }
@@ -1414,6 +1491,7 @@ impl Hosted {
             }
             agent.stdin.take();
             agent.pid = 0;
+            agent.unexited = false;
             let parent = agent.parent_session.clone();
             if agent.park_scheduled || agent.residency == "parked" {
                 agent.residency = "parked".into();
@@ -1636,6 +1714,7 @@ impl Agent {
             session_file: None,
             starting: false,
             pinned: None,
+            awaited: Vec::new(),
             pi_session_id: None,
             cache_expires_at: None,
             cache_lifetime_ms: None,
@@ -1654,27 +1733,35 @@ impl Agent {
             stderr: String::new(),
             process: 0,
             process_since: 0,
+            unexited: false,
             retired_conns: HashSet::new(),
             park_scheduled: false,
         }
     }
 
-    /// Warm, or with a process that has not exited.
+    /// Warm, or with a process that has not exited and had its output read.
     fn is_live(&self) -> bool {
-        self.residency == "warm" || self.pid != 0
+        self.residency == "warm" || self.unexited
     }
 
     /// Alive, starting or in a user's hands.
     fn may_be_using_its_file(&self) -> bool {
         self.is_live()
             || self.starting
+            || !self.awaited.is_empty()
             || matches!(self.activity.as_str(), "running" | "starting")
             || self.driver != "parent"
     }
 
     /// The record may go: no process, and no user's pi holding the child.
     fn is_reclaimable(&self) -> bool {
-        !self.is_live() && self.driver != "external"
+        !self.is_live() && self.awaited.is_empty() && self.driver != "external"
+    }
+
+    fn stop_awaiting(&mut self, file: Option<&str>) {
+        if let Some(at) = self.awaited.iter().position(|f| Some(f.as_str()) == file) {
+            self.awaited.remove(at);
+        }
     }
 
     fn parent_session_claimed_externally(&self) -> bool {
@@ -2162,6 +2249,112 @@ mod process_tests {
         assert_eq!(agent.residency, "warm");
         assert!(agent.stdin.is_some(), "the new process's stdin was closed");
         assert!(agent.stderr.is_empty());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_while_the_previous_process_cannot_be_ended() {
+        let (home, hosted, _sent) = warm_child("stuck", 5);
+        hosted.park("ch_a", "test").unwrap();
+        // No pid to signal and nothing that will report an exit.
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_a")
+            .unwrap()
+            .unexited = true;
+
+        let refused = hosted
+            .spawn(
+                "parent",
+                "ch_a",
+                "run",
+                "name",
+                vec!["/bin/cat".into()],
+                "/".into(),
+                HashMap::new(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            refused.message.contains("has not exited"),
+            "{}",
+            refused.message
+        );
+        let g = hosted.inner.lock().unwrap();
+        assert_eq!(g.agents["ch_a"].process, 5, "a second process was taken");
+        assert_eq!(g.agents["ch_a"].residency, "parked");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn a_waiting_start_holds_its_file_and_lets_go_when_refused() {
+        let (home, hosted, _sent) = warm_child("held", 5);
+        hosted.park("ch_a", "test").unwrap();
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_a")
+            .unwrap()
+            .unexited = true;
+        let file = home.join("chosen.jsonl");
+        let argv = vec![
+            "/bin/cat".into(),
+            "--session".into(),
+            file.display().to_string(),
+        ];
+        let used = || {
+            let mut g = hosted.inner.lock().unwrap();
+            let real = claims::resolve(&file).unwrap();
+            session_files::in_use(&mut g)
+                .unwrap()
+                .referenced
+                .contains_key(&real)
+        };
+
+        let starting = hosted.spawn(
+            "parent",
+            "ch_a",
+            "run",
+            "name",
+            argv,
+            "/".into(),
+            HashMap::new(),
+        );
+        let looking = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            used()
+        };
+        let (refused, held) = tokio::join!(starting, looking);
+
+        assert!(held, "not held over the wait");
+        assert!(refused.is_err());
+        assert!(!used(), "held after the refusal");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Exited but not yet read, so with no pid to show for it.
+    #[test]
+    fn the_record_stays_until_the_exit_has_been_taken() {
+        let (home, hosted, _sent) = warm_child("unread", 5);
+        hosted.park("ch_a", "test").unwrap();
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_a")
+            .unwrap()
+            .unexited = true;
+
+        assert!(hosted.reclaim_records(Some(0)).is_empty());
+        hosted.on_exit("ch_a", 5, Some(0));
+        assert_eq!(hosted.reclaim_records(Some(0)), ["ch_a"]);
         std::fs::remove_dir_all(&home).ok();
     }
 }

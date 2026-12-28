@@ -506,3 +506,246 @@ fn a_parent_that_does_not_reconnect_aborts_after_grace() {
     );
     drop(supervisor);
 }
+
+/// A fake pi whose progress the test gates with files named after the child.
+/// Every process appends its pid, and whether the one before it was still
+/// running, to `<id>.launches`.
+///
+/// `<id>.hold` keeps a turn open. `<id>.linger` keeps the process running
+/// after its stdin closes, until `<id>.go-<n>` (n: the launch) appears; it
+/// then ends its turn and exits. `<id>.refuse-state` and `<id>.refuse-prompt`
+/// refuse those requests.
+const GATED_PI: &str = r#"
+import json, sys, os, time
+gates = os.environ["GATE_DIR"]
+child = os.environ["PI_FAMULUS_CHILD_ID"]
+def path(name):
+    return os.path.join(gates, child + "." + name)
+def running(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+try:
+    launches = open(path("launches")).read().split("\n")
+except OSError:
+    launches = []
+launches = [line for line in launches if line]
+nth = len(launches) + 1
+before = int(running(int(launches[-1].split()[0]))) if launches else 0
+with open(path("launches"), "a") as f:
+    f.write("%d %d\n" % (os.getpid(), before))
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def say(text):
+    emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    rid, kind = msg.get("id"), msg.get("type")
+    refused = os.path.exists(path("refuse-state" if kind == "get_state" else "refuse-prompt")) and kind in ("get_state", "prompt")
+    data = {}
+    if kind == "get_state":
+        data = {"sessionFile": path("jsonl"), "isStreaming": False}
+    emit({"type": "response", "id": rid, "command": kind, "success": not refused, "data": data})
+    if kind == "prompt" and not refused:
+        emit({"type": "agent_start"})
+        if not os.path.exists(path("hold")):
+            say("reply %d" % nth)
+            emit({"type": "agent_settled", "aborted": False})
+if os.path.exists(path("linger")) or os.path.exists(path("refuse-state")):
+    deadline = time.time() + 60
+    while not os.path.exists(path("go-%d" % nth)) and time.time() < deadline:
+        time.sleep(0.02)
+    say("late from %d" % nth)
+    emit({"type": "agent_settled", "aborted": False})
+"#;
+
+fn gate(home: &Home, child_id: &str, name: &str) {
+    fs::write(home.path.join(format!("{child_id}.{name}")), "").unwrap();
+}
+
+fn gated_spawn(home: &Home, child_id: &str) -> Value {
+    let script = home.path.join("gated-pi.py");
+    if !script.exists() {
+        fs::write(&script, GATED_PI).unwrap();
+    }
+    let mut env = task_env();
+    env["GATE_DIR"] = json!(home.path);
+    json!({
+        "type": "agent_spawn",
+        "child_id": child_id,
+        "run_id": "run_hosted",
+        "name": "worker",
+        "argv": ["python3", script],
+        "cwd": "/tmp",
+        "env": env,
+    })
+}
+
+/// Send without waiting for the answer; `Conn::wait_id` takes it.
+fn send_as(conn: &mut Conn, id: &str, mut request: Value) {
+    request["v"] = json!(1);
+    request["id"] = json!(id);
+    conn.send(&request);
+}
+
+fn answer(conn: &mut Conn, id: &str) -> Value {
+    let reply = conn
+        .wait_id(id, Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("no answer to {id}"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    reply
+}
+
+/// The processes started for a child: pid, and whether the previous one was
+/// still running then.
+fn launches(home: &Home, child_id: &str) -> Vec<(u32, bool)> {
+    fs::read_to_string(home.path.join(format!("{child_id}.launches")))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let mut parts = line.split(' ');
+            let pid = parts.next().unwrap().parse().unwrap();
+            (pid, parts.next() == Some("1"))
+        })
+        .collect()
+}
+
+fn input(conn: &mut Conn, child_id: &str, op: &str, source: &str) -> Value {
+    conn.request(json!({
+        "type": "agent_input",
+        "child_id": child_id,
+        "op": op,
+        "text": "go",
+        "source": source,
+    }))
+}
+
+fn looked_up(conn: &mut Conn, child_id: &str) -> Value {
+    conn.request_ok(json!({"type": "hosted_lookup", "session_id": child_id}))["hosted"].clone()
+}
+
+/// A child whose process is parked and does not exit until it is told to.
+fn parked_lingering(home: &Home, conn: &mut Conn, child_id: &str) {
+    gate(home, child_id, "linger");
+    conn.request_ok(gated_spawn(home, child_id));
+    conn.request_ok(json!({"type": "agent_park", "child_id": child_id}));
+}
+
+#[test]
+fn a_start_waits_for_the_previous_process_to_exit() {
+    let home = Home::new("hosted-one-wait");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000a");
+
+    send_as(&mut conn, "again", gated_spawn(&home, "ch_0000000a"));
+    // Long enough for a start that does not wait to have run.
+    std::thread::sleep(Duration::from_secs(1));
+    gate(&home, "ch_0000000a", "go-1");
+    let started = answer(&mut conn, "again");
+
+    assert_eq!(started["residency"], "warm", "{started}");
+    let launched = launches(&home, "ch_0000000a");
+    assert_eq!(launched.len(), 2, "{launched:?}");
+    assert!(!launched[1].1, "two processes of one child at once");
+}
+
+#[test]
+fn a_process_that_does_not_exit_is_ended_before_the_next() {
+    let home = Home::new("hosted-one-end");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000b");
+
+    send_as(&mut conn, "again", gated_spawn(&home, "ch_0000000b"));
+    let started = answer(&mut conn, "again");
+
+    assert_eq!(started["residency"], "warm", "{started}");
+    let launched = launches(&home, "ch_0000000b");
+    assert_eq!(launched.len(), 2, "{launched:?}");
+    assert!(!launched[1].1, "two processes of one child at once");
+    assert!(
+        !pid_running(launched[0].0),
+        "the old process is still running"
+    );
+}
+
+#[test]
+fn two_starts_of_one_child_make_one_process() {
+    let home = Home::new("hosted-one-twice");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000c");
+
+    send_as(&mut conn, "first", gated_spawn(&home, "ch_0000000c"));
+    send_as(&mut conn, "second", gated_spawn(&home, "ch_0000000c"));
+    std::thread::sleep(Duration::from_secs(1));
+    gate(&home, "ch_0000000c", "go-1");
+    answer(&mut conn, "first");
+    answer(&mut conn, "second");
+
+    // The launch is written by the fake itself, a moment after the answer of
+    // a start that found the child already starting.
+    let prompted = input(&mut conn, "ch_0000000c", "prompt", "parent");
+    assert_eq!(prompted["ok"], json!(true), "{prompted}");
+    let launched = launches(&home, "ch_0000000c");
+    assert_eq!(launched.len(), 2, "{launched:?}");
+    assert!(!launched[1].1, "two processes of one child at once");
+}
+
+#[test]
+fn what_a_replaced_process_left_does_not_reach_the_new_one() {
+    let home = Home::new("hosted-one-leftover");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000d");
+
+    send_as(&mut conn, "again", gated_spawn(&home, "ch_0000000d"));
+    gate(&home, "ch_0000000d", "go-1");
+    answer(&mut conn, "again");
+    let prompted = input(&mut conn, "ch_0000000d", "prompt", "parent");
+
+    assert_eq!(prompted["ok"], json!(true), "stdin closed: {prompted}");
+    let settled = poll_until(Duration::from_secs(5), || {
+        let child = looked_up(&mut conn, "ch_0000000d");
+        (child["last_text"] == "reply 2").then_some(child)
+    })
+    .expect("the new process's reply");
+    assert_eq!(settled["residency"], "warm", "{settled}");
+}
+
+#[test]
+fn a_parked_turn_with_no_replacement_still_reports() {
+    let home = Home::new("hosted-one-report");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    let id = "ch_0000000e";
+    gate(&home, id, "hold");
+    gate(&home, id, "linger");
+    conn.request_ok(gated_spawn(&home, id));
+    input(&mut conn, id, "prompt", "parent");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    gate(&home, id, "go-1");
+
+    let child = poll_until(Duration::from_secs(5), || {
+        let child = looked_up(&mut conn, id);
+        (child["last_settle"] == "completed").then_some(child)
+    })
+    .expect("the parked turn's result");
+    assert_eq!(child["last_text"], "late from 1", "{child}");
+    assert_eq!(child["residency"], "parked", "{child}");
+    assert!(
+        conn.events
+            .iter()
+            .any(|e| e.to_string().contains("late from 1")),
+        "the parent was not told"
+    );
+}

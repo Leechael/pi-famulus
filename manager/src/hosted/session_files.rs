@@ -91,7 +91,8 @@ pub(super) fn in_use(g: &mut Inner) -> Result<InUse, String> {
         used.open.insert(real(&o.file)?);
     }
     for agent in g.agents.values() {
-        for file in [&agent.session_file, &agent.pinned].into_iter().flatten() {
+        let named = agent.session_file.iter().chain(&agent.pinned);
+        for file in named.chain(&agent.awaited) {
             let file = real(&Path::new(&agent.cwd).join(file))?;
             used.referenced
                 .entry(file)
