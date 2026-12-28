@@ -308,6 +308,7 @@ pub fn trash_dir(home: &Path) -> PathBuf {
 }
 
 /// Delete everything in the trash, including what an earlier daemon left.
+// deferred: leaving alone a `trash/` that is itself a link to a directory | impact: a user who links `trash/` to a directory with other files loses them | trigger: a report of files gone from a linked trash
 pub fn empty_trash(home: &Path) {
     let Ok(entries) = fs::read_dir(trash_dir(home)) else {
         return;
@@ -754,6 +755,7 @@ fn record_paths(home: &Path, id: &str) -> (PathBuf, PathBuf) {
 
 /// Remove prompt files whose `<child_id>.json` does not exist and that are
 /// past `ORPHAN_PROMPT_GRACE_MS`.
+// deferred: leaving alone an `agents/prompts/` that is itself a link to a directory | impact: a user who links it to a directory with other `.md` files loses the old ones | trigger: a report of files gone from a linked prompts directory
 pub fn sweep_orphan_prompts(home: &Path, keep_ids: &HashSet<String>, now: u64) {
     let prompts_dir = home.join("agents").join("prompts");
     if let Ok(prd) = fs::read_dir(&prompts_dir) {

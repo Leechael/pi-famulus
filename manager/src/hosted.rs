@@ -845,6 +845,7 @@ impl Hosted {
             Ok(v) => v,
             Err(e) => {
                 self.unpin(child_id, generation);
+                // deferred: killing a parked or replaced process that never says its state; only its stdin is closed, as for any park | impact: a hung pi process stays until the daemon exits | trigger: a report of pi processes left behind
                 if let Some(pid) = self.mark_failed(child_id, generation, &e.message) {
                     if pid != 0 {
                         let _ = task::signal_group(pid, task::SIGKILL);
