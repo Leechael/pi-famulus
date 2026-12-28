@@ -370,7 +370,8 @@ impl Migration {
         for (id, file) in hosted.named_session_files() {
             if child_id_of(&file) == Some(id.as_str())
                 && file.parent().is_some_and(|d| !same_dir(d, &archive))
-                && file.is_file()
+                // Not what a link leads to: the scan takes no link either.
+                && fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
             {
                 by_child.insert(id, file);
             }
@@ -381,7 +382,7 @@ impl Migration {
                 None => {
                     by_child.insert(id, file);
                 }
-                Some(chosen) if *chosen != file => pass.skipped.push(id),
+                Some(chosen) if canonical(chosen) != canonical(&file) => pass.skipped.push(id),
                 Some(_) => {}
             }
         }
@@ -516,7 +517,7 @@ fn copy_aside(file: &Path, temp: &Path) -> std::io::Result<Stamp> {
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    a == b || canonical(a) == canonical(b)
 }
 
 fn modified_ms(path: &Path) -> Option<u64> {
@@ -615,6 +616,11 @@ fn eligible(
     now: u64,
     io: Io,
 ) -> Result<(PathBuf, Vec<String>), Outcome> {
+    // Moving a link would leave the conversation behind and point records at
+    // the link. Looked at under the lock, after the scan.
+    if fs::symlink_metadata(file).is_ok_and(|m| !m.is_file()) {
+        return Err(Outcome::Skipped { retry: false });
+    }
     let real = canonical(file);
     let names = |recorded: &str| canonical(Path::new(recorded)) == real;
     let owners: Vec<String> = g
@@ -1373,6 +1379,65 @@ mod tests {
         assert!(pass(&mut migration, &hosted).moved.is_empty());
 
         legacy.assert_untouched(&file);
+    }
+
+    /// A record names a link to the conversation another record names: the
+    /// link is not the conversation, and neither record is repointed.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_link_is_not_moved_in_place_of_its_file() {
+        let legacy = Legacy::new("recorded-link");
+        let actual = legacy.file("--w-a--", "actual.jsonl");
+        let link = actual.with_file_name("2026-01-01_ch_0000000a.jsonl");
+        std::os::unix::fs::symlink("actual.jsonl", &link).unwrap();
+        legacy.record("ch_0000000a", &link);
+        legacy.record("ch_0000000b", &actual);
+        let hosted = legacy.load();
+        let mut migration = Migration::discover(&legacy.home);
+
+        assert!(pass(&mut migration, &hosted).moved.is_empty());
+
+        assert_eq!(legacy.recorded("ch_0000000a"), link.to_string_lossy());
+        assert_eq!(legacy.recorded("ch_0000000b"), actual.to_string_lossy());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("actual.jsonl"));
+        legacy.assert_untouched(&actual);
+    }
+
+    /// One file under two spellings of its directory is one candidate.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_recorded_through_a_linked_directory_is_not_also_skipped() {
+        let legacy = Legacy::new("two-spellings");
+        let name = "2026-01-01_ch_0000000a.jsonl";
+        let file = legacy.file("--w-a--", name);
+        let alias = legacy.home.join("alias");
+        std::os::unix::fs::symlink(&legacy.root, &alias).unwrap();
+        legacy.record("ch_0000000a", &alias.join("--w-a--").join(name));
+        let hosted = legacy.load();
+        fs::remove_file(state_path(&legacy.home)).unwrap();
+        let mut migration = Migration::from_session_files(&legacy.home, [file.clone()].into_iter());
+
+        let done = pass(&mut migration, &hosted);
+
+        assert_eq!(done.moved, ["ch_0000000a"]);
+        assert!(done.skipped.is_empty(), "{done:?}");
+    }
+
+    /// Before the archive is there, a home spelled through a link still has
+    /// the same archive.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_in_the_archive_is_a_childs_however_the_home_is_spelled() {
+        let base = temp("spelled");
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+
+        let new = archive_dir(&home).join("new.jsonl");
+
+        assert!(is_child_session(&alias, &new));
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// An extension without `owner.json` resumes by `--session-id` alone and
