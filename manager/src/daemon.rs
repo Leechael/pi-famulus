@@ -1787,6 +1787,7 @@ fn spawn_session_gc(state: &Shared) {
     }
     let state2 = state.clone();
     tokio::spawn(async move {
+        // deferred: holding the startup task and record sweeps, and the trims at a park, until the reconnect grace has passed, as the session, migration and archive sweeps are | impact: seconds after a restart, finished tasks and parked records past their retention or cap go although their pi has not reconnected | trigger: a report of a task or a parked child gone right after a crash restart
         // Startup sweeps run asynchronously so startup/handover accepts connections
         // immediately. The session sweep is not among them: after a crash, live
         // sessions have not reconnected yet, so it waits one interval, or

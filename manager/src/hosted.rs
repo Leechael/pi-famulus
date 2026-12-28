@@ -1949,6 +1949,7 @@ impl Hosted {
         self.trim_after_park(child_id);
     }
 
+    // deferred: telling an unreadable record from none where records are loaded, and where the migration looks for directories | impact: a child whose record cannot be read at start is not listed, and nothing keeps its session file from the archive sweep once past `subagentSessionRetention` | trigger: a report of a child or its conversation gone after a permission or I/O error under `agents/`
     fn load(&self) {
         let home = self.inner.lock().unwrap().home.clone();
         let dir = home.join("agents");
