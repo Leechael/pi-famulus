@@ -334,6 +334,11 @@ impl Hosted {
     /// this lock. Returns the ids removed.
     pub fn commit_record_removals(&self, chosen: &[crate::gc::RecordRemoval]) -> Vec<String> {
         let mut removed = Vec::new();
+        let trash = crate::gc::trash_dir(&self.inner.lock().unwrap().home);
+        // Nowhere to move them to: they stay for a later sweep.
+        if chosen.is_empty() || std::fs::create_dir_all(trash).is_err() {
+            return removed;
+        }
         for batch in chosen.chunks(EVICT_BATCH) {
             let g = self.inner.lock().unwrap();
             for record in batch {

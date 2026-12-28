@@ -724,14 +724,11 @@ pub(crate) fn prompt_is_old(path: &Path, now: u64) -> bool {
         .is_some_and(|d| now.saturating_sub(d.as_millis() as u64) >= ORPHAN_PROMPT_GRACE_MS)
 }
 
-/// Move a chosen record and its old prompt into the trash, for
-/// [`empty_trash`], unless either changed since the scan.
+/// Move a chosen record and its old prompt into the trash, which the caller
+/// has made, for [`empty_trash`], unless either changed since the scan.
 pub(crate) fn trash_record(home: &Path, chosen: &RecordRemoval) -> bool {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let trash = trash_dir(home);
-    if fs::create_dir_all(&trash).is_err() {
-        return false;
-    }
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let target = |ext: &str| trash.join(format!("{}-r{seq}.{ext}", now_ms()));
     let (record, prompt) = record_paths(home, &chosen.id);
@@ -888,6 +885,7 @@ mod tests {
             now,
             claims_saved,
         );
+        fs::create_dir_all(trash_dir(h)).unwrap();
         let mut removed: Vec<String> = chosen
             .into_iter()
             .filter(|c| trash_record(h, c))
