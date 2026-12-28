@@ -864,15 +864,17 @@ it):
 
 | # | State | Event | Next state | Side effects | Test |
 |---|---|---|---|---|---|
-| D19 | serving | `upgrade` (CLI) | serving, same pid, generation + 1 | preflight, then quiesce (pumps park between reads, fanout drains, in-flight requests dropped unanswered, connections closed, writers flushed), exec, restore; every task keeps running | `u1`, `u9`, `u11` |
+| D19 | serving | `upgrade` (CLI) | serving, same pid, generation + 1 | preflight, claim, then quiesce (no further removal or move, the one under way finishes; pumps park between reads, fanout drains, in-flight requests dropped unanswered, connections closed, writers flushed), exec, restore; every task keeps running | `u1`, `u9`, `u11`; `nothing_is_removed_while_requests_are_paused`, `closing_the_gate_waits_for_the_step_under_way` |
 | D20 | serving | the file at the daemon's path is replaced and settles | as D19, trigger `binary-changed` | polled every 2 s (dev, inode, size, mtime) | `u7` |
 | D21 | serving | upgrade to a binary that fails `__handover-check` (broken, non-executable, other format) | serving, unchanged | nothing touched: connections, streams and tasks carry on; `last_upgrade.ok = false` | `u4` |
-| D22 | quiescing | exec fails | serving (old image) | descriptors back to close-on-exec, tasks resume with no byte lost, clients reconnect | `u5` |
+| D22 | quiescing | exec fails | serving (old image) | descriptors back to close-on-exec, tasks resume with no byte lost, clients reconnect; with the connections already closed, no removal and no idle exit for 30 s | `u5`; `nothing_is_removed_in_the_grace_after_an_upgrade_that_closed_connections` |
 | D23 | restoring | the new image cannot restore | exited | the lifeline closes: every task and grandchild cleaned up (= a crash, no recovery) | `u6` |
-| D24 | serving, just restored | no client for longer than the 5 s idle grace | serving | the idle rule is held for the 30 s handover grace, then applies again | `u12` |
+| D24 | serving, just restored | no client for longer than the 5 s idle grace | serving | the idle rule, and every removal and move, is held for the 30 s handover grace, then applies again | `u12`; `nothing_is_removed_in_the_grace_after_an_upgrade` |
 | D26 | serving, protocol < 3 (a manager from before in-place upgrade) | `upgrade` (CLI) | serving, unchanged | the CLI sends no `upgrade`; it names the pid, version and protocol and says to restart once (`pi-famulus shutdown`) | `u13` |
 | D27 | serving | `upgrade` from a binary other than the daemon's (e.g. target/release against the installed copy) | as D19 | before asking, the CLI notes on stderr that the daemon execs the file at its own path and names this CLI's path and build; nothing to note from the daemon's own file | `u14` |
-| S7 | connected | the manager upgrades | reconnects to the same pid | in-flight requests unanswered (resent by the client); `start` resent with its `key` returns the task it already started; protocol 1 / no-protocol hellos accepted | `u1`, `u2`, `u3` |
+| D28 | upgrade pending or claimed | shutdown decided (`shutdown`, idle) | shutting down | the upgrade is abandoned before the exec; a claimed upgrade keeps the idle timer from shutting down; a daemon shutting down claims none | `a_shutdown_decided_*`, `a_daemon_shutting_down_does_not_claim_a_ready_upgrade`, `an_idle_timer_that_fires_under_a_claimed_upgrade_does_not_shut_down` |
+| D29 | performing an upgrade | SIGTERM / SIGINT | shutting down | no exec; the signal decides a shutdown | `a_stop_signal_during_an_upgrade_stops_the_exec` |
+| S7 | connected | the manager upgrades | reconnects to the same pid | in-flight requests unanswered (those safe to repeat are resent by the client); `start` resent with its `key` returns the task it already started; protocol 1 / no-protocol hellos accepted | `u1`, `u2`, `u3` |
 | T17 | running / stop grace pending / timeout armed | upgrade | unchanged | later exits report the real code and signal; the timeout fires from the original start; a pending kill grace is re-armed with the time it had left | `u1`, `u8` |
 | T18 | running, watched (monitor) | upgrade | unchanged | the session's watch comes back on re-hello with exactly the bytes its connection had not been written; a UTF-8 character split across the handover arrives whole | `u1`, `u10`, `u11` |
 
