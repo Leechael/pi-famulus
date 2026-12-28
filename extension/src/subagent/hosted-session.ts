@@ -177,7 +177,8 @@ export function childSessionExists(home: string, childId: string, lookup: Sessio
 /** pi re-initialises an empty file, so it holds no conversation. */
 function hasContent(path: string): boolean {
   try {
-    return statSync(path).size > 0;
+    const stat = statSync(path);
+    return stat.isFile() && stat.size > 0;
   } catch {
     return false;
   }

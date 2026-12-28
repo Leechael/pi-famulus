@@ -359,6 +359,24 @@ describe("a session file with nothing in it", () => {
       await ext.shutdown();
     }
   });
+
+  it("is not a directory where that file was", async () => {
+    const sid = "sess-directory-file";
+    let ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      const file = join(home, "agents", "sessions", `reported_${childId}.jsonl`);
+      writeFileSync(file, "{}\n");
+      ext.manager.emit({ event: "agent_state", child_id: childId, residency: "warm", activity: "running", driver: "parent", session_file: file });
+      await complete(ext, sid, childId);
+      dropSessionFiles(childId);
+      mkdirSync(join(file, "entry"), { recursive: true });
+      ext = await restart(ext, sid);
+      await expectGone(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
 });
 
 /** A record a parent that went away left running. */
