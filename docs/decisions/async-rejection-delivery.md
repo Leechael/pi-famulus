@@ -36,3 +36,10 @@ Retention honours the flag. The daemon does not remove a gone session's director
 2. In-process exactly-once (`runDoneSent`) is recorded only after `notify()` returns without throwing.
 3. `resume()` after acceptance never leaves `result` pending: a background throw settles `{status:"failed"}`.
 4. Reconcile and shutdown stay best-effort (they do not fail the session lifecycle) but are never silent after a throw.
+
+## Later changes
+
+2026-12-28, implementation:
+
+- The completion wake is per run, not per child. A run picked up after a parent restart writes `wake_due: true` for each child that ended unattended and sends one report when no child of the run is live, so a child's wake can wait for a live sibling.
+- "Queryable on the session or task row" (the last row of the table) depends on that write succeeding. When the record of a warning cannot be written, only the event log has it (the warning, then `warn.unrecorded`).
