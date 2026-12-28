@@ -722,6 +722,18 @@ describe("ManagerClient (integration, fake manager)", () => {
     }
   }, 10000);
 
+  it("fails an agent_input at once when the connection drops and never resends it", async () => {
+    fake.setProtocol(6);
+    await client.connect();
+    const reconnected = new Promise<void>((resolve) => client.onReconnect(resolve));
+    fake.dropNext("agent_input");
+    await expect(outcomeOf(client.agentInput("ch_00000001", "prompt", "go on"))).resolves
+      .toEqual({ error: "pi-famulus connection lost" });
+    await reconnected;
+    await client.list(true);
+    expect(writtenTypes().filter((type) => type === "agent_input")).toHaveLength(1);
+  }, 10000);
+
   it("marks itself unavailable when the manager is unreachable", async () => {
     await fake.close();
     const lone = new ManagerClient({ home, sessionId: "sess-2", managerPath: null });
