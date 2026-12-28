@@ -254,21 +254,15 @@ fn read_owner(session_dir: &Path) -> io::Result<bool> {
 pub struct Candidate {
     pub sid: String,
     pub path: PathBuf,
-    /// The records the scan answered for, `None` if a later write might not
-    /// show.
-    agents: Option<AgentsStamp>,
+    /// The records the scan answered for.
+    agents: AgentsStamp,
 }
 
 impl Candidate {
-    fn new(sid: String, path: PathBuf, now: u64) -> Self {
-        let agents = settled_agents_stamp(&path, now);
-        Self { sid, path, agents }
-    }
-
     /// Whether the scan's answer about owed wakes still holds. Looks, and
     /// reads nothing: the daemon asks under its state lock.
     pub(crate) fn records_unchanged(&self) -> bool {
-        self.agents.is_some() && self.agents == agents_stamp(&self.path)
+        agents_stamp(&self.path) == Some(self.agents)
     }
 }
 
@@ -292,13 +286,16 @@ fn agents_stamp(session_dir: &Path) -> Option<AgentsStamp> {
 }
 
 /// The stamp, if a write from now on is sure to change it: file times are
-/// coarse, so one taken within [`MTIME_SLACK_MS`] of its mtime is not.
+/// coarse, so one taken within [`MTIME_SLACK_MS`] of its mtime is not. One
+/// further ahead of the clock than that is, as after the clock was set back:
+/// the next write stamps the present.
+// deferred: telling a clock set back from a file system whose clock runs ahead | impact: with `<home>` on one more than 2s ahead, two writes within one of its coarse file times can go unseen, and a session that owes a wake be removed | trigger: a report of a lost completion wake with `<home>` on a network file system
 fn settled_agents_stamp(session_dir: &Path, now: u64) -> Option<AgentsStamp> {
     agents_stamp(session_dir).filter(|stamp| match stamp {
         AgentsStamp::Absent => true,
         AgentsStamp::Modified(at) => at
             .duration_since(UNIX_EPOCH)
-            .is_ok_and(|d| (d.as_millis() as u64).saturating_add(MTIME_SLACK_MS) < now),
+            .is_ok_and(|d| (d.as_millis() as u64).abs_diff(now) > MTIME_SLACK_MS),
     })
 }
 
@@ -419,16 +416,15 @@ impl ScanCache {
     /// [`owes_wake`], reading only when the records may have changed. An error
     /// is not remembered: it may pass without any file changing.
     fn owes_wake(&mut self, session: &Candidate) -> io::Result<bool> {
-        if let (Some(now), Some(&(then, owes))) = (session.agents, self.wakes.get(&session.sid)) {
-            if now == then {
+        if let Some(&(then, owes)) = self.wakes.get(&session.sid) {
+            if session.agents == then {
                 return Ok(owes);
             }
         }
         self.wakes.remove(&session.sid);
         let owes = owes_wake(&session.path)?;
-        if let Some(stamp) = session.agents {
-            self.wakes.insert(session.sid.clone(), (stamp, owes));
-        }
+        self.wakes
+            .insert(session.sid.clone(), (session.agents, owes));
         Ok(owes)
     }
 }
@@ -467,7 +463,9 @@ impl Unseen {
 /// Sessions in `keep` (connected, or owning running/lingering work) are never
 /// candidates, nor are those whose pi is alive ([`owner_alive`]). Neither is
 /// one that [`owes_wake`], however old, nor one that cannot be looked at.
-/// None of these counts toward a cap. `cache` carries what was read from one
+/// None of these counts toward a cap. A session whose records were written too
+/// recently to tell a later write apart is no candidate in this sweep, and
+/// its records are not read. `cache` carries what was read from one
 /// sweep to the next.
 pub fn scan_tiered(
     home: &Path,
@@ -528,17 +526,20 @@ pub fn scan_tiered_at(
             }
         }
         // Stamped before anything in it is read.
-        let candidate = Candidate::new(sid, path, now);
-        let path = &candidate.path;
-        let looked = session_dir_has_artifacts(path)
-            .and_then(|artifacts| Ok((artifacts, last_activity_ms(path)?)));
+        let stamp = settled_agents_stamp(&path, now);
+        let looked = session_dir_has_artifacts(&path)
+            .and_then(|artifacts| Ok((artifacts, last_activity_ms(&path)?)));
         let (has_artifacts, last) = match looked {
             Ok(looked) => looked,
             Err(e) => {
-                unseen.keep(&candidate.sid, e);
+                unseen.keep(&sid, e);
                 continue;
             }
         };
+        let Some(agents) = stamp else {
+            continue;
+        };
+        let candidate = Candidate { sid, path, agents };
         let ttl = if has_artifacts {
             retention_ms
         } else {
@@ -883,6 +884,11 @@ pub fn scan_subagent_sessions_at(home: &Path, retention_ms: u64, now: u64) -> Ve
 /// Put a directory's mtime well behind the clock, as of a session at rest.
 #[cfg(test)]
 pub(crate) fn age_dir(dir: &Path) {
+    set_dir_mtime(dir, SystemTime::now() - Duration::from_secs(10));
+}
+
+#[cfg(test)]
+fn set_dir_mtime(dir: &Path, at: SystemTime) {
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     options.read(true);
@@ -892,7 +898,6 @@ pub(crate) fn age_dir(dir: &Path) {
         // FILE_FLAG_BACKUP_SEMANTICS: without it a directory does not open.
         options.write(true).custom_flags(0x0200_0000);
     }
-    let at = SystemTime::now() - Duration::from_secs(10);
     options.open(dir).unwrap().set_modified(at).unwrap();
 }
 
@@ -955,10 +960,11 @@ mod tests {
         fs::write(d.join("events.jsonl"), "").unwrap();
     }
 
+    /// What the daemon's commit does with what a scan found.
     fn remove(found: Vec<Candidate>) -> Vec<String> {
         found
             .into_iter()
-            .filter(|c| fs::remove_dir_all(&c.path).is_ok())
+            .filter(|c| c.records_unchanged() && fs::remove_dir_all(&c.path).is_ok())
             .map(|c| c.sid)
             .collect()
     }
@@ -1180,6 +1186,47 @@ mod tests {
             assert_eq!(scan(retention, max_retained), ["s"]);
             fs::remove_dir_all(&h).ok();
         }
+    }
+
+    #[test]
+    fn a_session_whose_records_were_just_written_is_no_candidate_and_is_not_read() {
+        let h = home("unsettled");
+        agent_session(&h, "s", false);
+        write_record(&h, "s", false);
+        let now = now_ms();
+        let before = record_reads();
+        // Expired, and over the cap.
+        let none = HashSet::new();
+        assert_eq!(sweep_tiered_at(&h, &none, 0, 0, 10, 10, now), [""; 0]);
+        assert_eq!(
+            sweep_tiered_at(&h, &none, 86_400_000, 0, 0, 10, now),
+            [""; 0]
+        );
+        assert_eq!(record_reads(), before);
+        assert_eq!(sweep_tiered_at(&h, &none, 0, 0, 10, 10, now + 5_000), ["s"]);
+        fs::remove_dir_all(&h).ok();
+    }
+
+    /// As after the clock was set back.
+    #[test]
+    fn a_records_stamp_in_the_future_does_not_keep_a_session_for_good() {
+        let h = home("future");
+        let now = now_ms();
+        let none = HashSet::new();
+        let written = |sid: &str, ahead_ms: u64| {
+            agent_session(&h, sid, false);
+            let at = UNIX_EPOCH + Duration::from_millis(now + ahead_ms);
+            set_dir_mtime(&h.join("sessions").join(sid).join("agents"), at);
+        };
+        written("far", 3_600_000);
+        written("near", 1_000);
+        // Within the slack of the clock: a second write might not show.
+        assert_eq!(sweep_tiered_at(&h, &none, 0, 0, 10, 10, now), ["far"]);
+        assert_eq!(
+            sweep_tiered_at(&h, &none, 0, 0, 10, 10, now + 4_000),
+            ["near"]
+        );
+        fs::remove_dir_all(&h).ok();
     }
 
     #[test]

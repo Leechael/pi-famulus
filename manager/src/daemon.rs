@@ -22,7 +22,7 @@ const IDLE_SHUTDOWN: Duration = Duration::from_secs(5);
 /// sessions to reconnect after a crash, however long the interval is.
 const FIRST_SWEEP_MAX: Duration = Duration::from_secs(10);
 /// What the sweep before an idle shutdown does at most, so that exit is not
-/// held: session directories removed, legacy session files migrated, and
+/// held: session directories removed (those found but spared do not count), legacy session files migrated, and
 /// expired session archives examined.
 const IDLE_SWEEP_MAX_SESSIONS: usize = 256;
 const IDLE_SWEEP_MAX_MIGRATIONS: usize = 64;
@@ -2175,19 +2175,26 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
     let home_sweep = home.clone();
     let state_sweep = state.clone();
     let removed = tokio::task::spawn_blocking(move || {
-        let mut found = crate::gc::scan_tiered(
+        let found = crate::gc::scan_tiered(
             &home_sweep,
             &keep,
             retention_ms,
             empty_retention_ms,
             &mut cache.lock().unwrap(),
         );
-        found.truncate(limit);
         // Once for the sweep, and before the state lock is taken. Without it
         // every rename fails and the sessions stay.
         let _ = std::fs::create_dir_all(crate::gc::trash_dir(&home_sweep));
         let mut removed = Vec::new();
-        for batch in found.chunks(SESSION_GC_COMMIT_BATCH) {
+        // The limit is of removals: what the commit spares does not use it up.
+        let mut rest = &found[..];
+        while !rest.is_empty() && removed.len() < limit {
+            let next = rest
+                .len()
+                .min(SESSION_GC_COMMIT_BATCH)
+                .min(limit - removed.len());
+            let (batch, after) = rest.split_at(next);
+            rest = after;
             let mut st = state_sweep.lock().unwrap();
             removed.extend(commit_session_removals(&mut st, batch, since));
         }
@@ -7092,6 +7099,43 @@ mod tests {
             Registry::new(home.to_path_buf()),
             false,
         )))
+    }
+
+    /// Candidates the commit cannot carry out do not use up the limit: an
+    /// idle exit would remove nothing for as long as they sort first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sessions_that_cannot_be_removed_do_not_use_up_the_removal_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let home = gc_home("limit-spared");
+        let dir = |sid: &str| home.join("sessions").join(sid);
+        for sid in ["a-held", "b-held", "c-held", "d-gone", "e-gone", "f-over"] {
+            std::fs::create_dir_all(dir(sid).join("tasks")).unwrap();
+            std::fs::write(dir(sid).join("tasks/sh_1.json"), "{}").unwrap();
+        }
+        // A directory that may not be written to cannot be moved.
+        let mode = |sid: &str, mode| {
+            std::fs::set_permissions(dir(sid), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for sid in ["a-held", "b-held", "c-held"] {
+            mode(sid, 0o500);
+        }
+
+        run_session_gc(&daemon_over(&home), 0, 0, 2).await;
+
+        for sid in ["a-held", "b-held", "c-held", "f-over"] {
+            assert!(dir(sid).is_dir(), "{sid}");
+        }
+        assert!(!dir("d-gone").exists());
+        assert!(!dir("e-gone").exists());
+        for sid in ["a-held", "b-held", "c-held"] {
+            mode(sid, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// As `run_session_gc` commits: with the trash it has made.
