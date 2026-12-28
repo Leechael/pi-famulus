@@ -631,9 +631,11 @@ export function createSubagentTool(
       throw new Error(`message is required for ${action}`);
     }
 
+    // Read once per call: after a revival the registry holds what changed.
+    let recorded: readonly RunRecord[] | undefined;
     const sources = {
       held: () => registry.list(),
-      recorded: deps.recordedRuns,
+      recorded: () => (recorded ??= deps.recordedRuns?.() ?? []),
     };
     const ids = { runId: params.run_id, childId: params.child_id };
     const found = resolveTarget(sources, ids);

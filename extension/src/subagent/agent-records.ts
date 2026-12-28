@@ -379,6 +379,15 @@ export function findAgentChildRecord(
   sessionId: string | undefined,
 ): AgentChildRecord | undefined {
   if (!sessionId) return undefined;
+  // An id names its own file, and no name matches it: nothing else is read.
+  if (isChildId(childIdOrName)) {
+    try {
+      const record = parseRecord(readFileSync(agentRecordPath(home, sessionId, childIdOrName), "utf8"));
+      return record?.child_id === childIdOrName ? record : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   const records = loadAgentChildRecords(home, { sessionId, includeTerminal: true });
   const byId = records.find((rec) => rec.child_id === childIdOrName);
   if (byId) return byId;

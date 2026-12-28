@@ -62,6 +62,7 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
 
   const ended = (status: ChildStatus) => status !== "pending" && status !== "running";
 
+  // deferred: each call reads the whole records directory, several times per send to a child only the records hold | impact: a send stalls the parent for as long as the session's records take to read | trigger: a report of a slow agent_message in a session with many records
   /**
    * Every child a send can reach, each id once, the held state winning. A
    * recorded child this session does not hold and left running counts as
