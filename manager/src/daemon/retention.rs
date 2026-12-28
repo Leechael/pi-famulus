@@ -112,6 +112,7 @@ pub(super) async fn sweep_before_idle_exit(state: Shared) {
             .await;
     }
     sweeping(&state, move |state| {
+        crate::gc::log_linked(&state.lock().unwrap().home.clone());
         run_session_gc(state, keep.gone, keep.empty, IDLE_SWEEP_MAX_SESSIONS);
     })
     .await;
@@ -134,6 +135,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
     tokio::spawn(async move {
         sweeping(&state, move |state| {
             let home = state.lock().unwrap().home.clone();
+            crate::gc::log_linked(&home);
             crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
             run_task_gc(state, keep.task);
             run_record_gc(state, Some(keep.parked));
@@ -147,6 +149,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
                 break;
             }
             sweeping(&state, move |state| {
+                crate::gc::log_linked(&state.lock().unwrap().home.clone());
                 run_session_gc(state, keep.gone, keep.empty, usize::MAX);
                 run_task_gc(state, keep.task);
                 run_record_gc(state, Some(keep.parked));
@@ -364,11 +367,11 @@ fn commit_session_removals(
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     #[cfg(test)]
     st.gc_batches.push(batch.len());
-    if !removals_allowed(st) {
+    let trash = crate::gc::trash_dir(&st.home);
+    if !removals_allowed(st) || crate::gc::is_link(&trash) {
         return Vec::new();
     }
     let keep = keep_sessions(st);
-    let trash = crate::gc::trash_dir(&st.home);
     let mut removed = Vec::new();
     for c in batch {
         let seen_since = st
@@ -431,7 +434,7 @@ pub(super) fn run_session_gc(
     let (home, keep, since) = {
         let mut st = state.lock().unwrap();
         prune_sessions(&mut st);
-        if !removals_allowed(&st) {
+        if !removals_allowed(&st) || crate::gc::is_link(&crate::gc::trash_dir(&st.home)) {
             return;
         }
         (st.home.clone(), keep_sessions(&st), st.activity_seq)
@@ -1158,6 +1161,72 @@ mod tests {
         fx.record_sweep();
         assert_eq!(fx.records(), ["ch_old"]);
         assert_eq!(fx.prompts(), ["ch_orphan"]);
+    }
+
+    /// Put `to`, inside the fixture's home, where `from` is, keeping what was
+    /// there at `to`.
+    fn link_away(home: &Path, from: &str, to: &str) {
+        let (from, to) = (home.join(from), home.join(to));
+        if from.exists() {
+            std::fs::rename(&from, &to).unwrap();
+        } else {
+            std::fs::create_dir_all(&to).unwrap();
+        }
+        std::os::unix::fs::symlink(&to, &from).unwrap();
+    }
+
+    #[test]
+    fn nothing_leaves_or_enters_a_linked_trash() {
+        let fx = Fixture::new("trash-link");
+        fx.session("s", 25 * HOUR);
+        link_away(&fx.home, "trash", "elsewhere");
+        std::fs::write(fx.home.join("elsewhere/mine"), "x").unwrap();
+        fx.sweep();
+        crate::gc::empty_trash(&fx.home, || true);
+        assert_eq!(fx.sessions(), ["s"]);
+        let left: Vec<_> = std::fs::read_dir(fx.home.join("elsewhere"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["mine"]);
+        crate::gc::log_linked(&fx.home);
+        let log = std::fs::read_to_string(fx.home.join("manager.log")).unwrap();
+        assert_eq!(log.matches("is a link").count(), 1, "{log}");
+    }
+
+    #[test]
+    fn a_trash_linked_after_the_scan_takes_no_session() {
+        let fx = Fixture::new("trash-late-link");
+        fx.session("s", 25 * HOUR);
+        let (found, since) = fx.scan();
+        link_away(&fx.home, "trash", "elsewhere");
+        assert!(fx.commit(&found, since).is_empty());
+        assert_eq!(fx.sessions(), ["s"]);
+        assert_eq!(
+            std::fs::read_dir(fx.home.join("elsewhere"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn prompts_in_a_linked_directory_stay() {
+        let fx = with_records("prompts-link", |home| {
+            record(home, "ch_old", "p", 25 * HOUR);
+            prompt(home, "ch_old", HOUR);
+            prompt(home, "ch_orphan", HOUR);
+        });
+        // Linked after the daemon loaded, as between a scan and a removal.
+        link_away(&fx.home, "agents/prompts", "elsewhere");
+        fx.record_sweep();
+        fx.state
+            .lock()
+            .unwrap()
+            .hosted
+            .remove_orphan_prompt("ch_orphan");
+        assert!(fx.records().is_empty(), "the record is the daemon's");
+        assert_eq!(fx.prompts(), ["ch_old", "ch_orphan"]);
     }
 
     #[tokio::test]

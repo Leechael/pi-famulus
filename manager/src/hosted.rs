@@ -239,6 +239,7 @@ impl Hosted {
         }
         chosen.truncate(RECLAIM_BATCH);
         let dir = g.home.join("agents");
+        let prompts = dir.join("prompts");
         for id in &chosen {
             let Some(agent) = g.agents.remove(id) else {
                 continue;
@@ -250,8 +251,8 @@ impl Hosted {
             }
             // A failure leaves the record for the next start to load.
             let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
-            let prompt = dir.join("prompts").join(format!("{id}.md"));
-            if crate::gc::prompt_is_old(&prompt) {
+            let prompt = prompts.join(format!("{id}.md"));
+            if !crate::gc::is_link(&prompts) && crate::gc::prompt_is_old(&prompt) {
                 let _ = std::fs::remove_file(prompt);
             }
         }
@@ -267,6 +268,7 @@ impl Hosted {
         let prompt = dir.join("prompts").join(format!("{child_id}.md"));
         if !g.agents.contains_key(child_id)
             && !dir.join(format!("{child_id}.json")).exists()
+            && !crate::gc::is_link(&dir.join("prompts"))
             && crate::gc::prompt_is_old(&prompt)
         {
             let _ = std::fs::remove_file(prompt);

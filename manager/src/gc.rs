@@ -437,6 +437,35 @@ pub fn trash_dir(home: &Path) -> PathBuf {
 // deferred: returning or deleting a `held-` directory in the trash | impact: one that could not be put back, or whose daemon died between the rename and the last look, stays on disk, and what it held is not seen by its pi until moved back by hand | trigger: a report of such a directory, or of the log line naming one
 pub(crate) const HELD_PREFIX: &str = "held-";
 
+/// The directories of the home that may be links of the user's making. What
+/// they lead to may not be the daemon's, so nothing is removed from one or
+/// moved into it while it is a link.
+const UNLINKED_DIRS: [&str; 2] = ["trash", "agents/prompts"];
+
+/// Whether `dir` is a link, or cannot be looked at to tell.
+pub(crate) fn is_link(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// The one line a sweep logs for each directory it leaves alone as a link.
+pub(crate) fn log_linked(home: &Path) {
+    for name in UNLINKED_DIRS {
+        let dir = home.join(name);
+        if is_link(&dir) {
+            crate::lifecycle::log_line(
+                home,
+                &format!(
+                    "gc: {} is a link or cannot be looked at; nothing is removed from it or moved into it",
+                    dir.display()
+                ),
+            );
+        }
+    }
+}
+
 /// Delete everything in the trash, including what an earlier daemon left, but
 /// for [`HELD_PREFIX`] entries. Stops when `allowed` says no.
 pub fn empty_trash(home: &Path, allowed: impl Fn() -> bool) {
@@ -447,7 +476,7 @@ pub fn empty_trash(home: &Path, allowed: impl Fn() -> bool) {
         if e.file_name().to_string_lossy().starts_with(HELD_PREFIX) {
             continue;
         }
-        if !allowed() {
+        if !allowed() || is_link(&trash_dir(home)) {
             return;
         }
         let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
