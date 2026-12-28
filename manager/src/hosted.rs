@@ -602,7 +602,7 @@ impl Hosted {
             agent.argv = argv.clone();
         }
         let proc = spawn_rpc(&argv, &cwd, &env).await.map_err(|e| {
-            self.mark_failed(child_id, &e.to_string());
+            self.mark_failed(child_id, process, &e.to_string());
             if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
                 agent.unexited &= agent.process != process;
             }
@@ -615,7 +615,7 @@ impl Hosted {
                 agent.pid = pid;
             }
         }
-        self.pump(
+        let give_up = self.pump(
             child_id.to_string(),
             process,
             proc.stdout,
@@ -630,18 +630,9 @@ impl Hosted {
         {
             Ok(v) => v,
             Err(e) => {
-                let pid = self
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .agents
-                    .get(child_id)
-                    .map(|a| a.pid)
-                    .unwrap_or(0);
-                self.mark_failed(child_id, &e.message);
-                if pid != 0 {
-                    let _ = task::signal_group(pid, task::SIGKILL);
-                }
+                self.mark_failed(child_id, process, &e.message);
+                // The process started here, whatever the child has become.
+                let _ = give_up.send(());
                 return Err(e);
             }
         };
@@ -1228,17 +1219,23 @@ impl Hosted {
         }
     }
 
-    fn mark_failed(&self, child_id: &str, error: &str) {
+    /// The start of `process` failed. A child that has since been parked or
+    /// claimed, or has another process, keeps what it says.
+    fn mark_failed(&self, child_id: &str, process: u64, error: &str) {
         let mut g = self.inner.lock().unwrap();
-        if let Some(agent) = g.agents.get_mut(child_id) {
+        let Some(agent) = g.agents.get_mut(child_id).filter(|a| a.process == process) else {
+            return;
+        };
+        // The start is over either way, and lets go of its file.
+        agent.starting = false;
+        agent.pinned = None;
+        if !agent.park_scheduled && agent.driver != "external" {
             agent.activity = "failed".into();
             agent.residency = "none".into();
             agent.last_settle = Some("failed".into());
             agent.idle_since = Some(now_ms());
             agent.stderr = error.to_string();
             agent.stdin.take();
-            agent.starting = false;
-            agent.pinned = None;
         }
     }
 
@@ -1284,7 +1281,9 @@ impl Hosted {
         mut stdin: tokio::process::ChildStdin,
         mut rx: mpsc::UnboundedReceiver<String>,
         mut child: tokio::process::Child,
-    ) {
+        // Sent: the start was given up, and the process is to be ended. Only
+        // the task that reaps it signals it, so never once its pid is free.
+    ) -> oneshot::Sender<()> {
         let hosted = self.clone();
         let out_id = child_id.clone();
         let mut reader = tokio::spawn(async move {
@@ -1318,8 +1317,19 @@ impl Hosted {
             drop(stdin);
         });
         let hosted_wait = self.clone();
+        let (give_up, given_up) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let status = child.wait().await;
+            let status = tokio::select! {
+                status = child.wait() => status,
+                // A start that succeeds drops the sender.
+                Ok(()) = given_up => {
+                    // Its own process group: the runner leads it.
+                    if let Some(pid) = child.id() {
+                        let _ = task::signal_group(pid, task::SIGKILL);
+                    }
+                    child.wait().await
+                }
+            };
             // The exit counts once what was said before it has been taken.
             if tokio::time::timeout(OUTPUT_DRAIN, &mut reader)
                 .await
@@ -1329,6 +1339,7 @@ impl Hosted {
             }
             hosted_wait.on_exit(&child_id, process, status.ok().and_then(|s| s.code()));
         });
+        give_up
     }
 
     pub(crate) fn process_of(&self, child_id: &str) -> Option<u64> {
@@ -2355,6 +2366,38 @@ mod process_tests {
         assert!(hosted.reclaim_records(Some(0)).is_empty());
         hosted.on_exit("ch_a", 5, Some(0));
         assert_eq!(hosted.reclaim_records(Some(0)), ["ch_a"]);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_failed_start_speaks_only_of_the_process_it_started() {
+        let (home, hosted, _sent) = warm_child("failed", 5);
+        let state = |hosted: &Hosted| {
+            let g = hosted.inner.lock().unwrap();
+            let a = &g.agents["ch_a"];
+            (a.residency.clone(), a.activity.clone(), a.stdin.is_some())
+        };
+        let before = state(&hosted);
+        hosted.mark_failed("ch_a", 4, "gone");
+        assert_eq!(
+            state(&hosted),
+            before,
+            "an earlier start failed the new process"
+        );
+
+        hosted.park("ch_a", "test").unwrap();
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_a")
+            .unwrap()
+            .pinned = Some("chosen.jsonl".into());
+        hosted.mark_failed("ch_a", 5, "gone");
+        assert_eq!(state(&hosted).0, "parked", "the park was undone");
+        let pinned = hosted.inner.lock().unwrap().agents["ch_a"].pinned.clone();
+        assert_eq!(pinned, None, "a start that failed still holds its file");
         std::fs::remove_dir_all(&home).ok();
     }
 }

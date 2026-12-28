@@ -749,3 +749,27 @@ fn a_parked_turn_with_no_replacement_still_reports() {
         "the parent was not told"
     );
 }
+
+#[test]
+fn a_start_that_fails_ends_its_own_process_and_no_other() {
+    let home = Home::new("hosted-one-failed");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    conn.request_ok(gated_spawn(&home, "ch_0000000f"));
+    // Refuses the first state request, then ignores its closed stdin.
+    gate(&home, "ch_00000010", "refuse-state");
+
+    let refused = conn.request(gated_spawn(&home, "ch_00000010"));
+
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    let failed = launches(&home, "ch_00000010")[0].0;
+    assert!(
+        poll_true(Duration::from_secs(5), || !pid_running(failed)),
+        "the process of the failed start is still running"
+    );
+    let child = looked_up(&mut conn, "ch_00000010");
+    assert_eq!(child["activity"], "failed", "{child}");
+    assert_eq!(child["residency"], "none", "{child}");
+    assert!(pid_running(launches(&home, "ch_0000000f")[0].0));
+}
