@@ -301,8 +301,11 @@ export function createSubagentTool(
     return registry;
   };
 
-  /** Last terminal state a subagent-done was successfully injected for, per run. */
-  const runDoneSent = new Map<string, string>();
+  /**
+   * Last terminal state a subagent-done was successfully injected for, per run.
+   * Per registry: a session taken up again is owed what it never received.
+   */
+  const sentBy = new WeakMap<SubagentRegistry, Map<string, string>>();
   const wakeAttempts = new Map<string, number>();
   const wakeRetryTimers = new Map<string, ClockTimer>();
   const TERMINAL_WAKE_RETRY_LIMIT = 5;
@@ -314,6 +317,8 @@ export function createSubagentTool(
     wakeRetryTimers.delete(key);
   };
   const notifyRunCompleted = (registry: SubagentRegistry, runId: string): void => {
+    const runDoneSent = sentBy.get(registry) ?? new Map<string, string>();
+    sentBy.set(registry, runDoneSent);
     const record = registry.get(runId);
     if (!record) {
       runDoneSent.delete(runId);
@@ -344,6 +349,7 @@ export function createSubagentTool(
       wakeAttempts.set(attemptKey, attempts);
       if (attempts >= TERMINAL_WAKE_RETRY_LIMIT) {
         clearWakeRetry(attemptKey);
+        wakeAttempts.delete(attemptKey);
         const error = err instanceof Error ? err.message : String(err);
         deps.onWakeUndelivered?.({ runId, error, attempts });
         return;
