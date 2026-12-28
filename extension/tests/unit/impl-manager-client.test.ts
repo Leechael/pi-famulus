@@ -30,6 +30,8 @@ interface FakeManager {
   holdNextAcquire(): void;
   releaseHeldAcquire(): void;
   refuseFor(ms: number): Promise<void>;
+  /** The next hello reply is followed, in the same write, by `session_rebound`. */
+  reboundAfterNextHello(): void;
   close(): Promise<void>;
 }
 
@@ -51,6 +53,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
   let tasks: Record<string, unknown>[] = [];
   let protocol: number | undefined = 4;
   let helloWithoutId = false;
+  let reboundNext = false;
   let holdAcquire = false;
   let heldAcquire: { message: Record<string, unknown>; socket: net.Socket } | null = null;
 
@@ -75,7 +78,10 @@ async function startFakeManager(home: string): Promise<FakeManager> {
           return;
         }
         const reply = handleRequest(msg, socket);
-        if (reply) socket.write(encodeFrame(reply));
+        if (reply && msg.type === "hello" && reboundNext) {
+          reboundNext = false;
+          socket.write(Buffer.concat([encodeFrame(reply), encodeFrame({ v: 1, type: "event", event: "session_rebound" })]));
+        } else if (reply) socket.write(encodeFrame(reply));
       }
     });
     socket.on("close", () => sockets.delete(socket));
@@ -185,6 +191,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
     startCount: () => startsByKey.size,
     setTasks: (value) => { tasks = value; },
     setProtocol: (value) => { protocol = value; },
+    reboundAfterNextHello: () => { reboundNext = true; },
     answerHelloWithoutId: () => { helloWithoutId = true; },
     holdNextAcquire: () => { holdAcquire = true; },
     releaseHeldAcquire: () => {
@@ -585,6 +592,112 @@ describe("ManagerClient (integration, fake manager)", () => {
     } finally {
       spy.mockRestore();
     }
+  }, 10000);
+
+  /** Run `lose` in place of the first write of the frame that holds `marker`. */
+  const atWriteOf = (marker: string, lose: (socket: net.Socket) => void) => {
+    const write = net.Socket.prototype.write;
+    let done = false;
+    return vi.spyOn(net.Socket.prototype, "write").mockImplementation(function (this: net.Socket, ...args: any[]) {
+      if (!done && Buffer.isBuffer(args[0]) && args[0].includes(marker)) {
+        done = true;
+        lose(this);
+        return false;
+      }
+      return (write as (...a: any[]) => boolean).apply(this, args);
+    });
+  };
+  const dropped = (socket: net.Socket) => {
+    socket.destroy();
+    socket.emit("close");
+  };
+  const written = (command: string) => fake.received.filter((m) => m.command === command).length;
+  /** Three starts made while the connection is away, so that one resend carries them. */
+  const queueThree = async () => {
+    await client.connect();
+    const restored = fake.refuseFor(300);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    let settled = 0;
+    const outcomes = ["echo one", "echo two", "echo three"].map((command) =>
+      settledWithin(startOf(command).finally(() => { settled++; }), 5000));
+    return { restored, outcomes, settled: () => settled };
+  };
+
+  it("sends what a resend had not written after the next reconnect", async () => {
+    const { restored, outcomes, settled } = await queueThree();
+    const spy = atWriteOf("echo two", dropped);
+    let announced = 0;
+    client.onReconnect(() => { announced++; });
+    try {
+      await restored;
+      for (const outcome of outcomes) await expect(outcome).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+      expect(written("echo two")).toBe(1);
+      expect(written("echo three")).toBe(1);
+      expect(settled()).toBe(3);
+      expect(pendingCount()).toBe(0);
+      // Only the reconnect that held is announced.
+      expect(announced).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10000);
+
+  it("rejects every request of a resend during which the client is closed", async () => {
+    const { restored, outcomes, settled } = await queueThree();
+    const spy = atWriteOf("echo two", () => void client.close());
+    try {
+      await restored;
+      for (const outcome of outcomes) await expect(outcome).resolves.toEqual({ error: "manager client closed" });
+      expect(settled()).toBe(3);
+      expect(written("echo three")).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10000);
+
+  it("rejects the queued requests when the session is taken over as it reconnects", async () => {
+    fake.reboundAfterNextHello();
+    await client.connect();
+    // The first hello took the rebound with it: start again with a client that is not rebound.
+    await client.close();
+    client = new ManagerClient({ home, sessionId: "sess-1", managerPath: null });
+    const { restored, outcomes, settled } = await queueThree();
+    fake.reboundAfterNextHello();
+    await restored;
+    for (const outcome of outcomes) await expect(outcome).resolves.toEqual({ error: "pi-famulus connection lost" });
+    expect(settled()).toBe(3);
+    expect(written("echo one")).toBe(0);
+  }, 10000);
+
+  it("rejects the queued requests when a taken-over session then loses its connection", async () => {
+    const { restored, outcomes } = await queueThree();
+    const spy = atWriteOf("echo two", (socket) => {
+      (client as unknown as { rebound: boolean }).rebound = true;
+      dropped(socket);
+    });
+    try {
+      await restored;
+      for (const outcome of outcomes) await expect(outcome).resolves.toEqual({ error: "pi-famulus connection lost" });
+      expect(written("echo three")).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10000);
+
+  it("sends a request made while the first connect is under way", async () => {
+    const connected = client.connect();
+    const start = settledWithin(startOf("echo early"), 3000);
+    await connected;
+    await expect(start).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+    expect(written("echo early")).toBe(1);
+  });
+
+  it("rejects a request made during a connect that fails", async () => {
+    await fake.close();
+    const connected = client.connect();
+    const start = settledWithin(startOf("echo never"), 3000);
+    await expect(connected).resolves.toBe(false);
+    await expect(start).resolves.toEqual({ error: "pi-famulus not connected" });
   }, 10000);
 
   it("retries a wait after a dropped connection and reconnects immediately", async () => {
