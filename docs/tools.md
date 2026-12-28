@@ -4,10 +4,21 @@ What pi-famulus registers in pi, with parameters and limits. For the architectur
 
 A **wake** is the message pi-famulus injects into the model's context when background work finishes or needs attention. It appears to the model as `<pi-famulus-wake kind="...">`. Kinds: `task`, `monitor`, `monitor-terminal`, `monitor-session-end`, `running-monitors`, `session-recovery`, `subagent-done`, `subagent-handover`, `subagent-overrun`, `supervisor-request`, `supervisor-update`. The wake is how the model learns a result without polling. `monitor-terminal` is one message listing every monitor that timed out, exited, or was rate-limit stopped in the same 10s window; a timeout or protection stop request does not itself confirm exit. `monitor-session-end` is one passive message listing monitors affected by session replacement or reload handoff teardown; the notice itself does not confirm process exit. `running-monitors` is a passive informational list appended after compaction while monitors remain active (a filtered monitor carries its `wake-on` pattern); it is not a monitor event, needs no response, and must not be used as a polling signal.
 
+## One-shot mode (`pi -p` and JSON mode)
+
+In pi's `print` and `json` modes the process handles its input and exits, and the extension does not use the daemon: it connects to none, starts none, registers no session and writes no agent records or transcripts. In such a session:
+
+| Surface | Behaviour |
+|---|---|
+| `bash` | Runs locally in the foreground. Nothing moves to the background, `run_in_background` has no effect, and bare `sleep` commands are rejected. A `timeout` or an abort kills the command's process group (Linux and macOS) |
+| `task_start`, `monitor`, `task_list`, `task_output`, `task_stop` | Not available |
+| `agent_message`, `SendMessage`, `ListSessions` | Not available; the session takes no part in cross-session messaging |
+| `subagent` | The call returns only when every subagent has finished: there is no `async`, no 45s budget and no wake. Subagents run inside the pi process, in memory, with pi's own tools and no `agent_message` or `contact_supervisor`. Aborting the call interrupts them. `resume`, `steer` and `extend` are errors |
+
 ## Tools
 
 ### bash (overrides the built-in)
-Parameters: `command`, `timeout` (hard kill timeout in seconds; no default), `run_in_background`. Foreground commands that exceed `foregroundBudgetMs` (default 20s) move to the background automatically; completion arrives as a `<pi-famulus-wake kind="task">`. Bare `sleep` commands are rejected (use monitor or the background flag instead).
+Parameters: `command`, `timeout` (hard kill timeout in seconds; no default), `run_in_background`. Foreground commands that exceed `foregroundBudgetMs` (default 20s) move to the background automatically; completion arrives as a `<pi-famulus-wake kind="task">` (not in [one-shot mode](#one-shot-mode-pi--p-and-json-mode)). Bare `sleep` commands are rejected (use monitor or the background flag instead).
 
 ### subagent
 ```
@@ -19,7 +30,7 @@ subagent({ action: "list|get|status|interrupt|resume|steer|extend|models", run_i
 - `async: true` returns a `run_id` at once. `fail_fast` cancels subagents that have not started after the first failure; started ones finish. `work_kind` labels the planned workload for [machine-wide admission](global-capacity.md) (default `other`).
 - Synchronous wait up to 45s (`subagent.budgetMs`); on expiry the run continues in the background with a `run_id`, and completion arrives via `<pi-famulus-wake kind="subagent-done">`. **Never poll.**
 - `model` accepts fuzzy specs (`"haiku"`, `"openai/gpt-5.2"`, `"luna:high"`); the candidate set respects pi's whitelist (`enabledModels` / `--models`). Use `action:"models"` to list selectable values before choosing.
-- Each subagent is a daemon-hosted `pi --mode rpc` process, capped at depth 1 (no nesting), with a foreground-only bash. The stall watchdog fires after 5 minutes of inactivity, paused while a tool is executing or a `need_decision` is pending. A stalled child is resumed once on the same session (`stallRetries`, default 1); if it stalls again it is marked failed. Each child turn has a 30-minute soft budget (`timeout_ms`): past it the child keeps running, its shell is not stopped, and the parent gets `<pi-famulus-wake kind="subagent-overrun">` (repeated every 10 minutes) to `extend`, steer, or `interrupt` it. `resume` takes `timeout_ms` for the new turn. An aborting ceiling, `hardTimeoutMs`, is opt-in. A decision request waits 10 minutes.
+- Each subagent is a daemon-hosted `pi --mode rpc` process (in [one-shot mode](#one-shot-mode-pi--p-and-json-mode) it runs inside pi, and the call blocks until it finishes), capped at depth 1 (no nesting), with a foreground-only bash. The stall watchdog fires after 5 minutes of inactivity, paused while a tool is executing or a `need_decision` is pending. A stalled child is resumed once on the same session (`stallRetries`, default 1); if it stalls again it is marked failed. Each child turn has a 30-minute soft budget (`timeout_ms`): past it the child keeps running, its shell is not stopped, and the parent gets `<pi-famulus-wake kind="subagent-overrun">` (repeated every 10 minutes) to `extend`, steer, or `interrupt` it. `resume` takes `timeout_ms` for the new turn. An aborting ceiling, `hardTimeoutMs`, is opt-in. A decision request waits 10 minutes.
 - `resume` returns at once.
 - Parallel `tasks` start on a zero-config ramp (the first five immediately, then one extra every ~600ms). There is no session or machine subagent count cap. Shell CPU is managed by the daemon `maxLoad` scheduler (see [global capacity](global-capacity.md)).
 - Every wake carries `as-of` (when it was generated). Steered and turn-triggering wakes get `age-ms` (how old they are) when they enter the model's context. When a `subagent-handover` or `subagent-done` wake enters the context, it re-checks child statuses: a child resumed since the snapshot shows its current status with `status-as-of`. A `subagent-overrun` wake shows statuses as of generation.
@@ -54,10 +65,10 @@ Manage shell/monitor tasks held by the manager. For a running monitor, `task_lis
 ```
 agent_message({ action: "send|reply|broadcast|list", to?, message?, delivery?: "steer"|"queue" })
 ```
-Children additionally get `contact_supervisor({ reason: "need_decision"|"progress_update", message })` — `need_decision` blocks the child until the parent replies (10-minute timeout, `decisionTimeoutMs`). `agent_message` send to a finished child **errors** and tells you to resume with `subagent({ action: "resume", run_id, child_id, message })`. It does not resume the child.
+Daemon-hosted children additionally get `contact_supervisor({ reason: "need_decision"|"progress_update", message })` — `need_decision` blocks the child until the parent replies (10-minute timeout, `decisionTimeoutMs`). `agent_message` send to a finished child **errors** and tells you to resume with `subagent({ action: "resume", run_id, child_id, message })`. It does not resume the child.
 
 ### SendMessage / ListSessions (cross-session messaging)
-Registered in every parent session under Linux and macOS: messaging is always on and has no setting that turns it off (see [config.md](config.md#messaging-bridge-settings)). Neither tool exists on Windows, where the daemon runs no bridge, or while `PI_FAMULUS_NO_INTERCOM` is set, which test harnesses do.
+Registered in every parent session under Linux and macOS except a one-shot (`pi -p`, JSON mode) one: messaging is always on and has no setting that turns it off (see [config.md](config.md#messaging-bridge-settings)). Neither tool exists on Windows, where the daemon runs no bridge, or while `PI_FAMULUS_NO_INTERCOM` is set, which test harnesses do.
 ```
 SendMessage({ to, message?, summary?, notify_when_idle? })
 ListSessions({ query? })
@@ -99,4 +110,4 @@ Requires pi 1.0.0 or newer. CI checks 1.0.0 and the latest published version.
 | Notification pills | One line per wake, with the same status glyphs as `/tasks` and `top` (● running, ✓ done, ✗ failed, ■ stopped or timed out), plus › monitor event, ! overrun, ? decision request, ↑ supervisor update. Ctrl+O expands labelled fields; the XML envelope is model-facing only |
 | Status glyphs | Shared by `top`, `/tasks`, tool rows, pills, and the fleet line: running ● green, pending ○ dim, completed ✓ green, failed / killed / orphaned / interrupted ✗ red, stopped / timeout / partial ■ amber |
 
-Print mode (`pi -p`) skips widgets; notifications still inject as before.
+In [one-shot mode](#one-shot-mode-pi--p-and-json-mode) there are no background tasks and no wakes, so there are no widgets or notifications.

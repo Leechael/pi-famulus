@@ -17,9 +17,9 @@ pi (`@earendil-works/pi-coding-agent`) deliberately leaves subagents, background
 | Decision | Conclusion |
 |---|---|
 | Orchestration expression | Tool-parameter style: parallel `tasks[]` + sequential interpolation in `chain[]` (lain style) |
-| Package positioning | An entirely new standalone package. Not compatible with pi-subagents. Cross-session messaging is part of this package and always on under Linux and macOS (it has no on/off setting) |
+| Package positioning | An entirely new standalone package. Not compatible with pi-subagents. Cross-session messaging is part of this package and always on under Linux and macOS (it has no on/off setting). A one-shot (print or JSON mode) pi process does not use the daemon (§4.0) and takes no part in it |
 | Synchronous strategy | Smart budget mode: wait synchronously by default, automatically switch to asynchronous execution when the foreground budget expires (grok style) |
-| Child-agent process model | Each subagent is a `pi --mode rpc` process owned by the daemon, with a normal pi session file. The runner seam stays in the extension (budgets, stalls, wakes). See `docs/plans/2026-10-17-rpc-hosted-subagents.md` |
+| Child-agent process model | Each subagent is a `pi --mode rpc` process owned by the daemon, with a normal pi session file (in a one-shot session it runs inside pi, §4.0). The runner seam stays in the extension (budgets, stalls, wakes). See `docs/plans/2026-10-17-rpc-hosted-subagents.md` |
 | Process management | Standalone Rust binary `pi-famulus`, machine-wide singleton, conventional paths, isolation through session_id namespaces |
 | Manager lifecycle | **Lives while a pi session is connected or a hosted subagent is warm**: zero session connections and no warm child → kill remaining tasks → exit. Started under a lock when needed. Never resurrects itself; only clients have spawn authority |
 | Manager language | Rust (tokio + usage-rs + serde_json + interprocess + fd-lock) |
@@ -409,6 +409,10 @@ Dependencies: tokio (full), usage-rs (derive CLI parser), serde + serde_json, in
 
 Directory: `extension/`; `package.json` declares `"pi": {"extensions": ["./src/index.ts"]}`.
 
+### 4.0 One-shot mode
+
+When pi reports the mode `print` or `json`, the extension does not use the daemon. The client is created disabled, so nothing connects, spawns a daemon or sends a request: no session is registered and no `owner.json`, event log, agent record or transcript is written. Bash runs locally in the foreground (a timeout or abort kills the command's process group on Unix). `task_start`, `monitor`, `task_list`, `task_output`, `task_stop`, `agent_message`, `SendMessage` and `ListSessions` are deactivated. A `subagent` call returns when every child has finished; the children run inside the pi process with in-memory sessions (`createPiSessionFn`), `resume` / `steer` / `extend` are errors, and no wake is sent. Hosted children are RPC-mode processes and are not one-shot.
+
 ### 4.1 manager client (`src/manager-client.ts`)
 
 - `connect()`: §3.1 startup flow → hello(session_id=pi session id, pi_pid=process.pid)
@@ -524,7 +528,7 @@ Attributes use kebab-case, values are XML-escaped. All child-element text is esc
 
 Modules: `src/subagent/` (types.ts / runner.ts / registry.ts / pool.ts / tool.ts / child-bash.ts / hosted-session.ts / fleet-widget.ts) and `src/child-mode.ts`.
 
-Each subagent is a daemon-owned `pi --mode rpc` process (`pi-famulus __rpc`), not an in-process `createAgentSession`. The extension runner (`InProcessRunner` over `createHostedSessionFn`) still owns budgets, stalls, wakes, and the permit. The daemon tracks residency from `agent_start`, `agent_settled`, and process exit, plus the retention timer, and relays JSONL. The production session factory is `createHostedSessionFn`. Tests inject a fake `CreateSessionFn`. If the daemon or pi is missing, that subagent call fails; bash, monitor, and `task_*` keep working. There is no in-process fallback.
+Each subagent is a daemon-owned `pi --mode rpc` process (`pi-famulus __rpc`), not an in-process `createAgentSession` (one-shot sessions excepted, §4.0). The extension runner (`InProcessRunner` over `createHostedSessionFn`) still owns budgets, stalls, wakes, and the permit. The daemon tracks residency from `agent_start`, `agent_settled`, and process exit, plus the retention timer, and relays JSONL. The production session factory is `createHostedSessionFn`. Tests inject a fake `CreateSessionFn`. If the daemon or pi is missing, that subagent call fails; bash, monitor, and `task_*` keep working. There is no in-process fallback: in-process children exist only in one-shot sessions.
 
 **Child-session construction**: the daemon spawns pi with the parent's resource flags and a file-backed session (pi's default session directory). Model resolution uses `ctx.modelRegistry.find(provider, id)` / `getAvailable()`; default model = parent session's current model (`ctx.model`). A parked child respawns on the next prompt, steer, or follow-up, reusing the session file. The spawn environment (provider credentials included) is stored with the agent record so a daemon restart can respawn it. "Resume" is another `prompt` on that process. Takeover aborts the process and waits until it exits before interactive pi opens the file.
 

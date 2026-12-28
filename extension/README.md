@@ -35,6 +35,8 @@ pi-famulus serve   # Run or inspect the machine-wide Rust daemon
 - **Subagents**: Parallel or chained `pi --mode rpc` workers with foreground-only `bash`, stall recovery, and overrun wakes.
 - **TUI commands**: `/tasks` (live list, `ctrl+x` to stop), `/reply <child> <text>`, `/attach <id>`, `/famulus`, `/rename`.
 
+In print and JSON modes (`pi -p`) the extension does not use the daemon: `bash` runs in the foreground, there are no background tasks or monitors, and a `subagent` call returns when its subagents have finished.
+
 ## Mesh & Relay
 
 pi-famulus connects pi sessions across machines over an mTLS peer-to-peer mesh with optional relay forwarding.
