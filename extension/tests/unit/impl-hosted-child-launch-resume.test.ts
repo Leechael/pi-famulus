@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { ManagerError } from "../../src/manager-client";
-import { sandboxAgentDir } from "../setup/require-hermetic";
+import { sandboxAgentDir } from "../setup/sandbox-agent-dir";
 import { agentRecordPath, writeAgentChildRecord } from "../../src/subagent/agent-records";
 import { FakeHostedManager, hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
 import "../../src/index";

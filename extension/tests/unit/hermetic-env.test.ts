@@ -11,7 +11,8 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { getFamulusHome } from "../../src/config";
 import { nativeCacheDir } from "../../src/native-manager.js";
-import { HERMETIC_MARKER, sandboxAgentDir } from "../setup/require-hermetic";
+import { HERMETIC_MARKER } from "../setup/require-hermetic";
+import { sandboxAgentDir } from "../setup/sandbox-agent-dir";
 
 const realHome = userInfo().homedir;
 const sandboxHome = process.env.HOME ?? "";
