@@ -929,6 +929,136 @@ fn a_child_that_never_replied_is_launched_again_over_an_empty_session_file() {
     assert_eq!(started_with(&log), [flags, flags]);
 }
 
+/// A session file that was recorded but never written is no file to open,
+/// whoever names it: the record, the request's `session_file` or argv.
+#[test]
+fn a_never_replied_child_starts_fresh_whoever_names_its_lost_file() {
+    let home = Home::new("hosted-lost");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-lost");
+    let archive = home.path.join("agents/sessions");
+    let alias = home.path.join("alias");
+    std::os::unix::fs::symlink(&home.path, &alias).unwrap();
+    let mut n = 0;
+    for empty in [false, true] {
+        for source in ["record", "bare", "field", "argv", "joined", "symlink"] {
+            n += 1;
+            let id = format!("ch_0105{n:04x}");
+            let launch = ["--mode", "rpc", "--session-id", &id, "--name", "n"];
+            let (reply, log) = spawn_wrapped(&home, &mut conn, &id, &launch, None);
+            assert_eq!(reply["ok"], json!(true), "{reply}");
+            conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+            let lost = reply["session_file"].as_str().unwrap().to_string();
+            if empty {
+                fs::write(&lost, "").unwrap();
+            }
+            let aliased = alias.join(format!("{id}.jsonl"));
+            let named = if source == "symlink" {
+                aliased.to_str().unwrap()
+            } else {
+                &lost
+            };
+            let joined = format!("--session={named}");
+            let bare = ["--mode", "rpc", "--name", "n"];
+            let split = ["--mode", "rpc", "--session", named, "--name", "n"];
+            let (flags, field): (&[&str], _) = match source {
+                "record" => (&launch, None),
+                "bare" => (&bare, None),
+                "field" => (&bare, Some(named)),
+                "joined" => (&["--mode", "rpc", &joined, "--name", "n"], None),
+                _ => (&split, Some(named)),
+            };
+
+            let (reply, _) = spawn_wrapped(&home, &mut conn, &id, flags, field);
+
+            let what = format!("{source}, empty {empty}");
+            assert_eq!(reply["ok"], json!(true), "{what}: {reply}");
+            let fresh = [
+                "--mode",
+                "rpc",
+                "--session-dir",
+                archive.to_str().unwrap(),
+                "--session-id",
+                &id,
+                "--name",
+                "n",
+            ];
+            let expected: &[&str] = if source == "record" { &launch } else { &fresh };
+            assert_eq!(started_with(&log).last().unwrap(), expected, "{what}");
+
+            // The daemon's own restart of the parked child finds nothing
+            // lost in what it kept.
+            conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+            let woken = conn.request(json!({
+                "type": "agent_input", "child_id": id, "op": "prompt",
+                "text": "hi", "source": "parent",
+            }));
+            assert_eq!(woken["ok"], json!(true), "{what}: {woken}");
+            assert_eq!(started_with(&log).len(), 3, "{what}");
+            assert_eq!(started_with(&log).last().unwrap(), expected, "{what}");
+            conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+        }
+    }
+}
+
+/// Only the lost file is dropped: another one that is there is opened, and a
+/// child that has replied is refused whoever names its lost file.
+#[test]
+fn a_lost_session_file_drops_no_other_name_and_no_conversation() {
+    let home = Home::new("hosted-lost-other");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-lost");
+    let other = session_at(&home, "2026_ch_0106ffff.jsonl", "{}\n");
+    let other_argv = ["--mode", "rpc", "--session", &other, "--name", "n"];
+    let mut n = 0;
+    for by_field in [true, false] {
+        n += 1;
+        let id = format!("ch_0106{n:04x}");
+        let launch = ["--mode", "rpc", "--session-id", &id, "--name", "n"];
+        let (reply, log) = spawn_wrapped(&home, &mut conn, &id, &launch, None);
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+        let lost = reply["session_file"].as_str().unwrap().to_string();
+        let stale = ["--mode", "rpc", "--session", &lost, "--name", "n"];
+        let (flags, field) = if by_field {
+            (&stale, Some(other.as_str()))
+        } else {
+            (&other_argv, Some(lost.as_str()))
+        };
+
+        let (reply, _) = spawn_wrapped(&home, &mut conn, &id, flags, field);
+
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(started_with(&log).last().unwrap(), &other_argv);
+        conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    }
+
+    let id = "ch_01060009";
+    let launch = ["--mode", "rpc", "--session-id", id, "--name", "n"];
+    let (reply, log) = spawn_wrapped(&home, &mut conn, id, &launch, None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": id, "op": "prompt",
+        "text": "hi", "source": "parent",
+    }));
+    replied(&home, id);
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    let lost = reply["session_file"].as_str().unwrap().to_string();
+    let stale = ["--mode", "rpc", "--session", &lost, "--name", "n"];
+    let requests = [
+        (&launch, None),
+        (&launch, Some(lost.as_str())),
+        (&stale, None),
+    ];
+    for (flags, field) in requests {
+        let (reply, _) = spawn_wrapped(&home, &mut conn, id, flags, field);
+        assert_eq!(reply["ok"], json!(false), "{reply}");
+    }
+    assert_eq!(started_with(&log).len(), 1);
+}
+
 /// pi reports the path it was given: a symlink to a child's session file is
 /// that file, and the daemon must not delete it later.
 #[test]

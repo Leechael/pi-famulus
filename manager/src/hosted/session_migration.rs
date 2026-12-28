@@ -7,6 +7,7 @@
 //! and `load()` repairs one a crash left behind. Whatever fails to move stays
 //! on the list.
 
+use super::claims::canonical;
 use super::Hosted;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -200,8 +201,18 @@ pub fn session_argv(
             .to_string_lossy()
             .into_owned()
     };
-    // Directly after `--mode <value>`; without one, where the flags were.
-    let start = pi_part(&argv);
+    replace_session_flags(&mut argv, &flags, ["--session".to_string(), file]);
+    Ok(argv)
+}
+
+/// Put `new` where pi's session flags `flags` are: directly after `--mode
+/// <value>`; without one, where the first of them was.
+fn replace_session_flags(
+    argv: &mut Vec<String>,
+    flags: &[Flag],
+    new: impl IntoIterator<Item = String>,
+) {
+    let start = pi_part(argv);
     let after_mode = match argv.get(start).map(String::as_str) {
         Some("--mode") => Some(start + 2),
         Some(mode) if mode.starts_with("--mode=") => Some(start + 1),
@@ -209,13 +220,46 @@ pub fn session_argv(
     };
     let at = after_mode
         .or_else(|| flags.first().map(|f| f.at))
-        .unwrap_or_else(|| flags_end(&argv));
+        .unwrap_or_else(|| flags_end(argv));
     for flag in flags.iter().rev() {
         argv.drain(flag.at..(flag.at + flag.len).min(argv.len()));
     }
     let at = at.min(argv.len());
-    argv.splice(at..at, ["--session".to_string(), file]);
-    Ok(argv)
+    argv.splice(at..at, new);
+}
+
+/// Whether `name` means the session file `file`: the same path, or the one
+/// [`session_argv`] would look for in the archive instead.
+pub(super) fn names_session(cwd: &str, archive: &Path, file: &str, name: &str) -> bool {
+    let real = |path: &str| canonical(&Path::new(cwd).join(path));
+    let name = real(name);
+    name == real(file)
+        || Path::new(file)
+            .file_name()
+            .is_some_and(|base| name == canonical(&archive.join(base)))
+}
+
+/// The argv to start afresh a child whose session file `lost` holds nothing
+/// and never did: a `--session` naming it is dropped, and argv without one
+/// naming another file, or a `--session-id`, gets a first launch's flags.
+pub(super) fn relaunch_argv(
+    mut argv: Vec<String>,
+    cwd: &str,
+    archive: &Path,
+    lost: &str,
+    child_id: &str,
+) -> Vec<String> {
+    let flags = session_flags(&argv);
+    let keeps = match flags.iter().find(|f| f.name == "--session") {
+        Some(open) => !names_session(cwd, archive, lost, &open.value),
+        None => flags.iter().any(|f| f.name == "--session-id"),
+    };
+    if !keeps {
+        let dir = archive.to_string_lossy().into_owned();
+        let launch = ["--session-dir", &dir, "--session-id", child_id].map(String::from);
+        replace_session_flags(&mut argv, &flags, launch);
+    }
+    argv
 }
 
 /// What one pass did, by child id.

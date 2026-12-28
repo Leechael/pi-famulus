@@ -549,8 +549,8 @@ impl Hosted {
         child_id: &str,
         run_id: &str,
         name: &str,
-        argv: Vec<String>,
-        session_file: Option<String>,
+        mut argv: Vec<String>,
+        mut session_file: Option<String>,
         cwd: String,
         mut env: HashMap<String, String>,
     ) -> Result<Value, ProtoError> {
@@ -564,7 +564,7 @@ impl Hosted {
         // One hold of the lock from the checks to the starting mark: nothing
         // is changed by a refused spawn, and no sweep or migration can move
         // the session file chosen here.
-        let (argv, generation) = {
+        let (start_argv, generation) = {
             let mut g = self.inner.lock().unwrap();
             if let Some(agent) = g.agents.get(child_id) {
                 if agent.parent_session_claimed_externally() {
@@ -611,10 +611,16 @@ impl Hosted {
                         ),
                     );
                     recorded = None;
+                    // Whoever else names that file means the same nothing,
+                    // and a restart from what is kept here must not find it.
+                    session_file.take_if(|named| {
+                        session_migration::names_session(&cwd, &archive, file, named)
+                    });
+                    argv = session_migration::relaunch_argv(argv, &cwd, &archive, file, child_id);
                 }
             }
             // Only this process is started on the result; the stored argv
-            // stays as sent.
+            // stays as sent, but for a lost file.
             let named = session_file.as_deref().filter(|f| !f.is_empty());
             let start_argv =
                 session_migration::session_argv(argv.clone(), &cwd, &archive, recorded, named)
@@ -674,7 +680,7 @@ impl Hosted {
             agent.idle_since = None;
             (start_argv, generation)
         };
-        let proc = spawn_rpc(&argv, &cwd, &env).await.map_err(|e| {
+        let proc = spawn_rpc(&start_argv, &cwd, &env).await.map_err(|e| {
             self.mark_failed(child_id, &e.to_string());
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
         })?;
