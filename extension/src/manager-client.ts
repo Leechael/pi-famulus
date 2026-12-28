@@ -1308,8 +1308,24 @@ export class ManagerClient {
   private resendPending(): void {
     const entries = [...new Set([...this.pending.values(), ...this.queuedRequests])].filter((entry) => entry.retryable);
     this.pending.clear();
-    this.queuedRequests.clear();
-    for (const entry of entries) this.sendPending(entry);
+    // Until written, each stays where close() and a lost connection look for it.
+    this.queuedRequests = new Set(entries);
+    for (const entry of entries) {
+      // What is left goes out after the next reconnect.
+      if (this.state !== "connected" || !this.socket) return;
+      // Rejected since the loop began.
+      if (!this.queuedRequests.delete(entry)) continue;
+      try {
+        this.sendPending(entry);
+      } catch (err) {
+        // Told as failed, so it must not be there to send on a later reconnect.
+        if (entry.requestId) this.pending.delete(entry.requestId);
+        if (entry.timer !== undefined) this.clock.clearTimeout(entry.timer);
+        if (entry.retryTimer !== undefined) this.clock.clearInterval(entry.retryTimer);
+        entry.removeAbortListener?.();
+        entry.reject(err as Error);
+      }
+    }
   }
 
   private onClose(): void {
@@ -1354,6 +1370,8 @@ export class ManagerClient {
         if (this.intentionalClose || this.rebound) break;
         this.state = "connected";
         this.resendPending();
+        // Lost again during the resend: the next reconnect announces itself.
+        if (!this.isAvailable()) return;
         this.log("reconnected to pi-famulus");
         this.notifyRegistered();
         for (const handler of this.reconnectHandlers) {

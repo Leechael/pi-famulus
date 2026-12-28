@@ -669,6 +669,59 @@ describe("ManagerClient (integration, fake manager)", () => {
     expect(writtenTypes()).toEqual(["hello", "hello"]);
   }, 10000);
 
+  /** Run `fail` in place of the first write of the frame that holds `marker`. */
+  const atWriteOf = (marker: string, fail: (socket: net.Socket) => boolean) => {
+    const write = net.Socket.prototype.write;
+    let done = false;
+    return vi.spyOn(net.Socket.prototype, "write").mockImplementation(function (this: net.Socket, ...args: any[]) {
+      if (!done && Buffer.isBuffer(args[0]) && args[0].includes(marker)) {
+        done = true;
+        return fail(this);
+      }
+      return (write as (...a: any[]) => boolean).apply(this, args);
+    });
+  };
+
+  it("rejects a request whose resend fails, sends the others, and never writes it again", async () => {
+    const { restored, outcomes } = await queueStarts("echo refused", "echo other");
+    const spy = atWriteOf("echo refused", () => { throw new Error("write failed"); });
+    try {
+      await restored;
+      await expect(outcomes[0]).resolves.toEqual({ error: "write failed" });
+      await expect(outcomes[1]).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+      const reconnected = new Promise<void>((resolve) => client.onReconnect(resolve));
+      for (const socket of fake.sockets) socket.destroy();
+      await reconnected;
+      // A later request has been answered, so anything resent has arrived too.
+      await client.list(true);
+      expect(written("echo refused")).toBe(0);
+      expect(written("echo other")).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10000);
+
+  it("sends what a resend had not written after the next reconnect", async () => {
+    const { restored, outcomes } = await queueStarts("echo one", "echo two", "echo three");
+    const spy = atWriteOf("echo two", (socket) => {
+      socket.destroy();
+      socket.emit("close");
+      return false;
+    });
+    let announced = 0;
+    client.onReconnect(() => { announced++; });
+    try {
+      await restored;
+      for (const outcome of outcomes) await expect(outcome).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+      expect(written("echo two")).toBe(1);
+      expect(written("echo three")).toBe(1);
+      // Only the reconnect that held is announced.
+      expect(announced).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10000);
+
   it("marks itself unavailable when the manager is unreachable", async () => {
     await fake.close();
     const lone = new ManagerClient({ home, sessionId: "sess-2", managerPath: null });
