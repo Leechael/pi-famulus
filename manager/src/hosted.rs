@@ -1523,7 +1523,7 @@ impl Hosted {
     }
 
     fn park_inner(&self, child_id: &str, reason: &str) -> Result<(), ProtoError> {
-        let (parent, name) = {
+        let (parent, name, detached) = {
             let mut g = self.inner.lock().unwrap();
             let home = g.home.clone();
             let agent = g
@@ -1538,10 +1538,10 @@ impl Hosted {
                 // deferred: a child parked in a turn whose process then hangs | impact: the daemon does not idle out until that process exits | trigger: a report of a daemon staying up with every child parked
                 agent.winding_down = true;
             }
-            agent.hand_back_to_parent();
+            let detached = agent.end_attachment();
             agent.idle_since = Some(now_ms());
             agent.persist(&home);
-            (agent.parent_session.clone(), agent.name.clone())
+            (agent.parent_session.clone(), agent.name.clone(), detached)
         };
         self.emit_state(child_id);
         let home = self.inner.lock().unwrap().home.clone();
@@ -1552,6 +1552,7 @@ impl Hosted {
             Some(child_id),
             json!({ "reason": reason, "name": name }),
         );
+        self.send_detach(detached);
         self.trim_after_park(child_id);
         Ok(())
     }
@@ -1565,32 +1566,22 @@ impl Hosted {
             if agent.driver != "user" {
                 return;
             }
-            let spoke = agent.user_spoke;
             // No claim to spare here: input reaches no claimed child.
-            agent.hand_back_to_parent();
+            let notice = agent.end_attachment();
             agent.user_spoke = false;
             if !matches!(agent.activity.as_str(), "running" | "starting") {
                 agent.idle_since.get_or_insert_with(now_ms);
             }
-            spoke.then(|| {
-                (
-                    agent.parent_session.clone(),
-                    agent.name.clone(),
-                    agent.last_text.clone(),
-                )
-            })
+            notice
         };
         self.emit_state(child_id);
-        if let Some((parent, name, last_text)) = notice {
-            self.send_notice(Notice {
-                parent_session: parent,
-                child_id: child_id.to_string(),
-                event: EventKind::AgentDetach {
-                    child_id: child_id.to_string(),
-                    name,
-                    last_text,
-                },
-            });
+        self.send_detach(notice);
+    }
+
+    /// The `agent_detach` of an attachment [`Agent::end_attachment`] ended.
+    fn send_detach(&self, notice: Option<Notice>) {
+        if let Some(notice) = notice {
+            self.send_notice(notice);
         }
     }
 
@@ -1890,7 +1881,7 @@ impl Hosted {
 
     fn on_exit(&self, child_id: &str, generation: u64, code: Option<i32>) {
         let mut failed = false;
-        let parent = {
+        let (parent, detached) = {
             let mut g = self.inner.lock().unwrap();
             let home = g.home.clone();
             let Some(agent) = g.agents.get_mut(child_id) else {
@@ -1924,7 +1915,7 @@ impl Hosted {
                 };
                 failed = true;
             }
-            agent.hand_back_to_parent();
+            let detached = agent.end_attachment();
             agent.idle_since = Some(now_ms());
             for (_, tx) in agent.pending.drain() {
                 let _ = tx.send(json!({"success": false, "error": "process exited"}));
@@ -1933,8 +1924,9 @@ impl Hosted {
                 let _ = tx.send("Hosted child exited before supervisor replied.".into());
             }
             agent.persist(&home);
-            parent
+            (parent, detached)
         };
+        self.send_detach(detached);
         if failed {
             let err = self
                 .inner
@@ -2457,6 +2449,22 @@ impl Agent {
             self.driver = "parent".into();
             self.user_spoke = false;
         }
+    }
+
+    /// [`Agent::hand_back_to_parent`], and what tells the parent when a user
+    /// who had spoken is no longer attached.
+    fn end_attachment(&mut self) -> Option<Notice> {
+        let attached = self.driver == "user" && self.user_spoke;
+        self.hand_back_to_parent();
+        (attached && self.driver == "parent").then(|| Notice {
+            parent_session: self.parent_session.clone(),
+            child_id: self.child_id.clone(),
+            event: EventKind::AgentDetach {
+                child_id: self.child_id.clone(),
+                name: self.name.clone(),
+                last_text: self.last_text.clone(),
+            },
+        })
     }
 
     fn parent_session_claimed_externally(&self) -> bool {
@@ -3439,6 +3447,47 @@ mod tests {
         assert_eq!(driven(&hosted, "ch_a").0, "parent");
         assert_eq!(detaches(&mut notices), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However the process goes, the parent hears that the user stopped
+    /// talking to the child, once.
+    #[tokio::test]
+    async fn an_attachment_that_ends_with_the_process_is_reported() {
+        for end in ["park", "cold-cache", "exit"] {
+            let dir = std::env::temp_dir().join(format!(
+                "pi-famulus-hosted-{end}-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (tx, mut notices) = mpsc::unbounded_channel();
+            let hosted = Hosted::new(dir.clone(), tx);
+            let mut sent = hosted.insert_idle_for_test("ch_a", "s1");
+            hosted
+                .answered_for_test(&mut sent, "ch_a", "prompt", "user", true)
+                .await
+                .unwrap();
+            hosted.event_for_test("ch_a", "agent_start");
+            hosted.event_for_test("ch_a", "agent_settled");
+            assert_eq!(detaches(&mut notices), 0);
+
+            match end {
+                "park" => hosted.park("ch_a", "test").unwrap(),
+                // Without a prompt cache: well before the attachment's ten
+                // minutes.
+                "cold-cache" => {
+                    hosted.tick(now_ms() + 3 * 60 * 1000);
+                }
+                _ => hosted.on_exit("ch_a", 0, Some(0)),
+            }
+
+            assert_eq!(driven(&hosted, "ch_a").0, "parent", "{end}");
+            assert_eq!(detaches(&mut notices), 1, "{end}");
+            hosted.tick(now_ms() + LATER);
+            hosted.on_exit("ch_a", 0, Some(0));
+            assert_eq!(detaches(&mut notices), 0, "{end}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
