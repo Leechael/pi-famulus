@@ -331,7 +331,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     ) {
         Ok(s) => s,
         Err(e) => {
-            resume(state);
+            resume_disconnected(state);
             return fail(state, &from_version, Some(to_version), trigger, e);
         }
     };
@@ -349,7 +349,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         .map_err(|e| e.to_string())
         .and_then(|b| write_atomic(&path, &b).map_err(|e| e.to_string()));
     if let Err(e) = written {
-        resume(state);
+        resume_disconnected(state);
         return fail(
             state,
             &from_version,
@@ -362,7 +362,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     // shutdown since. Its client waits for this process to exit.
     if state.lock().unwrap().shutdown {
         let _ = std::fs::remove_file(&path);
-        resume(state);
+        resume_disconnected(state);
         return fail(
             state,
             &from_version,
@@ -403,7 +403,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         let _ = crate::sys::set_cloexec(*fd);
     }
     let _ = std::fs::remove_file(&path);
-    resume(state);
+    resume_disconnected(state);
     fail(
         state,
         &from_version,
@@ -418,6 +418,8 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
 /// runs on, as the periodic sweep does.
 pub(crate) fn park_requests(state: &Shared) {
     let mut st = state.lock().unwrap();
+    // Before any connection is closed: from here nothing is removed or moved.
+    st.hosted.gate().hold_for_upgrade(true);
     st.upgrading = true;
     if let Some(timer) = st.idle_timer.take() {
         timer.abort();
@@ -489,6 +491,13 @@ async fn park_all(state: &Shared) {
     }
 }
 
+/// [`resume`] after the connections were closed.
+fn resume_disconnected(state: &Shared) {
+    // Held for the reconnect before the upgrade's hold is let go.
+    daemon::hold_for_reconnect(state);
+    resume(state);
+}
+
 /// Undo a quiesce that did not end in exec: tasks are read again, requests
 /// served again.
 pub(crate) fn resume(state: &Shared) {
@@ -496,6 +505,7 @@ pub(crate) fn resume(state: &Shared) {
         let mut st = state.lock().unwrap();
         st.park_tx.send_replace(false);
         st.upgrading = false;
+        st.hosted.gate().hold_for_upgrade(false);
         st.registry.tasks.keys().cloned().collect()
     };
     for id in ids {

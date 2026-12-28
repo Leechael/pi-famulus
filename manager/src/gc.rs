@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default retention for a gone session's files (sessions with tasks/agents).
@@ -299,6 +300,41 @@ fn settled_agents_stamp(session_dir: &Path, now: u64) -> Option<AgentsStamp> {
             .duration_since(UNIX_EPOCH)
             .is_ok_and(|d| (d.as_millis() as u64).saturating_add(MTIME_SLACK_MS) < now),
     })
+}
+
+/// What stands between GC and the disk while pis cannot be asked what they
+/// have open: during an in-place upgrade's quiesce, and for the grace after
+/// one, failed or not. Every removal and move of a session, a session file, a
+/// record, a claim or a task's files holds a [`Gate::pass`] over it, so that
+/// closing the gate waits out the one under way and stops the next.
+///
+/// Lock order: the state lock, then the hosted lock, then this. Nothing is
+/// locked while a pass is held, and no pass is taken under another.
+#[derive(Clone, Default)]
+pub(crate) struct Gate(Arc<RwLock<Holds>>);
+
+#[derive(Default)]
+pub(crate) struct Holds {
+    upgrade: bool,
+    reconnect: bool,
+}
+
+impl Gate {
+    /// `None`: remove and move nothing now.
+    pub(crate) fn pass(&self) -> Option<RwLockReadGuard<'_, Holds>> {
+        let holds = self.0.read().unwrap();
+        (!holds.upgrade && !holds.reconnect).then_some(holds)
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn hold_for_upgrade(&self, on: bool) {
+        self.0.write().unwrap().upgrade = on;
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn hold_for_reconnect(&self, on: bool) {
+        self.0.write().unwrap().reconnect = on;
+    }
 }
 
 /// Where committed session directories are renamed to. Deliberately outside

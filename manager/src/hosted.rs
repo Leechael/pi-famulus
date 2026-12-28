@@ -55,6 +55,7 @@ struct Inner {
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
     claims: claims::Claims,
+    gate: crate::gc::Gate,
     /// Found while loading the records, until the daemon takes it.
     migration: Option<session_migration::Migration>,
 }
@@ -177,6 +178,7 @@ impl Hosted {
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
+                gate: Default::default(),
                 open_files: HashMap::new(),
                 connected: HashMap::new(),
                 parent_close: HashMap::new(),
@@ -185,6 +187,11 @@ impl Hosted {
         };
         hosted.load();
         hosted
+    }
+
+    /// The gate every removal and move passes.
+    pub(crate) fn gate(&self) -> crate::gc::Gate {
+        self.inner.lock().unwrap().gate.clone()
     }
 
     /// The session migration as discovered by the load, once.
@@ -271,6 +278,10 @@ impl Hosted {
         for batch in candidates.chunks(ARCHIVE_COMMIT_BATCH) {
             let mut g = self.inner.lock().unwrap();
             let claimed = sync_claims(&mut g)?;
+            let gate = g.gate.clone();
+            let Some(_pass) = gate.pass() else {
+                return Ok(removed);
+            };
             let referenced: HashSet<PathBuf> = g
                 .agents
                 .values()
@@ -325,6 +336,10 @@ impl Hosted {
         let mut evicted = Vec::new();
         loop {
             let mut g = self.inner.lock().unwrap();
+            let gate = g.gate.clone();
+            let Some(_pass) = gate.pass() else {
+                return evicted;
+            };
             let mut batch: Vec<String> = g
                 .agents
                 .values()
@@ -359,6 +374,9 @@ impl Hosted {
         }
         for batch in chosen.chunks(EVICT_BATCH) {
             let g = self.inner.lock().unwrap();
+            let Some(_pass) = g.gate.pass() else {
+                break;
+            };
             for record in batch {
                 if !g.agents.contains_key(&record.id) && crate::gc::trash_record(&g.home, record) {
                     removed.push(record.id.clone());
@@ -372,6 +390,11 @@ impl Hosted {
     fn trim_after_park(&self, child_id: &str) {
         let (home, evicted) = {
             let mut g = self.inner.lock().unwrap();
+            let gate = g.gate.clone();
+            // Still over at the next park.
+            let Some(_pass) = gate.pass() else {
+                return;
+            };
             let evicted = over_parked(
                 &g,
                 Some(child_id),
@@ -2071,7 +2094,14 @@ fn sync_claims(g: &mut Inner) -> Result<std::collections::BTreeSet<PathBuf>, Str
         .filter(|o| !o.by_child)
         .map(|o| o.file.as_path())
         .collect();
+    // Dropping a claim of a file that is gone is a removal too: with the
+    // connections closed, `open` says nothing.
+    let gate = g.gate.clone();
+    let pass = gate.pass();
+    let prune = g.claims.prune;
+    g.claims.prune = prune && pass.is_some();
     let synced = g.claims.sync(&open);
+    g.claims.prune = prune;
     match g.open_files.values().find(|o| !o.sure) {
         Some(o) => Err(format!(
             "cannot tell what the open file {} leads to",

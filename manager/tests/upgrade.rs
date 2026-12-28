@@ -434,10 +434,18 @@ fn u5_failed_exec_rolls_back() {
     assert_eq!(st["generation"], 0);
     assert_eq!(st["last_upgrade"]["ok"], false);
     assert!(!pid_alive(pid) || group(pid).is_empty());
-    // And the old image can still idle out.
+    // The pis the quiesce disconnected get the same grace to come back as
+    // after an upgrade, and then the old image can idle out.
     drop(c);
     drop(c2);
     if home.manual {
+        home.advance_now(6_000);
+        home.settle();
+        assert!(
+            wait_child(&mut d, Duration::from_millis(10)).is_none(),
+            "exited during the grace"
+        );
+        home.advance_partial("handover-grace", 30_000);
         home.advance("idle", 5_000);
         assert!(
             wait_child(&mut d, s(10)).is_some(),

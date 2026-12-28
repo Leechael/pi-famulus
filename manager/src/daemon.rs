@@ -187,6 +187,8 @@ pub struct DaemonState {
     /// Right after an in-place upgrade: every client is reconnecting, so the
     /// zero-connection idle shutdown must not fire yet.
     pub hold_idle: bool,
+    /// Which grace is under way: a later one outlasts an earlier one's timer.
+    hold_epoch: u64,
     #[cfg_attr(windows, allow(dead_code))]
     pub foreground: bool,
     /// Requests being served, and connection writers still flushing (an
@@ -292,6 +294,7 @@ impl DaemonState {
             park_tx: tokio::sync::watch::channel(false).0,
             upgrading: false,
             hold_idle: false,
+            hold_epoch: 0,
             foreground,
             inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -474,7 +477,6 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
     let mut st = DaemonState::new(home.clone(), registry, snap.foreground);
     st.started_at_ms = snap.started_at_ms;
     st.generation = snap.generation;
-    st.hold_idle = true;
     st.last_upgrade = Some(UpgradeInfo {
         at: now_ms(),
         ok: true,
@@ -515,6 +517,8 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
     let clock = st.clock.clone();
     clock.resume_at(snap.clock_now_ms);
     let state: Shared = Arc::new(Mutex::new(st));
+    // Clients reconnect within moments; the idle rule and GC wait for them.
+    hold_for_reconnect(&state);
     for id in &live {
         crate::handover::restart_task(&state, id);
         crate::handover::rearm_timers(&state, id);
@@ -530,19 +534,36 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
             live.len()
         ),
     );
-    // Clients reconnect within moments; the idle rule waits for them.
-    let s2 = state.clone();
+    start_agent_loops(&state);
+    serve(state, listener, lock).await
+}
+
+/// Pis whose connections an upgrade closed, whether or not it got to exec,
+/// have not said again what they have open: for [`HANDOVER_GRACE`] there is
+/// no idle exit and nothing is removed or moved.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn hold_for_reconnect(state: &Shared) {
+    let (clock, epoch) = {
+        let mut st = state.lock().unwrap();
+        st.hosted.gate().hold_for_reconnect(true);
+        st.hold_idle = true;
+        st.hold_epoch += 1;
+        (st.clock.clone(), st.hold_epoch)
+    };
+    let state = state.clone();
     tokio::spawn(async move {
         clock.sleep("handover-grace", HANDOVER_GRACE).await;
         {
-            let mut st = s2.lock().unwrap();
+            let mut st = state.lock().unwrap();
+            if st.hold_epoch != epoch {
+                return;
+            }
             st.hold_idle = false;
+            st.hosted.gate().hold_for_reconnect(false);
         }
-        drain_load_queue(&s2);
-        maybe_arm_idle_timer(&s2);
+        drain_load_queue(&state);
+        maybe_arm_idle_timer(&state);
     });
-    start_agent_loops(&state);
-    serve(state, listener, lock).await
 }
 
 /// Handover keeps permits while sessions have a chance to reconnect. Once
@@ -1765,7 +1786,7 @@ fn spawn_session_gc(state: &Shared) {
             }
             {
                 let st = state2.lock().unwrap();
-                if !st.hold_idle {
+                if !st.sweeps_held() {
                     st.hosted.prune_claims();
                 }
             }
@@ -1815,12 +1836,11 @@ async fn sweep_before_idle_exit(state: Shared) {
         IDLE_SWEEP_MAX_MIGRATIONS,
     )
     .await;
-    let (home, hosted, hold_idle) = {
+    let (home, hosted, held) = {
         let st = state.lock().unwrap();
-        (st.home.clone(), st.hosted.clone(), st.hold_idle)
+        (st.home.clone(), st.hosted.clone(), st.sweeps_held())
     };
-    // Not during the post-upgrade grace, as on a tick.
-    if hold_idle {
+    if held {
         return;
     }
     let retention_ms = sweeper.archive_retention_ms;
@@ -1934,7 +1954,7 @@ async fn run_session_migration(
 ) {
     let (hosted, home) = {
         let st = state.lock().unwrap();
-        if st.hold_idle {
+        if st.sweeps_held() {
             return;
         }
         (st.hosted.clone(), st.home.clone())
@@ -1970,6 +1990,9 @@ async fn run_session_migration(
 async fn run_task_gc(state: &Shared, retention_ms: u64) {
     let (home, candidates) = {
         let st = state.lock().unwrap();
+        if st.sweeps_held() {
+            return;
+        }
         let expired = expired_finished_tasks(st.registry.tasks.values(), now_ms(), retention_ms);
         (st.home.clone(), expired)
     };
@@ -1977,11 +2000,15 @@ async fn run_task_gc(state: &Shared, retention_ms: u64) {
         return;
     }
     let home_sweep = home.clone();
+    let gate = state.lock().unwrap().hosted.gate();
     // Delete files off the async runtime with `state.lock()` released.
     let removed: Vec<String> = tokio::task::spawn_blocking(move || {
         candidates
             .into_iter()
             .filter(|r| {
+                let Some(_pass) = gate.pass() else {
+                    return false;
+                };
                 let output = PathBuf::from(&r.output_path);
                 remove_file_if_present(&crate::task::stderr_path_for(&output))
                     && remove_file_if_present(&output)
@@ -2057,7 +2084,11 @@ fn commit_session_removals(
     since: u64,
 ) -> Vec<String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if st.hold_idle {
+    let gate = st.hosted.gate();
+    let Some(_pass) = gate.pass() else {
+        return Vec::new();
+    };
+    if st.upgrading || st.hold_idle {
         return Vec::new();
     }
     let active = active_session_ids_locked(st);
@@ -2105,7 +2136,7 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
     let (home, keep, since, cache) = {
         let mut st = state.lock().unwrap();
         // Nothing could be committed: do not scan for nothing.
-        if st.hold_idle {
+        if st.sweeps_held() {
             return;
         }
         prune_disconnected_sessions_locked(&mut st);
@@ -2182,9 +2213,12 @@ async fn run_agent_gc(
     subagent_session_retention_ms: Option<u64>,
 ) {
     // Everything below unlinks files: none of it under the state lock.
-    let (home, hosted, hold_idle) = {
+    let (home, hosted) = {
         let st = state.lock().unwrap();
-        (st.home.clone(), st.hosted.clone(), st.hold_idle)
+        if st.sweeps_held() {
+            return;
+        }
+        (st.home.clone(), st.hosted.clone())
     };
     let home_sweep = home.clone();
     let (removed_parked, removed_cold_sessions) = tokio::task::spawn_blocking(move || {
@@ -2209,16 +2243,15 @@ async fn run_agent_gc(
             claimed.is_ok(),
         );
         ids.extend(hosted.commit_record_removals(&chosen));
-        crate::gc::sweep_orphan_prompts(&home_sweep, &keep_ids, ids_at);
+        let gate = hosted.gate();
+        if let Some(_pass) = gate.pass() {
+            crate::gc::sweep_orphan_prompts(&home_sweep, &keep_ids, ids_at);
+        }
         ids.sort();
         ids.dedup();
-        // Not during the post-upgrade grace: the pis that have these
-        // files open have not said so yet.
-        let cold_sessions = subagent_session_retention_ms
-            .filter(|_| !hold_idle)
-            .map_or(0, |ms| {
-                sweep_session_archive(&home_sweep, &hosted, ms, usize::MAX)
-            });
+        let cold_sessions = subagent_session_retention_ms.map_or(0, |ms| {
+            sweep_session_archive(&home_sweep, &hosted, ms, usize::MAX)
+        });
         crate::gc::empty_trash(&home_sweep);
         (ids, cold_sessions)
     })
@@ -2303,6 +2336,14 @@ fn start_agent_loops(state: &Shared) {
             maybe_arm_idle_timer(&state);
         }
     });
+}
+
+impl DaemonState {
+    /// Whether a sweep may not start: what it chose could not be committed
+    /// (a quiesce, the grace after one), or the daemon is on its way out.
+    fn sweeps_held(&self) -> bool {
+        self.shutdown || self.upgrading || self.hold_idle
+    }
 }
 
 /// Whether something keeps the daemon from shutting down for idleness.
@@ -7212,6 +7253,22 @@ mod tests {
         state
     }
 
+    /// Run out the reconnect grace, if one is under way.
+    async fn grace_over(state: &Shared) {
+        let clock = state.lock().unwrap().clock.clone();
+        until("the end of the grace", || {
+            let held = state.lock().unwrap().hold_idle;
+            if held {
+                clock
+                    .manual()
+                    .unwrap()
+                    .advance(HANDOVER_GRACE.as_millis() as u64);
+            }
+            !held
+        })
+        .await;
+    }
+
     /// Nothing of an upgrade that is over keeps the daemon from idling out.
     /// The shutdown that ended it, if any, is withdrawn to see that.
     async fn idle_exit_arms_again(state: &Shared) {
@@ -7220,6 +7277,7 @@ mod tests {
             assert!(!st.upgrade_pending && !st.upgrading);
             st.shutdown = false;
         }
+        grace_over(state).await;
         maybe_arm_idle_timer(state);
         step_idle(state).await;
         until("the idle exit", || state.lock().unwrap().shutdown).await;
@@ -7314,6 +7372,264 @@ mod tests {
 
         assert!(!error.starts_with("exec "), "{error}");
         assert!(state.lock().unwrap().shutdown);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The part of a quiesce that stops the daemon being told what pis have
+    /// open: requests parked, every connection closed.
+    #[cfg(unix)]
+    fn quiesce(state: &Shared) {
+        crate::handover::park_requests(state);
+        let _ = close_all_connections(state, "upgrade");
+    }
+
+    /// A session whose pi is gone, removable by any session sweep.
+    #[cfg(unix)]
+    fn removable_session(home: &std::path::Path) -> PathBuf {
+        gone_session(home, "gone", dead_pid());
+        home.join("sessions/gone")
+    }
+
+    #[cfg(unix)]
+    fn scanned_sessions(home: &std::path::Path) -> Vec<crate::gc::Candidate> {
+        crate::gc::scan_tiered(home, &HashSet::new(), 0, 0, &mut Default::default())
+    }
+
+    /// A finished task of long ago, in memory and on disk.
+    #[cfg(unix)]
+    fn finished_task(state: &Shared, home: &std::path::Path) -> PathBuf {
+        let mut record = sample_shell(home, "t_old", 0, false);
+        record.status = TaskStatus::Completed;
+        record.ended_at = Some(1);
+        let output = PathBuf::from(&record.output_path);
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, "kept").unwrap();
+        registry::persist_record(home, &record).unwrap();
+        state.lock().unwrap().registry.tasks.insert(
+            "t_old".into(),
+            TaskEntry::bare(
+                record,
+                Arc::new(Mutex::new(task::OutputState::new(None, 0))),
+            ),
+        );
+        output
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiesced_daemon_removes_no_session() {
+        let home = gc_home("quiet-session");
+        let dir = removable_session(&home);
+        let state = daemon_over(&home);
+        quiesce(&state);
+
+        run_session_gc(&state, 0, 0, usize::MAX).await;
+
+        assert!(dir.is_dir());
+        crate::handover::resume(&state);
+        run_session_gc(&state, 0, 0, usize::MAX).await;
+        assert!(!dir.exists(), "not swept once the quiesce is over");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_scan_from_before_the_quiesce_commits_nothing() {
+        let home = gc_home("quiet-session-commit");
+        let dir = removable_session(&home);
+        let state = daemon_over(&home);
+        let found = scanned_sessions(&home);
+        assert_eq!(found.len(), 1);
+        quiesce(&state);
+
+        let removed = commit_session_removals(&mut state.lock().unwrap(), &found, 0);
+
+        assert!(removed.is_empty());
+        assert!(dir.is_dir());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiesced_daemon_removes_no_record_and_no_archive() {
+        let home = gc_home("quiet-agents");
+        parked_record(&home, "ch_0000000a", "s1", now_ms() - 3_600_000);
+        let archived = archived_session(&home, "2026_ch_0000000b.jsonl");
+        let state = daemon_over(&home);
+        quiesce(&state);
+
+        run_agent_gc(&state, 1, Some(1)).await;
+
+        assert_eq!(record_ids(&home), ["ch_0000000a"]);
+        assert!(archived.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_or_archive_chosen_before_the_quiesce_is_left() {
+        let home = gc_home("quiet-commit");
+        parked_record(&home, "ch_0000000a", "s1", now_ms() - 3_600_000);
+        let archived = archived_session(&home, "2026_ch_0000000b.jsonl");
+        let state = daemon_over(&home);
+        let hosted = state.lock().unwrap().hosted.clone();
+        let records =
+            crate::gc::scan_agent_records_at(&home, &HashSet::new(), 1, 64, 256, now_ms(), true);
+        assert_eq!(records.len(), 1);
+        let cold = crate::gc::scan_subagent_sessions(&home, 1);
+        assert_eq!(cold.len(), 1);
+        quiesce(&state);
+
+        assert!(hosted.commit_record_removals(&records).is_empty());
+        assert!(hosted.evict_parked_for_gc(1, 256, 64, now_ms()).is_empty());
+        assert_eq!(hosted.commit_archive_removals(&cold, 1, usize::MAX), Ok(0));
+
+        assert_eq!(record_ids(&home), ["ch_0000000a"]);
+        assert!(archived.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The trim that a park runs, for a child that parks or exits meanwhile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_park_during_a_quiesce_evicts_nobody() {
+        let home = gc_home("quiet-trim");
+        let cap = crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
+        for n in 0..cap {
+            let at = now_ms() - 3_600_000 + n as u64;
+            parked_record(&home, &format!("ch_{n:08x}"), "s1", at);
+        }
+        let state = daemon_over(&home);
+        let hosted = state.lock().unwrap().hosted.clone();
+        hosted.insert_warm_for_test("ch_ffffffff", "s1");
+        quiesce(&state);
+
+        hosted.park("ch_ffffffff", "test").unwrap();
+
+        assert_eq!(record_ids(&home).len(), cap + 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiesced_daemon_moves_no_legacy_session_file() {
+        let legacy = LegacyHome::new("quiet-migration");
+        let file = legacy.child("ch_0000000a", false, 2);
+        let (state, mut migration) = start_legacy(&legacy.home).await;
+        let hosted = state.lock().unwrap().hosted.clone();
+        quiesce(&state);
+
+        run_session_migration(&state, &mut migration, usize::MAX).await;
+        legacy.assert_kept(&file, "ch_0000000a");
+        // A pass already under way.
+        let pass = migration.as_mut().unwrap().pass(&hosted, now_ms(), 10);
+        assert!(pass.moved.is_empty(), "{pass:?}");
+        legacy.assert_kept(&file, "ch_0000000a");
+
+        crate::handover::resume(&state);
+        run_session_migration(&state, &mut migration, usize::MAX).await;
+        assert!(legacy.archived(&file).exists(), "not moved once resumed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiesced_daemon_removes_no_finished_task() {
+        let home = gc_home("quiet-task");
+        let state = daemon_over(&home);
+        let output = finished_task(&state, &home);
+        quiesce(&state);
+
+        run_task_gc(&state, 1).await;
+
+        assert!(output.exists());
+        crate::handover::resume(&state);
+        run_task_gc(&state, 1).await;
+        assert!(!output.exists(), "not swept once resumed");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The quiesce closes the connections, and with them what says a claimed
+    /// file that is not written yet is still open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiesce_drops_no_claim_of_a_file_not_yet_written() {
+        let home = gc_home("quiet-claim");
+        let archive = home.join("agents/sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        let file = std::fs::canonicalize(&archive)
+            .unwrap()
+            .join("2026_ch_0000000f.jsonl");
+        let state = daemon_over(&home);
+        let hosted = state.lock().unwrap().hosted.clone();
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, _rx) = mpsc::channel(8);
+        install_test_session(&state, tx, writer);
+        hosted.open_session(1, file.to_str().unwrap(), false, None);
+        assert!(hosted.claimed_files().unwrap().contains(&file));
+        hosted.prune_claims();
+        quiesce(&state);
+
+        assert!(hosted.claimed_files().unwrap().contains(&file));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An upgraded image's grace: nothing has reconnected yet.
+    #[tokio::test]
+    async fn the_record_sweep_waits_out_the_upgrade_grace() {
+        let home = gc_home("grace-records");
+        parked_record(&home, "ch_0000000a", "s1", now_ms() - 3_600_000);
+        let state = daemon_over(&home);
+        state.lock().unwrap().hold_idle = true;
+
+        run_agent_gc(&state, 1, None).await;
+
+        assert_eq!(record_ids(&home), ["ch_0000000a"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_sweep_starts_once_a_shutdown_is_decided() {
+        let home = gc_home("quiet-shutdown");
+        let dir = removable_session(&home);
+        parked_record(&home, "ch_0000000a", "s1", now_ms() - 3_600_000);
+        let archived = archived_session(&home, "2026_ch_0000000b.jsonl");
+        let state = daemon_over(&home);
+        let output = finished_task(&state, &home);
+        state.lock().unwrap().shutdown = true;
+
+        run_session_gc(&state, 0, 0, usize::MAX).await;
+        run_task_gc(&state, 1).await;
+        run_agent_gc(&state, 1, Some(1)).await;
+
+        assert!(dir.is_dir() && output.exists() && archived.exists());
+        assert_eq!(record_ids(&home), ["ch_0000000a"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The connections an upgrade closed stay closed when it then fails: their
+    /// pis need the same time to come back as after an upgrade.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upgrade_that_fails_after_closing_connections_holds_the_sweeps() {
+        let home = gc_home("quiet-failed");
+        let dir = removable_session(&home);
+        // The handover file cannot be written.
+        std::fs::create_dir_all(crate::handover::file_path(&home)).unwrap();
+        let state = manual_daemon(&home);
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        let file = std::fs::File::create(home.join("fd")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+
+        let error = crate::handover::perform(&state, fd, fd, ready).await;
+
+        assert!(error.starts_with("write "), "{error}");
+        run_session_gc(&state, 0, 0, usize::MAX).await;
+        assert!(dir.is_dir(), "swept before anyone could reconnect");
+        grace_over(&state).await;
+        run_session_gc(&state, 0, 0, usize::MAX).await;
+        assert!(!dir.exists(), "never swept again");
         let _ = std::fs::remove_dir_all(&home);
     }
 

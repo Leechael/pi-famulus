@@ -547,6 +547,10 @@ impl Hosted {
         io: Io,
     ) -> Outcome {
         let mut g = self.inner.lock().unwrap();
+        let gate = g.gate.clone();
+        let Some(_pass) = gate.pass() else {
+            return Outcome::Skipped { retry: true };
+        };
         let (target, owners) = match eligible(&g, id, file, archive, now, io) {
             Ok(eligible) => eligible,
             Err(outcome) => return outcome,
@@ -574,6 +578,10 @@ impl Hosted {
         io: Io,
     ) -> Outcome {
         let mut g = self.inner.lock().unwrap();
+        let gate = g.gate.clone();
+        let Some(_pass) = gate.pass() else {
+            return Outcome::Skipped { retry: true };
+        };
         let (target, owners) = match eligible(&g, id, file, archive, now, io) {
             Ok(eligible) => eligible,
             Err(outcome) => return outcome,
