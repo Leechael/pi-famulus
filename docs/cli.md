@@ -12,7 +12,7 @@ From the CLI alone you can answer: what is each session doing and where (cwd), w
 |---|---|
 | Is the daemon healthy? | `pi-famulus doctor` (non-zero exit on any failure), `pi-famulus status` |
 | What is each pi session doing, and where? | `pi-famulus sessions` (connected sessions: PID, CWD, running/tasks/agents) |
-| What is running / just finished? | `pi-famulus ls [-a] [--session P] [--cwd DIR] [--since 10m] [--json]` (what is running, newest first; `-a` adds connected sessions' finished work; KIND, CWD, STATUS, DUR, EXIT, REASON). A session that exits drops its finished rows from `ls` at once, and drops out of `sessions` too once nothing of it is still running; either way its running work stays listed until it ends, and its agent records, transcripts and events stay reachable for `goneSessionRetention` (default 24h); a finished task's own record can expire sooner under `finishedTaskRetention` |
+| What is running / just finished? | `pi-famulus ls [-a] [--session P] [--cwd DIR] [--since 10m] [--json]` (what is running, newest first; `-a` adds connected sessions' finished work; KIND, CWD, STATUS, DUR, EXIT, REASON). A session that exits drops its finished rows from `ls` at once, and drops out of `sessions` too once nothing of it is still running; either way its running work stays listed until it ends, and its agent records, transcripts and events stay reachable until its directory is deleted (`goneSessionRetention`, default 24h; `emptySessionRetention`, default 5m, for a session with no task and no agent record); a finished task's own record can expire sooner under `finishedTaskRetention`, and a finished subagent's record under `finishedAgentRetention` |
 | Why did this end? What did it print? | `pi-famulus show <id>` (shell, monitor, `ch_…` agent or `run_…`) |
 | What did this subagent do? | `pi-famulus agent <ch_id> [-f] [--full]` (live transcript) |
 | Talk to a hosted subagent | `pi-famulus attach <child-id>` opens `top` on that agent: the transcript is live, Enter sends, Alt-Enter queues a follow-up, Esc twice aborts |
@@ -70,9 +70,16 @@ manager.spawn.lock     # held by a client while it spawns the daemon
 manager.log
 events.jsonl           # daemon.start / shutdown / upgrade, session.gc, capacity.changed
 config.json            # optional
-sessions/<session_id>/events.jsonl
+sessions/<session_id>/events.jsonl                     # and events.jsonl.1 once rotated
+sessions/<session_id>/owner.json       # the pi process that owns the session, written by the extension
 sessions/<session_id>/tasks/<task_id>.{json,output,stderr}
 sessions/<session_id>/agents/<child_id>.{json,jsonl}   # written by the extension
+agents/<child_id>.json                 # the daemon's control record of a hosted subagent
+agents/prompts/<child_id>.md           # its system prompt
+agents/sessions/                       # conversation files of hosted subagents
+claimed-sessions.json                  # conversation files a user's pi has opened
+session-migration.json                 # directories still to move conversation files from
+trash/                                 # directories being deleted
 ```
 
 ## Mesh identity and LAN connectivity
@@ -383,7 +390,7 @@ SESSION   PI_PID STATE     CWD         SINCE    LAST_SEEN RUNNING TASKS AGENTS
 0199aaaa  81234  connected ~/src/app   14:02:11 now       2       7     1
 ```
 
-Connected sessions only (a gone session is listed while it still runs something). When a pi session exits, it leaves the listings at once; its files stay on disk for `goneSessionRetention` (see below) so `agent` and `events --session` still reach it, and are then deleted. A finished task's own record and output reach `show` for only `finishedTaskRetention` (see below), which can be shorter. `SESSION` is the shortest unique prefix, at least 8 characters. `RUNNING` counts running tasks and agents; a record that says an agent is running while its session is gone is not counted (it cannot be alive).
+Connected sessions only (a gone session is listed while it still runs something). When a pi session exits, it leaves the listings at once; its files stay on disk for `goneSessionRetention`, or `emptySessionRetention` when it has no task and no agent record (see [below](#retention-of-gone-sessions)), so `agent` and `events --session` still reach it, and are then deleted. A finished task's own record and output reach `show` for only `finishedTaskRetention` (see below), which can be shorter. `SESSION` is the shortest unique prefix, at least 8 characters. `RUNNING` counts running tasks and agents; a record that says an agent is running while its session is gone is not counted (it cannot be alive).
 
 ### `ls` / `list`
 
@@ -565,8 +572,7 @@ Health checks, one line each (`ok`, `fixed`, `warn`, `FAIL`), then `ok` or `N pr
 - protocol: every connected session announced the manager's protocol
 - stale agent records: an agent says running but its session is gone
 - orphan pids: a task still running with no manager to own it
-- session retention: `goneSessionRetention` in `config.json` is a valid duration
-- task retention: `finishedTaskRetention` in `config.json` is a valid duration
+- the retention settings the daemon reads (`goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `subagentSessionRetention`) are valid durations in `config.json`, one line each. `finishedAgentRetention`, which the extension reads, is not checked
 - sessions dir size (warn above 100 MiB; task output has no size bound)
 
 ---
@@ -680,23 +686,47 @@ The manager is the parent of every task and there is no crash recovery. Each tas
 
 ## Retention of gone sessions
 
-A session is *gone* once its pi process disconnects. Gone sessions leave `ls` and `sessions` immediately. Their directory `sessions/<sid>/` (task records and output, agent records and transcripts, `events.jsonl`) is kept for `goneSessionRetention` after its last write, then the daemon deletes it and forgets its tasks. The daemon sweeps at startup and every `min(retention, 1h)` (at least every second). A session that is connected, or still owns a running task or a live process group, is never swept.
+A session is *gone* once its pi process disconnects. Gone sessions leave `ls` and `sessions` immediately. Their directory `sessions/<sid>/` (task records and output, agent records and transcripts, `events.jsonl`) is kept after its last write, then the daemon deletes it and forgets its tasks:
+
+| Directory | Kept for | At most |
+|---|---|---|
+| with a task or an agent record | `goneSessionRetention` (default `24h`) | 2,000 |
+| with neither | `emptySessionRetention` (default `5m`) | 256 |
+
+Over a count, the oldest go first. Whatever its age, a directory stays while the session is connected or still owns a running task, a live process group or a live subagent process; while the pi named in its `owner.json` may still be running; while a finished subagent of it owes its completion notice (there is no time limit, and it counts toward neither cap); and while it cannot be read, which the daemon logs.
+
+A directory is moved into `trash/` and deleted there. One written to while it is being removed is put back; if it cannot be, it stays in `trash/` under a `held-` name and the daemon logs it.
+
+<!-- deferred: returning or deleting a `held-` directory in the trash | impact: one that could not be put back, or whose daemon died between the rename and the last look, stays on disk, and what it held is not seen by its pi until moved back by hand | trigger: a report of such a directory, or of the log line naming one -->
 
 ```json
-{ "goneSessionRetention": "24h" }
+{ "goneSessionRetention": "24h", "emptySessionRetention": "5m" }
 ```
 
-in `<home>/config.json`; any duration (`30m`, `7d`, `0s` = at the next sweep). Default `24h`. An invalid value makes `doctor` fail and the daemon use the default.
+in `<home>/config.json`; any duration (`30m`, `7d`, `0s` = at the next sweep). An invalid value makes `doctor` fail and the daemon use that setting's default. The daemon reads its retention settings when it starts.
+
+### When the daemon sweeps
+
+The daemon sweeps every 60 seconds, more often when a retention is shorter than that (at most once a second); the first sweep comes within 10 seconds of a start. At start it empties the trash and applies the task and control-record rules at once; session directories and conversation files wait for the first sweep, so that running pi sessions have reconnected. A daemon about to exit for idleness before any sweep has completed runs a bounded one first: at most 256 session directories, 64 conversation files to move and 256 expired conversations. If there is something to remove, it waits for the moment the first sweep is due.
+
+<!-- deferred: passing over the files that are always kept before the bound is taken | impact: in a daemon that only ever idles out, 256 expired files that stay (claimed ones) keep the ones after them from being looked at | trigger: a report of expired conversations piling up where pi only runs briefly -->
+
+Nothing is removed from, or moved into, `trash/`, `agents/prompts/` or `agents/sessions/` while that directory is a link; each sweep logs it. While `trash/` is a link, no session directory is removed.
 
 ## Retention of finished tasks
 
-A connected session is never swept, so a pi session left open for days would keep every command's record and output, and the daemon loads all of them at startup. Independently of the session, a finished task's files (`<id>.json`, `.output`, `.stderr`) are deleted `finishedTaskRetention` after it ended, in every session, and the task leaves `ls` and `show`. A task whose process group still has members is kept until it empties. Agent records and transcripts and `events.jsonl` are not touched by this rule (only by the session retention above).
+A connected session is never swept, so a pi session left open for days would keep every command's record and output, and the daemon loads all of them at startup. Independently of the session, a finished task's files (`<id>.json`, `.output`, `.stderr`) are deleted `finishedTaskRetention` after it ended, in every session, and the task leaves `ls` and `show`. At most 500 finished tasks are kept per session and 2,000 in all; over either, the oldest go. A task whose process group still has members is kept until it empties. Agent records and transcripts and `events.jsonl` are not touched by this rule.
 
 ```json
 { "finishedTaskRetention": "24h" }
 ```
 
-Same duration format, default and `doctor` check as `goneSessionRetention`. The sweep runs with the session sweep, at the shorter of the two cadences.
+Same duration format, default and `doctor` check as `goneSessionRetention`.
+
+## Retention of subagent records
+
+- **Control records** (`agents/<child_id>.json`, written by the daemon) go `parkedAgentRetention` (default `24h`) after the subagent was parked or finished its last turn, and at most 64 per parent session and 256 in all are kept, the longest parked going first; the counts are applied as soon as a subagent is parked or exits. A subagent with a process, or open in a user's pi, keeps its record. The system prompt goes with it (or in a later sweep if it is under 10 minutes old). The conversation file stays, and the next message to the subagent creates the record again.
+- **Agent records and transcripts** (`sessions/<sid>/agents/`) are trimmed by the extension of the session that owns them, after it connects and every 5 minutes: finished records that ended `finishedAgentRetention` (default `24h`) ago, and those beyond the 200 newest. It keeps a record that owes a completion notice, belongs to a run still in memory or with an unfinished subagent, was written by another process that is still alive, or names a subagent the daemon lists as alive. Nothing is removed while the daemon cannot be asked or the session has been taken over. The records of a session whose pi does not return go with its directory. `finishedAgentRetention` is read at each trim, so changing it needs no restart.
 
 ## Typical workflows
 

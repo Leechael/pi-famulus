@@ -67,7 +67,15 @@ Conventional paths (Unix; Windows uses the named pipe `\\.\pipe\pi-famulus-<fnv1
 ├── config.json           # optional user configuration
 ├── events.jsonl          # daemon-level events (start/shutdown/upgrade, session.gc, capacity.changed)
 ├── handover.json         # written only during an in-place upgrade
+├── claimed-sessions.json # conversation files a user's pi has opened
+├── session-migration.json # directories still to move conversation files from
+├── trash/                # directories being deleted
+├── agents/
+│   ├── <child_id>.json   # control record of a hosted child (daemon)
+│   ├── prompts/          # system prompts (extension writes, daemon removes)
+│   └── sessions/         # conversation files of hosted children
 └── sessions/<session_id>/
+    ├── owner.json                    # the pi that owns the session (extension, after it registers)
     ├── events.jsonl                  # the session's event log
     ├── agents/                       # agent records and transcripts
     └── tasks/
@@ -128,7 +136,7 @@ Ownership of `manager.pid` and the socket: daemon identity = the exclusive flock
   - `status` adds `generation` (in-place upgrades experienced by this pid) and `last_upgrade` (`at, ok, from_version, to_version?, error?, trigger: "cli"|"binary-changed"`).
   - `status` also has an optional `messaging` (`state: "inactive"|"localOnly"|"active"|"unavailable"`, `name`: the machine's device name in its mesh, and outside one `messaging.name` or the hostname, `connected_peers`, and `error?` when the bridge is not running; the `messaging_reconnect` request wakes the mesh dialers and the relay connection; it is refused when no bridge runs, when messaging is local-only, and when the mesh is not active and no relay is configured); `/famulus` and `pi-famulus top` show it, and older managers omit it.
 - **One-time name transition**: switching to this project name, binary name, environment namespace, and home directory is a breaking installation change, not an in-place upgrade. Wait for existing work to finish or stop it, close the sessions using the previous installation, and wait for its daemon to exit before reinstalling and reopening sessions. Migrate configuration only into `~/.pi/agent/pi-famulus/config.json`, updating explicit binary/home paths and environment overrides. Do not move runtime state or history wholesale: task and agent records contain absolute output/transcript paths, and moving their directory does not rewrite those references. Keep previous history separately if needed. Subsequent compatible upgrades under the same name and home retain the in-place handover support above.
-- **Disconnected-session retention**: sessions leave `ls` / `sessions` immediately after disconnecting, unless they still run something; `sessions/<sid>/` remains for `goneSessionRetention` after its last write (config.json, default 24h), during which `show` / `agent` / `events` still work (postmortem inspection, `pi --resume`). On expiry the daemon deletes the directory and removes its tasks from memory. Sweep at startup and every `min(retention, 1h)`; connected sessions, or sessions still owning running tasks/live process groups, are never swept. Separately, in every session, connected or not, a finished task's files (record, output, stderr) are deleted `finishedTaskRetention` (default 24h) after it ended, unless its process group still lingers
+- **Disconnected-session retention**: sessions leave `ls` / `sessions` immediately after disconnecting, unless they still run something; `sessions/<sid>/` remains after its last write for `goneSessionRetention` (config.json, default 24h), or `emptySessionRetention` (default 5m) when it has no task and no agent record, during which `show` / `agent` / `events` still work (postmortem inspection, `pi --resume`). At most 2,000 and 256 such directories are kept, the oldest going first. Kept regardless: connected sessions and those still owning running tasks, live process groups or live children; sessions whose `owner.json` names a process that may be alive; sessions owing a completion wake (no time limit); directories that cannot be read. Removal is a scan without the state lock, then a commit of at most 256 per hold of the lock that asks again (nothing connected or disconnected since, no work, no live owner, `agents/` unchanged) and renames the directory into `trash/`, emptied off the lock. Sweeps run every 60 s, more often for a shorter retention (at most once a second), the first within 10 s of a start; session directories, migration and the archive start with that first tick, while the trash, tasks and control records are also handled at startup. A daemon idling out before a sweep has completed runs a bounded one first (256 sessions, 64 moves, 256 archived files), waiting for the first tick's moment if there is something to remove. Nothing is removed from or moved into `trash/`, `agents/prompts/` or `agents/sessions/` while it is a link. Separately, in every session, connected or not, a finished task's files (record, output, stderr) are deleted `finishedTaskRetention` (default 24h) after it ended, or sooner over 500 per session or 2,000 in all, unless its process group still lingers. Control records of parked children go after `parkedAgentRetention` (default 24h) or over 64 per parent and 256 in all
 
 ### 3.3 Transport and protocol
 
@@ -323,6 +331,7 @@ Note: `task_exited`'s "always" means while the daemon lives. When the crash scan
 #### Agent records (extension-owned, `<home>/sessions/<sid>/agents/`)
 
 - `<ch>.json`: `{child_id, run_id, session_id, name, agent, work_kind, queue_ms?, model?, status, started_at, ended_at?, error?, attempts?(total generation count, written only if >1), end_reason?(completed|failed|model-error|stalled|timeout|interrupted|disposed), prompt_head(task prompt only, no agent preamble, ≤2000), result_tail(≤2000), tool_calls, tokens_input?, tokens_output?, tokens_cache_read?, tokens_cache_write?, llm_ms?, tool_ms?, wall_other_ms?, wall_approximate?, transcript}`. Token totals count provider-reported assistant message_end usage (`input` stays as reported; cache read/write remain separate); `llm_ms` sums assistant message_start..message_end intervals, `tool_ms` sums tool_execution_start..tool_execution_end, and `queue_ms` sums admission waits. Time outside observed boundaries is retained as `wall_other_ms` and marked approximate, never guessed into LLM/tool.
+- A record also carries `writer_pid` (the process that last wrote it) and `had_conversation` (the child has answered at least once; never cleared), and `wake_due` while a completion notice is owed. The extension of the owning session trims finished records and their transcripts after its first registration and every 5 minutes: those past `finishedAgentRetention` (default 24h) or beyond the 200 newest, keeping any that owes a notice, belongs to a run in memory or with an unfinished child, was written by another live process, or is in the daemon's `warm_agents`; nothing is removed when the daemon cannot be asked or another connection has taken the session over
 - `<ch>.jsonl` transcript: one message per line `{role, text, tool?, args?, isError?, ts}`, appended live
 - The CLI only reads these files (`ls`/`show`/`agent`/`log`); if a record says running but its owning session is disconnected, the CLI treats it as `interrupted` and `doctor` reports a stale record
 
@@ -383,7 +392,7 @@ manager/
     ├── registry.rs   # task registry + session namespaces + disk persistence
     ├── lifecycle.rs  # spawn lock, pid claim, startup scan after crash (mark orphaned)
     ├── capacity.rs   # machine-wide agent-slot budget and per-kind limits
-    ├── gc.rs         # retention of gone sessions and finished tasks
+    ├── gc.rs         # retention rules: what expires, the session and archive scans (daemon/retention.rs runs the sweeps)
     ├── clock.rs      # the daemon's time source for its own timers
     ├── workkind.rs   # shell-command work-kind classifier
     ├── stats.rs      # `stats`: shell time and CPU by agent / work kind
@@ -684,7 +693,7 @@ You are an explorer agent. ... (body = appended system prompt segment)
 
 ### 4.9 Configuration
 
-`~/.pi/agent/pi-famulus/config.json` is read by both sides: the extension reads `foregroundBudgetMs`, `managerPath` and the `subagent` object; the daemon reads `goneSessionRetention`, `finishedTaskRetention`, `maxLoad` and `maxWarmAgents`. Keys, defaults and meanings: `docs/configuration.md`.
+`~/.pi/agent/pi-famulus/config.json` is read by both sides: the extension reads `foregroundBudgetMs`, `managerPath` and the `subagent` object; the daemon reads `goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `subagentSessionRetention`, `maxLoad` and `maxWarmAgents`; the extension also reads `finishedAgentRetention`. Keys, defaults and meanings: `docs/configuration.md`.
 
 ## 5. Testing strategy
 
