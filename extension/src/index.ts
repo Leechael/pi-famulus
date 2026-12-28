@@ -70,6 +70,7 @@ import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
 import { openAttachView, registerAttachCommand } from "./tui/attach-command";
 import { SubagentRegistry } from "./subagent/registry";
+import { removeSessionOwner, writeSessionOwner } from "./subagent/session-owner";
 import { InProcessRunner } from "./subagent/runner";
 import { createSubagentTool } from "./subagent/tool";
 import { PROMPTS } from "./prompts.generated";
@@ -253,6 +254,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let herdrStatus: HerdrStatusReporter | null = null;
   let osc7501: Osc7501StatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
+  /** Session this process wrote `owner.json` for. */
+  let ownedSessionId: string | null = null;
+  const releaseSessionOwner = (): void => {
+    if (ownedSessionId !== null) removeSessionOwner(home, ownedSessionId);
+    ownedSessionId = null;
+  };
   /** task_id -> metadata, for notifications and the original manager task start time. */
   const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number }>();
   /**
@@ -1337,13 +1344,24 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     await subagentRegistry?.disposeAll().catch(() => {});
     subagentRegistry = null;
 
+    const registeredSessionId = startCtx.sessionManager.getSessionId();
     client = new ManagerClient({
       home,
-      sessionId: startCtx.sessionManager.getSessionId(),
+      sessionId: registeredSessionId,
       managerPath,
       cwd: startCtx.cwd,
       sessionFile: startCtx.sessionManager.getSessionFile?.(),
       disabled: oneShot,
+      onRegistered: () => {
+        // A replaced client's late hello must not claim a session this process left.
+        if (client !== sessionClient) return;
+        ownedSessionId = registeredSessionId;
+        try {
+          writeSessionOwner(home, registeredSessionId, EXTENSION_VERSION);
+        } catch (error) {
+          logEvent("session.owner-unwritten", { error: error instanceof Error ? error.message : String(error) });
+        }
+      },
       clock,
       log: () => {}, // keep quiet; degradation is surfaced via tools
     });
@@ -1880,6 +1898,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         await current.close().catch(() => {});
       }
     }
+    // Last: the marker covers the session while the daemon stops its work.
+    releaseSessionOwner();
     ctx = null;
   };
   const runtime: FamulusRuntime = {
@@ -1948,6 +1968,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       const current = client;
       client = null;
       if (current) await current.close().catch(() => {});
+      releaseSessionOwner();
       return;
     }
     if (oneShot) {

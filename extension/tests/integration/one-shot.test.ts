@@ -3,7 +3,7 @@
  * A real pi session with an offline provider runs this extension and its real
  * ManagerClient, next to a daemon stand-in that counts what reaches it.
  */
-import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CHILD_BEHAVIOR_GUIDELINES } from "../../src/behavior-guidelines";
 import { famulusPaths } from "../../src/config";
 import famulus from "../../src/index";
+import { EXTENSION_VERSION } from "../../src/manager-client";
 
 type RequestContext = Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1];
 type Assistant = Extract<RequestContext["messages"][number], { role: "assistant" }>;
@@ -47,6 +48,8 @@ const {
 interface FakeDaemon {
   connections: number;
   requests: Array<Record<string, unknown>>;
+  /** Cut every connection; the daemon keeps listening. */
+  drop(): void;
   close(): Promise<void>;
 }
 
@@ -56,6 +59,10 @@ async function listen(socketPath: string): Promise<FakeDaemon> {
   const daemon: FakeDaemon = {
     connections: 0,
     requests: [],
+    drop: () => {
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+    },
     close: () =>
       new Promise((resolve) => {
         for (const socket of sockets) socket.destroy();
@@ -270,6 +277,62 @@ describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () =
     }
   });
 
+  it.each(["tui", "rpc"] as const)("%s mode marks the session's owner until it ends", async (mode) => {
+    const daemon = await listen(famulusPaths(home).socket);
+    const pi = await startPi(mode);
+    const path = join(home, "sessions", pi.session.sessionManager.getSessionId(), "owner.json");
+    const marker = () => JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    try {
+      await vi.waitFor(() => expect(existsSync(path)).toBe(true));
+      const written = marker();
+      expect(written).toEqual({ pid: process.pid, started_at: expect.any(Number), extension_version: EXTENSION_VERSION });
+      expect(Math.abs((written.started_at as number) - (Date.now() - process.uptime() * 1000))).toBeLessThan(2_000);
+
+      // Registered again after a lost connection: the marker is written again.
+      rmSync(path);
+      daemon.drop();
+      await vi.waitFor(() => expect(existsSync(path)).toBe(true), { timeout: 4_000 });
+      expect(marker()).toEqual(written);
+      expect(daemon.requests.filter((request) => request.type === "hello")).toHaveLength(2);
+    } finally {
+      await pi.stop();
+      await daemon.close();
+    }
+    expect(existsSync(path)).toBe(false);
+    expect(readdirSync(dirname(path))).not.toContainEqual(expect.stringContaining("owner.json"));
+  });
+
+  it("removes the marker when a detaching session ends", async () => {
+    const daemon = await listen(famulusPaths(home).socket);
+    process.env.PI_FAMULUS_DETACH_ON_SHUTDOWN = "1";
+    const pi = await startPi("rpc");
+    const path = join(home, "sessions", pi.session.sessionManager.getSessionId(), "owner.json");
+    try {
+      await vi.waitFor(() => expect(existsSync(path)).toBe(true));
+    } finally {
+      await pi.stop();
+      delete process.env.PI_FAMULUS_DETACH_ON_SHUTDOWN;
+      await daemon.close();
+    }
+    expect(daemon.requests.map((request) => request.type)).not.toContain("shutdown_session");
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("leaves a marker that names another process", async () => {
+    const daemon = await listen(famulusPaths(home).socket);
+    const pi = await startPi("tui");
+    const path = join(home, "sessions", pi.session.sessionManager.getSessionId(), "owner.json");
+    const other = JSON.stringify({ pid: process.pid + 1, started_at: 1, extension_version: "0" });
+    try {
+      await vi.waitFor(() => expect(existsSync(path)).toBe(true));
+      writeFileSync(path, other);
+    } finally {
+      await pi.stop();
+      await daemon.close();
+    }
+    expect(readFileSync(path, "utf8")).toBe(other);
+  });
+
   it("leaves a hosted child connecting as a child", async () => {
     const daemon = await listen(famulusPaths(home).socket);
     process.env.PI_FAMULUS_CHILD_ID = "ch_oneshot";
@@ -278,6 +341,8 @@ describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () =
     try {
       await vi.waitFor(() => expect(daemon.requests.length).toBeGreaterThan(0));
       expect(daemon.requests[0]).toMatchObject({ type: "hello", role: "child", child_id: "ch_oneshot" });
+      // The daemon files a child's connection under its parent's session, whose marker is not the child's.
+      expect(existsSync(join(home, "sessions"))).toBe(false);
     } finally {
       delete process.env.PI_FAMULUS_CHILD_ID;
       delete process.env.PI_FAMULUS_CHILD_TOKEN;

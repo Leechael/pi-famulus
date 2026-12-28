@@ -250,6 +250,8 @@ export interface ManagerClientOptions {
   sessionFile?: string;
   /** Never connect, and so never spawn a daemon or send a request (one-shot pi). */
   disabled?: boolean;
+  /** Called after every successful hello, the first and each reconnect. */
+  onRegistered?: () => void;
   log?: (message: string) => void;
   clock?: Clock;
 }
@@ -404,6 +406,7 @@ export class ManagerClient {
   private readonly token: string | undefined;
   private readonly sessionFile: string | undefined;
   private readonly disabled: boolean;
+  private readonly onRegistered: (() => void) | undefined;
   private readonly log: (message: string) => void;
   private readonly clock: Clock;
 
@@ -436,6 +439,7 @@ export class ManagerClient {
     this.token = options.token;
     this.sessionFile = options.sessionFile;
     this.disabled = options.disabled ?? false;
+    this.onRegistered = options.onRegistered;
     this.log = options.log ?? (() => {});
     this.clock = options.clock ?? realClock;
   }
@@ -519,6 +523,7 @@ export class ManagerClient {
         this.checkStartupOpen();
         this.state = "connected";
         this.lastFailureMessage = "";
+        this.notifyRegistered();
         return true;
       } catch (err) {
         this.state = this.intentionalClose ? "disconnected" : "unavailable";
@@ -532,6 +537,14 @@ export class ManagerClient {
     })();
     this.connecting = run;
     return run;
+  }
+
+  private notifyRegistered(): void {
+    try {
+      this.onRegistered?.();
+    } catch (err) {
+      this.log(`registered handler error: ${(err as Error).message}`);
+    }
   }
 
   /** Graceful session shutdown: stop all tasks of this session, then disconnect. */
@@ -1316,6 +1329,7 @@ export class ManagerClient {
         this.state = "connected";
         this.resendPending();
         this.log("reconnected to pi-famulus");
+        this.notifyRegistered();
         for (const handler of this.reconnectHandlers) {
           try {
             handler();
