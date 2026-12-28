@@ -171,6 +171,8 @@ pub struct DaemonState {
     gc_batches: Vec<usize>,
     #[cfg(test)]
     gc_hook: Option<fn(retention::GcPoint, &Path)>,
+    /// Set once the sweeps are scheduled.
+    sweeper: Option<Arc<retention::Sweeper>>,
     /// Time source for the daemon's own timers (see `clock.rs`).
     pub clock: crate::clock::Clock,
     /// Turned true to park every task's pumps and exit watch between two
@@ -249,7 +251,7 @@ struct IntercomOp {
 
 mod retention;
 
-use retention::{run_record_gc, spawn_sweeps};
+use retention::{run_record_gc, spawn_sweeps, sweep_before_idle_exit};
 
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
@@ -286,6 +288,7 @@ impl DaemonState {
             idle_timer: None,
             activity_seq: 0,
             evicted_activity: 0,
+            sweeper: None,
             #[cfg(test)]
             gc_batches: Vec::new(),
             #[cfg(test)]
@@ -1662,35 +1665,43 @@ fn start_agent_loops(state: &Shared) {
     });
 }
 
-/// §3.2: arm the 5s idle timer when the last parent/cli connection went away
-/// and no hosted subagent is still warm.
-pub fn maybe_arm_idle_timer(state: &Shared) {
-    let mut st = state.lock().unwrap();
-    let session_conn = st.conns.values().any(|c| c.role != ConnRole::Child);
-    let warm = st.hosted.warm_count() > 0;
-    if st.shutdown
+/// Whether something keeps the daemon from shutting down for idleness.
+fn idle_exit_blocked(st: &DaemonState) -> bool {
+    st.shutdown
         || st.upgrading
         || st.hold_idle
-        || session_conn
-        || warm
-        || st.idle_timer.is_some()
-    {
+        || st.conns.values().any(|c| c.role != ConnRole::Child)
+        || st.hosted.warm_count() > 0
+}
+
+/// §3.2: arm the 5s idle timer when the last parent/cli connection went away
+/// and no hosted subagent is still warm.
+///
+/// The timer decides only while it is still the one in `idle_timer`: a hello
+/// takes it out. Whatever it decides, it leaves the slot empty, so a later
+/// idle period can arm again.
+pub fn maybe_arm_idle_timer(state: &Shared) {
+    let mut st = state.lock().unwrap();
+    if idle_exit_blocked(&st) || st.idle_timer.is_some() {
         return;
     }
     let state2 = state.clone();
     let clock = st.clock.clone();
     st.idle_timer = Some(tokio::spawn(async move {
         clock.sleep("idle", IDLE_SHUTDOWN).await;
+        // Its own task: an abort of this timer does not cut the sweep short.
+        let _ = tokio::spawn(sweep_before_idle_exit(state2.clone())).await;
         let fired = {
             let mut st = state2.lock().unwrap();
-            let session_conn = st.conns.values().any(|c| c.role != ConnRole::Child);
-            let warm = st.hosted.warm_count() > 0;
-            if !session_conn && !warm && !st.shutdown {
-                st.shutdown = true;
-                Some((st.home.clone(), st.shutdown_notify.clone()))
-            } else {
-                None
+            if st.idle_timer.as_ref().map(|t| t.id()) != Some(tokio::task::id()) {
+                return;
             }
+            st.idle_timer = None;
+            // Asked again: the sweep takes time.
+            (!idle_exit_blocked(&st)).then(|| {
+                st.shutdown = true;
+                (st.home.clone(), st.shutdown_notify.clone())
+            })
         };
         if let Some((home, notify)) = fired {
             lifecycle::log_line(&home, "no active connections for 5s; graceful shutdown");
@@ -6390,7 +6401,7 @@ mod tests {
                     .insert(format!("s{i:04}"), memory_session(None, i as u64));
             }
         }
-        retention::run_session_gc(&state, u64::MAX, u64::MAX);
+        retention::run_session_gc(&state, u64::MAX, u64::MAX, usize::MAX);
         let st = state.lock().unwrap();
         assert_eq!(st.sessions.len(), cap);
         assert!(!st.sessions.contains_key("s0009"));

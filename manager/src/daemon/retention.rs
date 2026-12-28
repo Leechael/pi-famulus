@@ -52,6 +52,71 @@ impl Retentions {
     }
 }
 
+/// Most session directories the sweep before an idle exit takes.
+const IDLE_SWEEP_MAX_SESSIONS: usize = 256;
+
+/// What the sweep before an idle exit needs from the schedule.
+pub(super) struct Sweeper {
+    keep: Retentions,
+    /// Before this, on the daemon clock, no session directory is removed: the
+    /// pis of a daemon just started have not reconnected. It is when the
+    /// first tick is due.
+    from_ms: u64,
+    /// A session sweep has completed in this daemon's lifetime.
+    swept: std::sync::atomic::AtomicBool,
+    /// Held by the idle-exit sweep under way.
+    idle: tokio::sync::Mutex<()>,
+}
+
+impl Sweeper {
+    fn new(keep: Retentions, from_ms: u64) -> Sweeper {
+        Sweeper {
+            keep,
+            from_ms,
+            swept: Default::default(),
+            idle: Default::default(),
+        }
+    }
+}
+
+/// A daemon that only ever serves short pi invocations idles out before its
+/// first tick, so unless a session sweep has completed it runs a bounded one
+/// on the way out, waiting for the first tick's moment if there is something
+/// to remove.
+pub(super) async fn sweep_before_idle_exit(state: Shared) {
+    let (sweeper, home, clock) = {
+        let st = state.lock().unwrap();
+        let Some(sweeper) = st.sweeper.clone() else {
+            return;
+        };
+        (sweeper, st.home.clone(), st.clock.clone())
+    };
+    // One at a time: a later idle period waits for the sweep of an earlier
+    // one and does not exit past it.
+    let _one = sweeper.idle.lock().await;
+    if sweeper.swept.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let keep = sweeper.keep;
+    let early = sweeper.from_ms.saturating_sub(clock.now_ms());
+    if early > 0 {
+        let sessions = keep_sessions(&state.lock().unwrap());
+        let found = tokio::task::spawn_blocking(move || {
+            !crate::gc::scan_sessions(&home, &sessions, keep.gone, keep.empty).is_empty()
+        });
+        if !found.await.unwrap_or_default() {
+            return;
+        }
+        clock
+            .sleep("sweep-grace", Duration::from_millis(early))
+            .await;
+    }
+    sweeping(&state, move |state| {
+        run_session_gc(state, keep.gone, keep.empty, IDLE_SWEEP_MAX_SESSIONS);
+    })
+    .await;
+}
+
 /// Run the sweeps: at once the trash, tasks and control records; every tick
 /// session directories, then tasks, then control records. Session directories
 /// wait for the first tick because the pis of a daemon just started have not
@@ -64,6 +129,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
     let keep = Retentions::read(&home);
     let every = crate::gc::interval_ms(keep.shortest());
     let first = every.min(crate::gc::FIRST_SWEEP_MAX_MS);
+    state.lock().unwrap().sweeper = Some(Arc::new(Sweeper::new(keep, clock.now_ms() + first)));
     let state = state.clone();
     tokio::spawn(async move {
         sweeping(&state, move |state| {
@@ -81,7 +147,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
                 break;
             }
             sweeping(&state, move |state| {
-                run_session_gc(state, keep.gone, keep.empty);
+                run_session_gc(state, keep.gone, keep.empty, usize::MAX);
                 run_task_gc(state, keep.task);
                 run_record_gc(state, Some(keep.parked));
             })
@@ -353,9 +419,15 @@ fn commit_session_removals(
     removed
 }
 
-/// Remove the gone sessions past their retention or cap: scan without the
-/// state lock, commit in batches under it, delete without it.
-pub(super) fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u64) {
+/// Remove the gone sessions past their retention or cap, at most `limit` of
+/// them: scan without the state lock, commit in batches under it, delete
+/// without it.
+pub(super) fn run_session_gc(
+    state: &Shared,
+    retention_ms: u64,
+    empty_retention_ms: u64,
+    limit: usize,
+) {
     let (home, keep, since) = {
         let mut st = state.lock().unwrap();
         prune_sessions(&mut st);
@@ -364,7 +436,8 @@ pub(super) fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_
         }
         (st.home.clone(), keep_sessions(&st), st.activity_seq)
     };
-    let found = crate::gc::scan_sessions(&home, &keep, retention_ms, empty_retention_ms);
+    let mut found = crate::gc::scan_sessions(&home, &keep, retention_ms, empty_retention_ms);
+    found.truncate(limit);
     // Without it every rename fails and the sessions stay.
     let _ = std::fs::create_dir_all(crate::gc::trash_dir(&home));
     let mut removed = Vec::new();
@@ -388,6 +461,11 @@ pub(super) fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_
         );
     }
     crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
+    if let Some(sweeper) = &state.lock().unwrap().sweeper {
+        sweeper
+            .swept
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if removed.is_empty() {
         return;
     }
@@ -591,7 +669,7 @@ mod tests {
         }
 
         fn sweep(&self) {
-            run_session_gc(&self.state, 24 * HOUR, 5 * MINUTE);
+            run_session_gc(&self.state, 24 * HOUR, 5 * MINUTE, usize::MAX);
         }
 
         fn scan(&self) -> (Vec<crate::gc::Candidate>, u64) {
@@ -817,10 +895,10 @@ mod tests {
         fx.session("s", MINUTE);
         fx.agent_record("s", "completed", false);
         // No retention, so only the age of `agents/` can spare it.
-        run_session_gc(&fx.state, 0, 0);
+        run_session_gc(&fx.state, 0, 0, usize::MAX);
         assert_eq!(fx.sessions(), ["s"]);
         set_age(&fx.dir("s"), MINUTE);
-        run_session_gc(&fx.state, 0, 0);
+        run_session_gc(&fx.state, 0, 0, usize::MAX);
         assert!(fx.sessions().is_empty());
     }
 
@@ -1065,6 +1143,21 @@ mod tests {
         fx.record_sweep();
         assert_eq!(fx.records(), ["ch_old"]);
         assert_eq!(fx.prompts(), ["ch_orphan"]);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_before_an_idle_exit_takes_at_most_256_sessions() {
+        let fx = Fixture::new("idle-bound");
+        for i in 0..600 {
+            fx.empty_session(&format!("s{i:03}"), 6 * MINUTE);
+        }
+        fx.state.lock().unwrap().sweeper =
+            Some(Arc::new(Sweeper::new(Retentions::read(&fx.home), 0)));
+        sweep_before_idle_exit(fx.state.clone()).await;
+        assert_eq!(fx.sessions().len(), 600 - 256);
+        // A sweep has completed: no second one.
+        sweep_before_idle_exit(fx.state.clone()).await;
+        assert_eq!(fx.sessions().len(), 600 - 256);
     }
 
     #[tokio::test]

@@ -2514,6 +2514,47 @@ fn g16_a_backlog_is_reclaimed_on_the_sweep_schedule() {
     assert!(poll_true(S(10), || !later.exists()), "a minute later");
 }
 
+/// A daemon with nothing connected idles out before the first tick. With a
+/// session directory to reclaim it waits for that moment, sweeps, and only
+/// then goes; a client that connects meanwhile keeps it.
+#[cfg(unix)]
+#[test]
+fn g17_an_idle_exit_sweeps_before_it_goes() {
+    for reconnect in [false, true] {
+        let home = Home::new(if reconnect { "g17b" } else { "g17a" });
+        // A gone session with no work, last written an hour ago.
+        let dir = home.path.join("sessions/sess-g17");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let mut daemon = home.start_daemon();
+
+        home.advance("idle", 5_000);
+        home.wait_timer("sweep-grace", 1);
+        assert!(dir.exists(), "swept before the pis could reconnect");
+        assert!(daemon.try_wait().unwrap().is_none(), "exited unswept");
+
+        let pi = reconnect.then(|| {
+            let mut pi = home.connect();
+            hello_v2(&mut pi, "sess-g17-back", "/tmp");
+            pi
+        });
+        home.advance("sweep-grace", 5_000);
+        assert!(poll_true(S(10), || !dir.exists()), "not swept");
+        if pi.is_some() {
+            home.settle();
+            assert!(daemon.try_wait().unwrap().is_none(), "exited while in use");
+        } else {
+            assert!(
+                poll_true(S(10), || daemon.try_wait().unwrap().is_some()),
+                "did not exit after the sweep"
+            );
+        }
+    }
+}
+
 /// A sweep that cannot delete a finished task's files must not forget the
 /// task either: the record is the only thing that says the files still need
 /// deleting, so losing it while the files stay behind orphans them until a
