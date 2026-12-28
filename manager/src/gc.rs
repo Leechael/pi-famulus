@@ -406,7 +406,10 @@ fn owes_wake(session_dir: &Path) -> io::Result<bool> {
 }
 
 /// What one session sweep leaves for the next: each directory's [`owes_wake`]
-/// answer, with the records stamp it was read under.
+/// answer, with the records stamp it was read under. A "yes" keeps its session
+/// on its own. A "no" only counts it toward the cap: a record can stop being
+/// readable without moving the stamp, so a session is chosen for removal on a
+/// read of this sweep ([`removal_barred_now`]).
 #[derive(Default)]
 pub struct ScanCache {
     wakes: HashMap<String, (AgentsStamp, bool)>,
@@ -542,7 +545,7 @@ pub fn scan_tiered_at(
             empty_retention_ms
         };
         if now.saturating_sub(last) >= ttl {
-            let owes = has_artifacts && removal_barred(cache, &candidate, &mut unseen);
+            let owes = has_artifacts && removal_barred_now(cache, &candidate, &mut unseen);
             if !owes {
                 found.push(candidate);
             }
@@ -567,7 +570,15 @@ pub fn scan_tiered_at(
     if kept_artifacts.len() > max_retained {
         kept_artifacts.sort_by_key(|(ts, _)| *ts);
         let excess = kept_artifacts.len() - max_retained;
-        found.extend(kept_artifacts.into_iter().take(excess).map(|(_, c)| c));
+        // One that is barred after all leaves the cap exceeded until the
+        // next sweep, which counts without it.
+        found.extend(
+            kept_artifacts
+                .into_iter()
+                .take(excess)
+                .map(|(_, c)| c)
+                .filter(|c| !removal_barred_now(cache, c, &mut unseen)),
+        );
     }
     cache.wakes.retain(|sid, _| present.contains(sid));
     unseen.log(home);
@@ -582,6 +593,20 @@ fn removal_barred(cache: &mut ScanCache, session: &Candidate, unseen: &mut Unsee
         unseen.keep(&session.sid, e);
         true
     })
+}
+
+/// [`removal_barred`] for a session about to be chosen for removal, off the
+/// daemon's locks: a remembered "no" is read again. The cost is the records of
+/// the sessions a sweep chooses; the ones it keeps are not read again.
+fn removal_barred_now(cache: &mut ScanCache, session: &Candidate, unseen: &mut Unseen) -> bool {
+    if cache
+        .wakes
+        .get(&session.sid)
+        .is_some_and(|&(_, owes)| !owes)
+    {
+        cache.wakes.remove(&session.sid);
+    }
+    removal_barred(cache, session, unseen)
 }
 
 /// Youngest age at which a prompt without a record counts as orphaned: the
@@ -1034,7 +1059,10 @@ mod tests {
             let first = scan();
             let before = record_reads();
             assert_eq!(scan(), first);
-            assert_eq!(record_reads(), before, "retention {retention}");
+            // Only of the sessions chosen for removal, which these scans never
+            // carry out: one record each.
+            let chosen = first.len() as u64;
+            assert_eq!(record_reads(), before + chosen, "retention {retention}");
             assert!(!first.contains(&"owes".to_string()), "{first:?}");
         }
         fs::remove_dir_all(&h).ok();
@@ -1105,6 +1133,53 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fs::remove_dir_all(&h).ok();
+    }
+
+    /// Losing read permission does not move the directory's mtime, so the
+    /// remembered "no wake owed" still carries the stamp it was read under.
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_no_wake_does_not_remove_a_record_that_became_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // Chosen by expiry, and by the cap.
+        for (retention, max_retained) in [(0, 10), (86_400_000, 0)] {
+            let h = home(&format!("stale-no-wake-{max_retained}"));
+            agent_session(&h, "s", false);
+            let mut cache = ScanCache::default();
+            let mut scan = |retention, max_retained| {
+                let keep = HashSet::new();
+                let found = scan_tiered_at(
+                    &h,
+                    &keep,
+                    retention,
+                    retention,
+                    max_retained,
+                    10,
+                    now_ms(),
+                    &mut cache,
+                );
+                found.into_iter().map(|c| c.sid).collect::<Vec<_>>()
+            };
+            // Over the cap of one beside a newer session, which is retained
+            // with its answer remembered.
+            assert_eq!(scan(86_400_000, 10), [""; 0]);
+            agent_session(&h, "newer", false);
+            assert_eq!(scan(86_400_000, 1).len(), 1);
+            fs::remove_dir_all(h.join("sessions/newer")).unwrap();
+            assert_eq!(scan(0, 10), ["s"], "primed");
+
+            let record = h.join("sessions/s/agents/ch_a.json");
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(scan(retention, max_retained), [""; 0]);
+
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(scan(retention, max_retained), ["s"]);
+            fs::remove_dir_all(&h).ok();
+        }
     }
 
     #[test]
