@@ -178,6 +178,17 @@ describe("resuming a child that has a conversation", () => {
     expect(sent(ext)).toEqual([{ op: "prompt", text: "again", conversation: "required" }]);
   });
 
+  it("starts a held child again, on its file, when the daemon no longer knows it", async () => {
+    const ext = await start();
+    const childId = await answeredAndParked(ext);
+    ext.manager.forget(childId);
+
+    await ext.run({ action: "resume", child_id: childId, message: "again" });
+    await until(() => prompts(ext).length === 2, "the resumed prompt");
+
+    expect(ext.manager.spawns[1]).toMatchObject({ conversation: "required", sessionFile: sessionFileOf(childId) });
+    expect(sent(ext)[1]).toEqual({ op: "prompt", text: "again", conversation: "required" });
+  });
 });
 
 describe("resuming a child that never had a conversation", () => {

@@ -16,6 +16,7 @@ import type {
   Conversation,
   CreateSessionFn,
 } from "./types";
+import { ConversationGoneError, findSessionFile } from "./revival";
 
 export interface HostedSessionDeps extends PiRuntimeDeps {
   getClient: () => ManagerClient | null;
@@ -64,10 +65,9 @@ interface ActiveTurn {
   joinedRun: boolean;
 }
 
-export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
-  return async (req) => {
-    // Already listening to the running child; a spawn could start a second run.
-    if (req.session) return req.session;
+/** Start the child's process, for its first turn or again. */
+function spawnerFor(deps: HostedSessionDeps, req: ChildRunRequest) {
+  return async (conversation: Conversation, sessionFile: string | undefined) => {
     const client = deps.getClient();
     if (!client || !(await client.ensureAvailable())) {
       throw new Error("pi-famulus daemon is not connected; a subagent needs it to run pi --mode rpc.");
@@ -90,7 +90,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     const argv = [
       ...pi.argv,
       "--mode", "rpc",
-      ...(req.sessionFile ? ["--session", req.sessionFile] : ["--session-id", req.childId]),
+      ...(sessionFile ? ["--session", sessionFile] : ["--session-id", req.childId]),
       "--name", `${req.agent.name}: ${req.name}`,
       ...inherited,
       ...(alreadyLoadsUs ? [] : ["-e", deps.extensionEntry]),
@@ -117,19 +117,45 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       argv,
       cwd,
       env,
-      conversation: req.conversation ?? "required",
-      sessionFile: req.sessionFile,
+      conversation,
+      sessionFile,
     });
-    const warning = model.warning;
     await client.agentWatch(req.childId);
-    const session = new HostedRpcSession(client, req.childId, {
-      warning,
+    return {
+      client,
+      spawned,
+      warning: model.warning,
       resolvedModel: model.model ? `${model.model.provider}/${model.model.id}` : undefined,
       effectiveThinkingLevel: typeof thinking === "string" ? thinking : undefined,
+    };
+  };
+}
+
+export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
+  return async (req) => {
+    const spawn = spawnerFor(deps, req);
+    // The daemon may forget a parked child; its next prompt starts it again.
+    const respawn = async (conversation: Conversation, known: string | undefined): Promise<void> => {
+      let sessionFile: string | undefined;
+      if (conversation === "required") {
+        sessionFile = findSessionFile(deps.getHome(), req.childId, deps.getCwd(), known);
+        if (!sessionFile) throw new ConversationGoneError(req.childId);
+      }
+      await spawn(conversation, sessionFile);
+    };
+    // Already listening to the running child; a spawn could start a second run.
+    if (req.session) {
+      if (req.session instanceof HostedRpcSession) req.session.respawn = respawn;
+      return req.session;
+    }
+    const { client, spawned, ...model } = await spawn(req.conversation ?? "required", req.sessionFile);
+    const session = new HostedRpcSession(client, req.childId, {
+      ...model,
       sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : req.sessionFile,
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
     });
+    session.respawn = respawn;
     return session;
   };
 }
@@ -187,6 +213,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   /** The daemon's account of that run, when a reconnect found it over; null: unknown child. */
   private liveEnd: Record<string, unknown> | null | undefined;
   private offReconnect: (() => void) | undefined;
+  respawn?: (conversation: Conversation, sessionFile: string | undefined) => Promise<void>;
 
   constructor(
     private readonly client: ManagerClient,
@@ -231,7 +258,13 @@ class HostedRpcSession implements ChildSessionAdapter {
         "parent",
         conversation,
       );
-      const response = await send();
+      const response = await send().catch(async (err: unknown) => {
+        // Nothing arrived: the daemon dropped the record of this child.
+        const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+        if (code !== "E_NOT_FOUND" || message !== "unknown child" || !this.respawn) throw err;
+        await this.respawn(conversation, this.hostingView.sessionFile);
+        return send();
+      });
       this.acceptPrompt(turn, response);
     } catch (err) {
       this.finishTurn(turn);
