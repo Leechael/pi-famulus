@@ -2536,7 +2536,7 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
 
     let (task_id, out_path) = {
         let st = state.lock().unwrap();
-        let id = st.registry.generate_task_id(kind);
+        let id = st.registry.generate_task_id(kind, &session_id);
         let path = registry::task_output_path(&home, &session_id, &id);
         (id, path)
     };
