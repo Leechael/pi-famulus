@@ -160,6 +160,8 @@ export interface ManagerEvent {
   next_cursor?: number;
   /** Absent on legacy managers/replay fallback; [] means Rust framing is active. */
   monitor_records?: MonitorOutputRecord[];
+  /** The daemon left `monitor_records` out to fit a frame; `chunk` is whole. */
+  monitor_records_dropped?: number;
   exit_code?: number | null;
   signal?: string | null;
   duration_ms?: number;
