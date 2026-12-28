@@ -574,7 +574,7 @@ A process has a conversation when it was started on a file with content, or pi h
 
 A child has one process at a time: before starting a new one the daemon waits for the previous one to exit, ends its process group after 5 s, and refuses the start if it still does not exit. A parked process that has not exited 30 s after its stdin closed is ended too. If the daemon no longer knows a child (its control record was reclaimed), the extension starts it again and resends.
 
-What the extension sends on a resume depends on what there is: a child with a conversation gets the message alone (`required`); one that never had a conversation gets its task again with the message (`fresh`), and is refused if the whole task is no longer available; one whose conversation is gone is refused and not started; and if a place where the file could be cannot be read, that is "cannot tell", and the child is not started.
+What the extension sends on a resume depends on what there is: a child with a conversation gets the message alone (`required`); one that never had a conversation gets its task again with the message (`fresh`), and is refused if the whole task is no longer available; one whose conversation is gone is refused and not started, unless its process is still running and holds it, which gets the message alone; and if a place where the file could be cannot be read, that is "cannot tell", and the child is not started.
 
 <!-- deferred: a process that took an input, never answered and wrote no file still counts as a conversation to the daemon | impact: a resume is refused with E_SESSION_EXISTS until that process is parked | trigger: a report of a child that cannot be resumed until it parks -->
 
