@@ -262,7 +262,9 @@ pub fn pass(home: &Path, limit: usize, rename: Rename, hold: &mut Hold) -> Pass 
         );
     }
     if done.moved.is_empty() && !retry && !failed && rest.is_empty() {
-        let _ = fs::remove_file(state_path(home));
+        hold(&mut |_, _| {
+            let _ = fs::remove_file(state_path(home));
+        });
     }
     if !done.moved.is_empty() {
         crate::lifecycle::log_line(
@@ -287,6 +289,15 @@ fn copy_across(archive: &Path, id: &str, file: &Path, hold: &mut Hold) -> Outcom
     // Not `.jsonl`: neither a session to open nor one to sweep.
     let temp = archive.join(format!(".{}.copy", name.to_string_lossy()));
     let mut outcome = Outcome::Skipped { retry: true };
+    // A copy an earlier move left behind. Removing it is a removal like any
+    // other, so it takes a hold, and so does removing this one.
+    if fs::symlink_metadata(&temp).is_ok()
+        && !hold(&mut |_, _| {
+            let _ = fs::remove_file(&temp);
+        })
+    {
+        return outcome;
+    }
     match copy_aside(file, &temp) {
         Ok(copied) => {
             hold(&mut |hosted, connected| {
@@ -295,7 +306,9 @@ fn copy_across(archive: &Path, id: &str, file: &Path, hold: &mut Hold) -> Outcom
         }
         Err(e) => outcome = Outcome::Failed(e),
     }
-    let _ = fs::remove_file(&temp);
+    hold(&mut |_, _| {
+        let _ = fs::remove_file(&temp);
+    });
     outcome
 }
 
@@ -307,13 +320,12 @@ fn stamp_of(file: &Path) -> io::Result<Stamp> {
     Ok((meta.len(), meta.modified()?))
 }
 
-/// A synced private copy of `file` at `temp`.
+/// A synced private copy of `file` at `temp`, where there is no file.
 fn copy_aside(file: &Path, temp: &Path) -> io::Result<Stamp> {
     let stamp = stamp_of(file)?;
     if let Some(dir) = temp.parent() {
         fs::create_dir_all(dir)?;
     }
-    let _ = fs::remove_file(temp);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

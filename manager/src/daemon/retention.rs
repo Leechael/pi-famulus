@@ -152,21 +152,28 @@ fn run_session_migration(state: &Shared, limit: usize) {
         &home,
         limit,
         |from, to| std::fs::rename(from, to),
-        &mut |move_them| {
-            let st = state.lock().unwrap();
-            let Some(_pass) = removals_allowed(&st) else {
-                return false;
-            };
-            let connected = st
-                .sessions
-                .iter()
-                .filter(|(_, s)| s.conn_id.is_some())
-                .map(|(sid, _)| sid.clone())
-                .collect();
-            move_them(&st.hosted, &connected);
-            true
-        },
+        &mut |move_them| migration_hold(state, move_them),
     );
+}
+
+/// One step of the migration ([`session_migration::Hold`]), under the state
+/// lock and a pass.
+fn migration_hold(
+    state: &Shared,
+    step: &mut dyn FnMut(&crate::hosted::Hosted, &HashSet<String>),
+) -> bool {
+    let st = state.lock().unwrap();
+    let Some(_pass) = removals_allowed(&st) else {
+        return false;
+    };
+    let connected = st
+        .sessions
+        .iter()
+        .filter(|(_, s)| s.conn_id.is_some())
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    step(&st.hosted, &connected);
+    true
 }
 
 /// Most archived files looked at per hold of the state lock.
@@ -179,6 +186,11 @@ fn run_archive_gc(state: &Shared, retention_ms: u64, limit: usize) {
     let mut found = crate::gc::scan_archive(&home, retention_ms);
     // deferred: passing over the files that are always kept before the bound is taken | impact: in a daemon that only ever idles out, 256 expired files that stay (claimed ones) keep the ones after them from being looked at | trigger: a report of expired conversations piling up where pi only runs briefly
     found.truncate(limit);
+    remove_conversations(state, &home, &found, retention_ms);
+}
+
+/// Delete those of `found` that nothing keeps, a pass for each batch.
+fn remove_conversations(state: &Shared, home: &Path, found: &[PathBuf], retention_ms: u64) {
     let mut removed = Vec::new();
     for batch in found.chunks(ARCHIVE_BATCH) {
         let done = {
@@ -191,14 +203,14 @@ fn run_archive_gc(state: &Shared, retention_ms: u64, limit: usize) {
         match done {
             Ok(names) => removed.extend(names),
             Err(e) => {
-                lifecycle::log_line(&home, &format!("gc: child conversations kept: {e}"));
+                lifecycle::log_line(home, &format!("gc: child conversations kept: {e}"));
                 break;
             }
         }
     }
     if !removed.is_empty() {
         lifecycle::log_line(
-            &home,
+            home,
             &format!(
                 "gc: removed {} child conversation(s): {}",
                 removed.len(),
@@ -1601,6 +1613,11 @@ mod tests {
 
     /// The grace ends 30 s on, and everything goes.
     async fn goes_after_the_grace(fx: &Fixture) {
+        end_grace(fx).await;
+        everything_goes(fx);
+    }
+
+    async fn end_grace(fx: &Fixture) {
         let clock = fx.state.lock().unwrap().clock.clone();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while fx.state.lock().unwrap().hold_idle {
@@ -1611,7 +1628,6 @@ mod tests {
             clock.manual().unwrap().advance(30_000);
             tokio::task::yield_now().await;
         }
-        everything_goes(fx);
     }
 
     fn everything_goes(fx: &Fixture) {
@@ -1639,8 +1655,13 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_removed_in_the_grace_after_an_upgrade_that_closed_connections() {
         let fx = everything_removable("gate-failed");
-        // The handover file cannot be written: the upgrade fails after it has
-        // closed the connections.
+        nothing_goes_after(&fx, fail_after_disconnecting(&fx)).await;
+        goes_after_the_grace(&fx).await;
+    }
+
+    /// An upgrade whose handover file cannot be written: it fails after it has
+    /// closed the connections.
+    async fn fail_after_disconnecting(fx: &Fixture) {
         std::fs::create_dir_all(crate::handover::file_path(&fx.home)).unwrap();
         let file = std::fs::File::create(fx.home.join("fd")).unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
@@ -1649,13 +1670,9 @@ mod tests {
             to_version: "next".into(),
             trigger: "test".into(),
         };
-        nothing_goes_after(&fx, async {
-            let error = crate::handover::perform(&fx.state, fd, fd, ready).await;
-            assert!(error.starts_with("write "), "{error}");
-            assert!(!fx.state.lock().unwrap().upgrading);
-        })
-        .await;
-        goes_after_the_grace(&fx).await;
+        let error = crate::handover::perform(&fx.state, fd, fd, ready).await;
+        assert!(error.starts_with("write "), "{error}");
+        assert!(!fx.state.lock().unwrap().upgrading);
     }
 
     /// The first upgrade's timer does not end the grace of the second.
@@ -1780,5 +1797,177 @@ mod tests {
             .unwrap();
         maybe_arm_idle_timer(&fx.state);
         step_until("the idle exit", |st| st.shutdown).await;
+    }
+
+    const OLD: &str = "2026-01-01_ch_00000000.jsonl";
+    const EXPIRED: &str = "2026-01-01_ch_ffffffff.jsonl";
+
+    /// One conversation to move, one expired in the archive and a claim on a
+    /// file that is gone, on a manual clock.
+    fn conversations(tag: &str) -> Fixture {
+        let fx = with_old_files(tag, 1);
+        fx.state.lock().unwrap().clock = crate::clock::Clock::manual_for_test();
+        let archive = fx.home.join("agents/sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join(EXPIRED), "x").unwrap();
+        set_age(&archive.join(EXPIRED), 61 * 24 * HOUR);
+        let claims = serde_json::to_vec(&[fx.home.join("gone.jsonl")]).unwrap();
+        std::fs::write(fx.home.join("claimed-sessions.json"), claims).unwrap();
+        fx
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Conversations {
+        /// Where the migration takes from.
+        old: Vec<String>,
+        archive: Vec<String>,
+        claims: Vec<PathBuf>,
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn conversations_left(fx: &Fixture) -> Conversations {
+        let claims = std::fs::read(fx.home.join("claimed-sessions.json")).unwrap();
+        Conversations {
+            old: names(&fx.home.join("pi/sessions/--w--")),
+            archive: names(&fx.home.join("agents/sessions")),
+            claims: serde_json::from_slice(&claims).unwrap(),
+        }
+    }
+
+    /// A migration pass that calls `before` with the number of each hold it is
+    /// about to ask for, the first from 1.
+    fn migrate(
+        state: &Shared,
+        rename: session_migration::Rename,
+        mut before: impl FnMut(usize),
+    ) -> session_migration::Pass {
+        let home = state.lock().unwrap().home.clone();
+        let mut holds = 0;
+        session_migration::pass(&home, MIGRATION_BATCH, rename, &mut |step| {
+            holds += 1;
+            before(holds);
+            migration_hold(state, step)
+        })
+    }
+
+    fn renamed(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    /// The migration and the cleanup look before `close` shuts the gate, and
+    /// neither they nor the pruning of claims removes or moves anything after.
+    async fn conversations_stay_after(fx: &Fixture, close: impl std::future::Future<Output = ()>) {
+        let before = conversations_left(fx);
+        let expired = crate::gc::scan_archive(&fx.home, ARCHIVE_KEEP);
+        assert_eq!(expired.len(), 1);
+        let (scanned, at_scan) = std::sync::mpsc::channel();
+        let (closed, at_close) = std::sync::mpsc::channel();
+        let state = fx.state.clone();
+        let migration = std::thread::spawn(move || {
+            migrate(&state, renamed, |hold| {
+                // Its second hold is the first after the scan.
+                if hold == 2 {
+                    scanned.send(()).unwrap();
+                    at_close.recv().unwrap();
+                }
+            })
+        });
+        at_scan.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        close.await;
+
+        closed.send(()).unwrap();
+        let moved = migration.join().unwrap().moved;
+        assert!(moved.is_empty(), "moved after its scan: {moved:?}");
+        remove_conversations(&fx.state, &fx.home, &expired, ARCHIVE_KEEP);
+        assert_eq!(conversations_left(fx), before, "removed after its scan");
+        prune_claims(&fx.state.lock().unwrap());
+        assert_eq!(conversations_left(fx), before, "claims pruned");
+        run_session_migration(&fx.state, MIGRATION_BATCH);
+        assert_eq!(conversations_left(fx), before, "migration");
+        run_archive_gc(&fx.state, ARCHIVE_KEEP, usize::MAX);
+        assert_eq!(conversations_left(fx), before, "archive cleanup");
+    }
+
+    fn conversations_go(fx: &Fixture) {
+        prune_claims(&fx.state.lock().unwrap());
+        assert!(conversations_left(fx).claims.is_empty());
+        run_session_migration(&fx.state, MIGRATION_BATCH);
+        run_archive_gc(&fx.state, ARCHIVE_KEEP, usize::MAX);
+        let left = conversations_left(fx);
+        assert_eq!((left.old, left.archive), (vec![], vec![OLD.to_string()]));
+    }
+
+    #[tokio::test]
+    async fn no_conversation_is_touched_while_requests_are_paused() {
+        let fx = conversations("files-paused");
+        conversations_stay_after(&fx, crate::handover::pause(&fx.state)).await;
+        fx.state.lock().unwrap().upgrading = false;
+        conversations_go(&fx);
+    }
+
+    #[tokio::test]
+    async fn no_conversation_is_touched_in_the_grace_after_an_upgrade() {
+        let fx = conversations("files-upgraded");
+        conversations_stay_after(&fx, async { super::super::hold_for_reconnect(&fx.state) }).await;
+        end_grace(&fx).await;
+        conversations_go(&fx);
+    }
+
+    #[tokio::test]
+    async fn no_conversation_is_touched_in_the_grace_after_a_failed_upgrade() {
+        let fx = conversations("files-failed");
+        conversations_stay_after(&fx, fail_after_disconnecting(&fx)).await;
+        end_grace(&fx).await;
+        conversations_go(&fx);
+    }
+
+    /// With nothing left to move the pass forgets where to look, which is a
+    /// removal too.
+    #[test]
+    fn a_gate_closed_after_the_scan_keeps_the_migrations_state() {
+        let fx = with_old_files("move-state", 1);
+        std::fs::remove_file(fx.home.join("pi/sessions/--w--").join(OLD)).unwrap();
+
+        migrate(&fx.state, renamed, |hold| {
+            fx.state.lock().unwrap().upgrading = hold > 1;
+        });
+
+        assert!(session_migration::pending(&fx.home));
+        fx.state.lock().unwrap().upgrading = false;
+        run_session_migration(&fx.state, MIGRATION_BATCH);
+        assert!(!session_migration::pending(&fx.home));
+    }
+
+    /// Across filesystems the copy is made off the lock, and the gate may close
+    /// meanwhile. Its holds: the records, the rename, the removal of a copy
+    /// left behind, putting the copy in place, removing what is left of it.
+    #[test]
+    fn a_gate_closed_around_a_copy_keeps_the_copy_and_the_source() {
+        let across = |_: &Path, _: &Path| Err(std::io::ErrorKind::CrossesDevices.into());
+        for (closes_at, copy) in [(3, "left behind"), (4, "x")] {
+            let fx = with_old_files(&format!("copy-{closes_at}"), 1);
+            let archive = fx.home.join("agents/sessions");
+            std::fs::create_dir_all(&archive).unwrap();
+            let temp = archive.join(format!(".{OLD}.copy"));
+            std::fs::write(&temp, "left behind").unwrap();
+
+            let done = migrate(&fx.state, across, |hold| {
+                fx.state.lock().unwrap().upgrading = hold >= closes_at;
+            });
+
+            assert!(done.moved.is_empty(), "{done:?}");
+            assert_eq!(names(&archive), [format!(".{OLD}.copy")]);
+            assert_eq!(std::fs::read_to_string(&temp).unwrap(), copy);
+            assert!(fx.home.join("pi/sessions/--w--").join(OLD).exists());
+        }
     }
 }
