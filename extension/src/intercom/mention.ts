@@ -201,12 +201,25 @@ export function submittedMentionContext(text: string, rows: SessionRow[], selfId
     }
     if (names.size >= 20) break;
   }
-  const mentions = [];
+  const mentions: object[] = [];
   let remaining = 16_384;
+  const push = (entry: object): void => {
+    const length = displayText(JSON.stringify(entry)).length;
+    if (length > remaining) return;
+    remaining -= length;
+    mentions.push(entry);
+  };
   for (const [name, unquoted] of names) {
+    // A webhook id is noted as written, never matched against the directory: a
+    // bare one names an endpoint of this machine only and another machine's
+    // needs its owner written (docs/decisions/relay-plaintext-endpoints.md).
+    // The daemon judges it, so a cut list and a complete one read the same.
+    if (parseSessionId(name)?.id.startsWith("webhook/")) {
+      push({ mention: `@${name}`, id: name });
+      continue;
+    }
     const find = (address: string) => {
       const session = parseSessionId(address);
-      // A webhook is addressed by its exact id and never picked by name.
       return rows.filter((row) => row.id && row.id !== selfId &&
         (session
           ? row.id === session.id && (session.machine === undefined || row.machine_id === session.machine)
@@ -224,17 +237,10 @@ export function submittedMentionContext(text: string, rows: SessionRow[], selfId
           mention: `@${name}`,
           total: matches.length,
           // A qualified id keeps its machine: the bare id may be on several.
-          // A bare webhook id reaches only one hosted on this machine.
-          candidates: matches.slice(0, 3).map((row) => ({
-            id: session?.machine ? name : isPlaintextTarget(row) ? sessionAddress(row) : row.id,
-            name: sessionAddress(row),
-          })),
+          candidates: matches.slice(0, 3).map((row) => ({ id: session?.machine ? name : row.id, name: sessionAddress(row) })),
         }
       : { mention: `@${name}`, ...(exact ? { id: name } : { unresolved: true }) };
-    const length = displayText(JSON.stringify(entry)).length;
-    if (length > remaining) continue;
-    remaining -= length;
-    mentions.push(entry);
+    push(entry);
   }
   if (!mentions.length) return;
   const choose = truncated

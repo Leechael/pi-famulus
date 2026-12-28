@@ -124,24 +124,40 @@ describe("a target that is a session id names that session or none", () => {
     await h.emit("session_shutdown", {});
   });
 
-  it.each([false, true])("notes a mentioned webhook id (truncated list: %s)", async (truncated) => {
-    const rows = [...listed, { id: "webhook/hook", name: "hook", harness: "webhook", plaintext: true, machine_id: "desk" }];
-    const { h, send, sent, note } = await start(truncated, rows);
-    expect(await note("webhook/hook@desk")).toContain('"id":"webhook/hook@desk"');
-    // The daemon resolves a bare webhook id on this machine only.
-    expect(await note("webhook/hook")).toContain(truncated ? '"id":"webhook/hook"' : '"id":"webhook/hook@desk"');
-    // A webhook is addressed by its id, never picked by name.
+  const hook = (machine?: string) =>
+    ({ id: "webhook/hook", name: "hook", harness: "webhook", plaintext: true, ...(machine && { machine_id: machine }) });
+  const entry = (mention: string) => `[${JSON.stringify({ mention: `@${mention}`, id: mention })}]`;
+
+  // A bare webhook id names this machine's endpoint only; another machine's
+  // needs its owner written (docs/decisions/relay-plaintext-endpoints.md).
+  it.each([
+    ["only a remote one listed", [hook("elsewhere")]],
+    ["a remote one listed before a local one", [hook("elsewhere"), hook()]],
+    ["a local one listed before a remote one", [hook(), hook("elsewhere")]],
+    ["none listed", []],
+  ])("notes a bare webhook id as written, with %s", async (_case, webhooks) => {
+    for (const truncated of [false, true]) {
+      const { h, note } = await start(truncated, [...listed, ...webhooks]);
+      const text = await note("webhook/hook");
+      expect(text).toContain(entry("webhook/hook"));
+      expect(text).not.toContain("elsewhere");
+      await h.emit("session_shutdown", {});
+    }
+  });
+
+  it.each([false, true])("notes a qualified webhook id as written and never one by name (truncated list: %s)", async (truncated) => {
+    const { h, send, sent, note } = await start(truncated, [...listed, hook("desk")]);
+    expect(await note("webhook/hook@desk")).toContain(entry("webhook/hook@desk"));
     expect(await note("hook")).not.toContain('"id":"webhook');
     expect(await send("webhook/hook@desk")).toContain("Queued");
-    expect(sent()).toEqual(["webhook/hook@desk"]);
+    expect(await send("webhook/hook")).toContain("Queued");
+    expect(sent()).toEqual(["webhook/hook@desk", "webhook/hook"]);
     await h.emit("session_shutdown", {});
   });
 
-  // The daemon queues for a mesh peer it knows while the peer is offline and unlisted.
-  it("sends to an unlisted machine-qualified id the daemon accepts", async () => {
-    const { h, send, sent } = await start();
-    expect(await send("pi/away@laptop")).toContain("Queued");
-    expect(sent()).toEqual(["pi/away@laptop"]);
+  it.each([false, true])("never completes a webhook (truncated list: %s)", async (truncated) => {
+    const { h, complete } = await start(truncated, [hook("elsewhere"), hook()]);
+    expect(await complete("hook")).toEqual([]);
     await h.emit("session_shutdown", {});
   });
 
