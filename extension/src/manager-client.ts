@@ -246,6 +246,8 @@ export interface ManagerClientOptions {
   token?: string;
   /** Pi session file this process has open. */
   sessionFile?: string;
+  /** Never connect, and so never spawn a daemon or send a request (one-shot pi). */
+  disabled?: boolean;
   log?: (message: string) => void;
   clock?: Clock;
 }
@@ -409,6 +411,7 @@ export class ManagerClient {
   private readonly childId: string | undefined;
   private readonly token: string | undefined;
   private readonly sessionFile: string | undefined;
+  private readonly disabled: boolean;
   private readonly log: (message: string) => void;
   private readonly clock: Clock;
 
@@ -440,6 +443,7 @@ export class ManagerClient {
     this.childId = options.childId;
     this.token = options.token;
     this.sessionFile = options.sessionFile;
+    this.disabled = options.disabled ?? false;
     this.log = options.log ?? (() => {});
     this.clock = options.clock ?? realClock;
   }
@@ -511,6 +515,8 @@ export class ManagerClient {
    * Returns true when connected and hello completed.
    */
   async connect(): Promise<boolean> {
+    // The only way to the daemon: no socket, so no request leaves this process.
+    if (this.disabled) return false;
     if (this.state === "connected") return true;
     if (this.connecting) return this.connecting;
     this.intentionalClose = false;

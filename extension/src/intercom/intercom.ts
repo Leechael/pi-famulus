@@ -169,6 +169,8 @@ export interface IntercomDeps {
   getPeerApproval?: () => boolean;
   /** Report active session work_mode and background capability on registration. */
   getSessionPolicy?: () => { workMode: "orchestrate" | "focus"; backgroundCapable: boolean };
+  /** A one-shot session never registers: it cannot be messaged. */
+  isOneShot?: () => boolean;
 }
 
 /**
@@ -646,7 +648,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
   }
 
   async function start(ctx: ExtensionContext, quiet = false, explicit = false, revive = false) {
-    if (stopped) return;
+    if (stopped || deps.isOneShot?.()) return;
     let key: string;
     try {
       key = sessionKey(ctx);
