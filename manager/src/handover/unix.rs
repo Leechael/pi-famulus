@@ -184,6 +184,19 @@ pub fn request(state: &Shared, trigger: &str) -> bool {
     true
 }
 
+/// Stop serving requests and reading tasks, and remove and move nothing more.
+/// Waits for a removal or move under way.
+pub(crate) async fn pause(state: &Shared) {
+    let gate = {
+        let mut st = state.lock().unwrap();
+        st.upgrading = true;
+        // send_replace: `send` would drop the value when nobody listens.
+        st.park_tx.send_replace(true);
+        st.gate.clone()
+    };
+    drop(gate.write().await);
+}
+
 /// Perform a preflighted upgrade. Returns only when it did not happen (the
 /// error); on success the process image is replaced.
 pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: Ready) -> String {
@@ -203,14 +216,13 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         &format!("upgrade: {from_version} -> {to_version} ({trigger}); quiescing"),
     );
 
-    // 1. Park: no request is served and no task is read from now on.
-    {
-        let mut st = state.lock().unwrap();
-        st.upgrading = true;
-        // send_replace: `send` would drop the value when nobody listens.
-        st.park_tx.send_replace(true);
-    }
-    if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, park_all(state)).await {
+    // 1. Park: no request is served, no task read and nothing removed from now
+    //    on.
+    let quiesce = async {
+        pause(state).await;
+        park_all(state).await;
+    };
+    if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, quiesce).await {
         let msg = format!("quiesce timed out ({e}); resumed");
         resume(state);
         return fail(state, &from_version, Some(to_version), trigger, msg);
@@ -252,7 +264,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     ) {
         Ok(s) => s,
         Err(e) => {
-            resume(state);
+            resume_disconnected(state);
             return fail(state, &from_version, Some(to_version), trigger, e);
         }
     };
@@ -270,7 +282,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         .map_err(|e| e.to_string())
         .and_then(|b| write_atomic(&path, &b).map_err(|e| e.to_string()));
     if let Err(e) = written {
-        resume(state);
+        resume_disconnected(state);
         return fail(
             state,
             &from_version,
@@ -311,7 +323,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         let _ = crate::sys::set_cloexec(*fd);
     }
     let _ = std::fs::remove_file(&path);
-    resume(state);
+    resume_disconnected(state);
     fail(
         state,
         &from_version,
@@ -382,6 +394,13 @@ async fn park_all(state: &Shared) {
             let _ = w.await;
         }
     }
+}
+
+/// [`resume`] once the connections have been closed.
+fn resume_disconnected(state: &Shared) {
+    // Held for the reconnect before the pause is let go.
+    daemon::hold_for_reconnect(state);
+    resume(state);
 }
 
 /// Undo a quiesce that did not end in exec: tasks are read again, requests

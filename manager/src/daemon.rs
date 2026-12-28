@@ -184,6 +184,12 @@ pub struct DaemonState {
     /// Right after an in-place upgrade: every client is reconnecting, so the
     /// zero-connection idle shutdown must not fire yet.
     pub hold_idle: bool,
+    /// Which such grace is under way: a later one outlasts the timer of an
+    /// earlier one.
+    hold_epoch: u64,
+    /// Held shared for each removal or move (`retention::removals_allowed`);
+    /// an upgrade takes it exclusively to wait for those under way.
+    pub(crate) gate: Arc<tokio::sync::RwLock<()>>,
     #[cfg_attr(windows, allow(dead_code))]
     pub foreground: bool,
     /// Requests being served, and connection writers still flushing (an
@@ -300,6 +306,8 @@ impl DaemonState {
             park_tx: tokio::sync::watch::channel(false).0,
             upgrading: false,
             hold_idle: false,
+            hold_epoch: 0,
+            gate: Default::default(),
             foreground,
             inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             writers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -481,7 +489,6 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
     let mut st = DaemonState::new(home.clone(), registry, snap.foreground);
     st.started_at_ms = snap.started_at_ms;
     st.generation = snap.generation;
-    st.hold_idle = true;
     st.last_upgrade = Some(UpgradeInfo {
         at: now_ms(),
         ok: true,
@@ -515,6 +522,7 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
     let clock = st.clock.clone();
     clock.resume_at(snap.clock_now_ms);
     let state: Shared = Arc::new(Mutex::new(st));
+    hold_for_reconnect(&state);
     for id in &live {
         crate::handover::restart_task(&state, id);
         crate::handover::rearm_timers(&state, id);
@@ -530,19 +538,34 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
             live.len()
         ),
     );
-    // Clients reconnect within moments; the idle rule waits for them.
-    let s2 = state.clone();
+    start_agent_loops(&state);
+    serve(state, listener, lock).await
+}
+
+/// An upgrade has closed every connection, whether or not it got to exec. For
+/// [`HANDOVER_GRACE`], while clients reconnect, there is no idle exit and
+/// nothing is removed or moved.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn hold_for_reconnect(state: &Shared) {
+    let (clock, epoch) = {
+        let mut st = state.lock().unwrap();
+        st.hold_idle = true;
+        st.hold_epoch += 1;
+        (st.clock.clone(), st.hold_epoch)
+    };
+    let state = state.clone();
     tokio::spawn(async move {
         clock.sleep("handover-grace", HANDOVER_GRACE).await;
         {
-            let mut st = s2.lock().unwrap();
+            let mut st = state.lock().unwrap();
+            if st.hold_epoch != epoch {
+                return;
+            }
             st.hold_idle = false;
         }
-        drain_load_queue(&s2);
-        maybe_arm_idle_timer(&s2);
+        drain_load_queue(&state);
+        maybe_arm_idle_timer(&state);
     });
-    start_agent_loops(&state);
-    serve(state, listener, lock).await
 }
 
 /// Handover keeps permits while sessions have a chance to reconnect. Once
