@@ -800,6 +800,62 @@ fn u13_upgrade_explains_a_manager_that_predates_it() {
     assert!(out.stderr.contains("pi-famulus shutdown"), "{}", out.stderr);
 }
 
+/// `upgrade` polls until the new image answers: what it asks for must not
+/// grow with the number of sessions.
+#[test]
+fn upgrade_never_asks_for_the_session_list() {
+    let home = Home::new("u-poll");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.path.join("manager.lock"))
+        .unwrap();
+    let mut lock = fd_lock::RwLock::new(file);
+    let _held = lock.try_write().unwrap();
+    let listener = bind_private_unix(&home.sock());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut c = Conn::new(stream);
+            while let Recv::Frame(req) = c.recv(Instant::now() + s(30)) {
+                let mut reply = match req["type"].as_str() {
+                    Some("hello") => {
+                        json!({"version":"t","pid":1,"started_at":0,"protocol":7})
+                    }
+                    Some("upgrade") => json!({"from_version":"t","generation":0}),
+                    _ => {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(req.clone());
+                        // The first is from before the upgrade.
+                        let done = seen.len() > 1;
+                        json!({"version":"t","pid":1,"uptime_ms":0,"protocol":7,
+                            "sessions":[],"task_counts":{"running":0,"terminal":0},
+                            "generation": u32::from(done),
+                            "last_upgrade": done.then(|| json!({"at": u64::MAX / 2, "ok": true,
+                                "from_version":"t","to_version":"t2","trigger":"cli"}))})
+                    }
+                };
+                reply["v"] = json!(1);
+                reply["id"] = req["id"].clone();
+                reply["ok"] = json!(true);
+                c.send(&reply);
+            }
+        }
+    });
+
+    let out = upgrade(&home);
+
+    assert!(out.status.success(), "{} {}", out.stdout, out.stderr);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    for request in asked.iter() {
+        assert_eq!(request["include_sessions"], false, "{request}");
+    }
+}
+
 /// D27: `upgrade` run from a binary other than the daemon's (a fresh
 /// target/release while the daemon runs the installed copy). The daemon
 /// execs the file at its own path, so the CLI says which file that is before
