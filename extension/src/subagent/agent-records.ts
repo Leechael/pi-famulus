@@ -230,15 +230,20 @@ export function updateAgentChildTokens(
   });
 }
 
-/** The child's first output was observed. Nothing else in the record changes. */
-export function noteAgentConversation(home: string, sessionId: string, childId: string): void {
+/**
+ * The child's first output was observed. Nothing else in the record changes.
+ * False when there is no record to read it onto.
+ */
+export function noteAgentConversation(home: string, sessionId: string, childId: string): boolean {
   let record: AgentChildRecord | null;
   try {
     record = parseRecord(readFileSync(agentRecordPath(home, sessionId, childId), "utf8"));
   } catch {
-    return;
+    return false;
   }
-  if (record && record.had_turn !== true) writeAgentChildRecord(home, { ...record, had_turn: true });
+  if (!record) return false;
+  if (record.had_turn !== true) writeAgentChildRecord(home, { ...record, had_turn: true });
+  return true;
 }
 
 /**

@@ -29,8 +29,8 @@ export interface HostedSessionDeps extends PiRuntimeDeps {
    * Assumed so when absent.
    */
   hadConversation?: (childId: string) => boolean;
-  /** The child answered; called at most once per session. */
-  noteConversation?: (childId: string) => void;
+  /** The child answered. Called again on a later event until it returns true. */
+  noteConversation?: (childId: string) => boolean;
   /** This extension's entry file, passed to the child with -e. */
   extensionEntry: string;
   piCommand?: string | null;
@@ -346,7 +346,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
       launch: req.resume === undefined,
-      onConversation: () => deps.noteConversation?.(req.childId),
+      onConversation: () => deps.noteConversation?.(req.childId) ?? true,
     });
     if (req.resume?.plan) session.carryRevival(req.resume.plan);
     return session;
@@ -377,8 +377,10 @@ class HostedRpcSession implements ChildSessionAdapter {
   /** Re-creating an evicted child failed; cleared when a later attempt works. */
   private lost = false;
   private gone = false;
-  private answered = false;
-  private readonly onConversation: () => void;
+  private answerSeen = false;
+  private answerRecorded = false;
+  /** False when the answer could not be recorded, so it is tried again. */
+  private readonly onConversation: () => boolean;
   /** Counts hosting reports, so a slow reply cannot overwrite a newer one. */
   private stateReports = 0;
   private recreating: Promise<boolean> | null = null;
@@ -390,7 +392,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     private readonly client: ManagerClient,
     private readonly childId: string,
     private readonly spawn: (again: Recreation) => Promise<Record<string, unknown>>,
-    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; launch: boolean; onConversation: () => void },
+    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string; launch: boolean; onConversation: () => boolean },
   ) {
     this.onConversation = init.onConversation;
     this.unsentTask = init.launch;
@@ -715,6 +717,7 @@ class HostedRpcSession implements ChildSessionAdapter {
       args?: unknown;
       isError?: boolean;
       original_type?: string;
+      payload_truncated?: boolean;
     };
     // An older daemon replaces an oversized event, ids and all, with this.
     const unidentified = record.type === "truncated" && record.original_type === "tool_execution_end";
@@ -737,12 +740,15 @@ class HostedRpcSession implements ChildSessionAdapter {
         this.maybeFinishTurn(turn);
       }
     }
-    // Whoever drove the run, an answer is a conversation to lose.
+    // Whoever drove the run, an answer is a conversation to lose. A truncated
+    // message may have lost all of its content.
     const answer = type === "message_end" && record.message?.role === "assistant" &&
-      (record.message.content ?? []).some((part) => part.type === "toolCall" || Boolean(part.text));
-    if (!this.answered && (answer || type === "tool_execution_start")) {
-      this.answered = true;
-      this.onConversation();
+      (record.payload_truncated === true ||
+        (record.message.content ?? []).some((part) => part.type === "toolCall" || Boolean(part.text)));
+    this.answerSeen ||= answer || unidentified || type === "tool_execution_start" || type === "tool_execution_end";
+    // A failed write is retried on a later event, but not on every delta.
+    if (this.answerSeen && !this.answerRecorded && !type.endsWith("_update")) {
+      this.answerRecorded = this.onConversation();
     }
     // Content bookkeeping belongs only to work the parent is supervising: a
     // late record from a drained generation must not rewrite this turn.

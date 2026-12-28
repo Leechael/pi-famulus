@@ -1000,9 +1000,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       hadConversation: () => hadConversation(rec),
       noteConversation: () => {
         try {
-          noteAgentConversation(home, rec.session_id, childId);
+          return noteAgentConversation(home, rec.session_id, childId);
         } catch (err) {
           recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: childId, run_id: rec.run_id });
+          return false;
         }
       },
     });
@@ -1726,9 +1727,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       },
       noteConversation: (childId) => {
         try {
-          noteAgentConversation(home, sessionId, childId);
+          return noteAgentConversation(home, sessionId, childId);
         } catch (err) {
           recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { session_id: sessionId });
+          return false;
         }
       },
       extensionEntry: fileURLToPath(import.meta.url),
