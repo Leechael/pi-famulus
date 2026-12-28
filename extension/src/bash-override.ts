@@ -52,6 +52,29 @@ import {
 /** After a timeout or abort kill, how long to still read output. */
 const LOCAL_KILL_GRACE_MS = 500;
 
+/** Kills of the local commands now running. */
+const runningLocal = new Set<() => void>();
+
+/** A command in its own group misses a terminal's Ctrl-C, so pass it on. */
+function onSigint(): void {
+  for (const kill of runningLocal) kill();
+  process.off("SIGINT", onSigint);
+  // With no other listener, die of the signal as we would have without this one.
+  if (process.listenerCount("SIGINT") === 0) process.kill(process.pid, "SIGINT");
+}
+
+/** Listen for SIGINT only while a local command runs; returns the untrack. */
+function trackLocal(kill: () => void): () => void {
+  if (process.platform === "win32") return () => {};
+  // First in line, so the count above still includes one-time listeners.
+  if (runningLocal.size === 0) process.prependListener("SIGINT", onSigint);
+  runningLocal.add(kill);
+  return () => {
+    runningLocal.delete(kill);
+    if (runningLocal.size === 0) process.off("SIGINT", onSigint);
+  };
+}
+
 /** Same limits as the built-in bash tool. */
 const MAX_LINES = SHELL_MAX_LINES;
 const MAX_BYTES = SHELL_MAX_BYTES;
@@ -238,6 +261,7 @@ async function executeLocal(
         settled = true;
         if (timer !== null) clock.clearTimeout(timer);
         if (graceTimer !== null) clock.clearTimeout(graceTimer);
+        untrack();
         signal?.removeEventListener("abort", onAbort);
         resolve({ exitCode, signal: killSignal, timedOut, aborted });
       };
@@ -259,6 +283,7 @@ async function executeLocal(
         aborted = true;
         kill();
       };
+      const untrack = trackLocal(kill);
       timer =
         timeoutMs !== null
           ? clock.setTimeout(() => {
@@ -271,6 +296,7 @@ async function executeLocal(
       if (signal?.aborted) onAbort();
       collector.attach(child.stdout, child.stderr);
       child.on("error", (err) => {
+        untrack();
         if (timer !== null) clock.clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         if (!settled) {
