@@ -148,9 +148,29 @@ impl Hosted {
             .unwrap()
             .agents
             .values()
-            .filter(|a| a.residency == "warm" || a.pid != 0)
+            .filter(|a| a.is_live())
             .map(|a| a.parent_session.clone())
             .collect()
+    }
+
+    /// The ids of the children held as alive, sorted.
+    pub fn live_ids(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        let mut ids: Vec<String> = g
+            .agents
+            .values()
+            .filter(|a| a.is_live())
+            .map(|a| a.child_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pid_for_test(&self, child_id: &str, pid: u32) {
+        if let Some(a) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+            a.pid = pid;
+        }
     }
 
     /// The children with a warm residency.
@@ -1523,9 +1543,14 @@ impl Agent {
         }
     }
 
+    /// Warm, or with a process that has not exited.
+    fn is_live(&self) -> bool {
+        self.residency == "warm" || self.pid != 0
+    }
+
     /// The record may go: no process, and no user's pi holding the child.
     fn is_reclaimable(&self) -> bool {
-        self.residency != "warm" && self.pid == 0 && self.driver != "external"
+        !self.is_live() && self.driver != "external"
     }
 
     fn parent_session_claimed_externally(&self) -> bool {

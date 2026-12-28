@@ -4223,6 +4223,7 @@ fn handle_status(
     let terminal = st.registry.tasks.len() - running;
     let load = load_status_locked(&st);
     Ok(StatusOk {
+        warm_agents: Some(st.hosted.live_ids()),
         version: crate::VERSION.to_string(),
         pid: std::process::id(),
         uptime_ms: now_ms().saturating_sub(st.started_at_ms),
@@ -6205,6 +6206,39 @@ mod tests {
             frame.bytes.len(),
             serde_json::from_slice(&frame.bytes).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn status_names_the_children_held_as_alive() {
+        // Its own home: parking writes records, which a shared one would keep.
+        let home = std::env::temp_dir().join(format!("pi-famulus-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let request =
+            serde_json::json!({"v": 1, "id": "s", "type": "status", "include_sessions": false});
+        assert_eq!(
+            reply_to(&state, request.clone()).await.1["warm_agents"],
+            serde_json::json!([])
+        );
+        {
+            let st = state.lock().unwrap();
+            for id in ["ch_warm", "ch_parked", "ch_exiting"] {
+                st.hosted.insert_warm_for_test(id, "p");
+            }
+            st.hosted.park("ch_parked", "request").unwrap();
+            // Parked, its process not yet gone.
+            st.hosted.park("ch_exiting", "request").unwrap();
+            st.hosted.set_pid_for_test("ch_exiting", std::process::id());
+        }
+        assert_eq!(
+            reply_to(&state, request).await.1["warm_agents"],
+            serde_json::json!(["ch_exiting", "ch_warm"])
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
