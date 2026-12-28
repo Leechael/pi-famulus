@@ -1243,7 +1243,7 @@ impl Hosted {
             if agent.activity == "running" || agent.activity == "starting" {
                 agent.activity = "idle".into();
             }
-            agent.driver = "parent".into();
+            agent.hand_back_to_parent();
             agent.idle_since = Some(now_ms());
             agent.persist(&home);
             (agent.parent_session.clone(), agent.name.clone())
@@ -1270,9 +1270,14 @@ impl Hosted {
             if agent.driver != "user" {
                 return;
             }
-            agent.driver = "parent".into();
             let spoke = agent.user_spoke;
-            agent.user_spoke = false;
+            // `user` over a claim is input that lost a race with it.
+            if agent.claimers.is_empty() {
+                agent.hand_back_to_parent();
+            } else {
+                agent.driver = "external".into();
+                agent.user_spoke = false;
+            }
             spoke.then(|| {
                 (
                     agent.parent_session.clone(),
@@ -1313,7 +1318,7 @@ impl Hosted {
             agent.last_settle = Some("failed".into());
             agent.stderr = error.to_string();
             agent.stdin.take();
-            agent.release_dead_driver();
+            agent.hand_back_to_parent();
             // Retention counts from the failure (`spawn` cleared the stamp).
             agent.idle_since = Some(now_ms());
         }
@@ -1576,7 +1581,7 @@ impl Hosted {
                 };
                 failed = true;
             }
-            agent.release_dead_driver();
+            agent.hand_back_to_parent();
             agent.idle_since = Some(now_ms());
             for (_, tx) in agent.pending.drain() {
                 let _ = tx.send(json!({"success": false, "error": "process exited"}));
@@ -2048,9 +2053,9 @@ impl Agent {
             || matches!(self.driver.as_str(), "user" | "external")
     }
 
-    /// Its process is gone, and with it whoever was typing into it. A live
-    /// claim is on the file, not the process, and stays.
-    fn release_dead_driver(&mut self) {
+    /// Its process is gone or going, and with it whoever was typing into it.
+    /// A live claim is on the file, not the process, and stays.
+    fn hand_back_to_parent(&mut self) {
         if self.claimers.is_empty() {
             self.driver = "parent".into();
             self.user_spoke = false;

@@ -431,6 +431,55 @@ fn a_claimed_child_is_spawnable_again_once_the_claimer_is_gone() {
     );
 }
 
+/// Parking or taking over a claimed child ends its process, not the claim.
+#[test]
+fn parking_a_claimed_child_leaves_it_the_claimers() {
+    let home = Home::new("hosted-claim-park");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-parent");
+    let spawned = spawn_fake(&home, &mut parent, "ch_c1a1ed02");
+    let session = std::path::PathBuf::from(spawned["session_file"].as_str().unwrap());
+    fs::write(&session, "{}\n").unwrap();
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_c1a1ed02"}));
+    let mut claimer = open_as_parent(&home, "sess-claimer", &session);
+    let mut cli = home.connect();
+    cli.hello_cli();
+
+    for request in ["agent_park", "agent_takeover"] {
+        claimer.request_ok(json!({"type": request, "child_id": "ch_c1a1ed02"}));
+
+        let held = ("sess-claimer".to_string(), "external".to_string());
+        assert_eq!(reported(&mut cli, "ch_c1a1ed02"), held, "{request}");
+        assert_eq!(recorded_holder(&home, "ch_c1a1ed02"), held, "{request}");
+    }
+
+    drop(claimer);
+    let returned = ("sess-parent".to_string(), "parent".to_string());
+    let back = poll_until(Duration::from_secs(5), || {
+        (reported(&mut cli, "ch_c1a1ed02") == returned).then_some(())
+    });
+    assert!(back.is_some(), "{:?}", reported(&mut cli, "ch_c1a1ed02"));
+    assert_eq!(recorded_holder(&home, "ch_c1a1ed02"), returned);
+}
+
+/// The parent session and driver the daemon reports for `child_id`.
+fn reported(conn: &mut Conn, child_id: &str) -> (String, String) {
+    let reply = conn.request_ok(json!({"type": "hosted_lookup", "session_id": child_id}));
+    holder(&reply["hosted"])
+}
+
+/// The same two, as the control record on disk has them.
+fn recorded_holder(home: &Home, child_id: &str) -> (String, String) {
+    let record = fs::read(home.path.join(format!("agents/{child_id}.json"))).unwrap();
+    holder(&serde_json::from_slice(&record).unwrap())
+}
+
+fn holder(state: &Value) -> (String, String) {
+    let field = |key: &str| state[key].as_str().unwrap_or_default().to_string();
+    (field("parent_session"), field("driver"))
+}
+
 /// The archive sweep must not take the file out from under a connected pi.
 #[test]
 fn a_session_file_a_connected_pi_reported_outlives_the_archive_retention() {
