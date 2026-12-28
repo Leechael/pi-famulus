@@ -174,7 +174,11 @@ pub fn parse_line(line: &str, session: Option<&str>) -> Option<EventLine> {
     let o = raw.as_object()?;
     let ts = o.get("ts")?.as_u64()?;
     let ty = o.get("type")?.as_str()?.to_string();
-    let src = o.get("src").and_then(|s| s.as_str()).unwrap_or("?").to_string();
+    let src = o
+        .get("src")
+        .and_then(|s| s.as_str())
+        .unwrap_or("?")
+        .to_string();
     let id = o.get("id").and_then(|s| s.as_str()).map(|s| s.to_string());
     Some(EventLine {
         ts,
@@ -218,9 +222,18 @@ mod tests {
 
     #[test]
     fn line_has_common_fields_and_fits() {
-        let l = encode_line(5, "manager", "task.start", Some("sh_1"), json!({"kind":"shell"}));
+        let l = encode_line(
+            5,
+            "manager",
+            "task.start",
+            Some("sh_1"),
+            json!({"kind":"shell"}),
+        );
         let v: Value = serde_json::from_slice(&l).unwrap();
-        assert_eq!(v, json!({"ts":5,"src":"manager","type":"task.start","id":"sh_1","kind":"shell"}));
+        assert_eq!(
+            v,
+            json!({"ts":5,"src":"manager","type":"task.start","id":"sh_1","kind":"shell"})
+        );
         // type-specific fields cannot override common ones
         let l = encode_line(5, "manager", "x", None, json!({"type":"evil","ts":1}));
         let v: Value = serde_json::from_slice(&l).unwrap();
@@ -230,7 +243,13 @@ mod tests {
     #[test]
     fn oversized_fields_are_truncated_below_4k() {
         let big = "字".repeat(5000); // 15000 bytes
-        let l = encode_line(1, "manager", "task.start", Some("sh_1"), json!({"command": big, "origin": {"child_id": "c".repeat(3000)}}));
+        let l = encode_line(
+            1,
+            "manager",
+            "task.start",
+            Some("sh_1"),
+            json!({"command": big, "origin": {"child_id": "c".repeat(3000)}}),
+        );
         assert!(l.len() + 1 < MAX_LINE, "{}", l.len());
         let v: Value = serde_json::from_slice(&l).unwrap();
         assert_eq!(v["truncated"], true);
@@ -238,7 +257,10 @@ mod tests {
         assert!(v["command"].as_str().unwrap().ends_with('…'));
         // A small line is not marked truncated.
         let l = encode_line(1, "manager", "t", None, json!({"a":"b"}));
-        assert!(serde_json::from_slice::<Value>(&l).unwrap().get("truncated").is_none());
+        assert!(serde_json::from_slice::<Value>(&l)
+            .unwrap()
+            .get("truncated")
+            .is_none());
         // Pathological: many numbers, nothing to shrink -> common fields only.
         let nums: Vec<u64> = (0..2000).collect();
         let l = encode_line(1, "manager", "t", Some("i"), json!({ "n": nums }));
