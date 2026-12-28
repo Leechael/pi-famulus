@@ -76,6 +76,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       int(["subagent", "idleMinMs"], "120000", "Minimum warm idle lifetime before parking (ms). Read by the daemon.", LIVE),
       int(["subagent", "idleGraceMs"], "15000", "Grace period after the estimated prompt-cache expiry (ms). Read by the daemon.", LIVE),
       int(["subagent", "idleMaxMs"], "3600000", "Maximum warm idle lifetime (ms). Read by the daemon.", LIVE),
+      { path: ["finishedAgentRetention"], kind: "duration", default: "24h", description: "How long finished subagent records and transcripts are kept. Read by the extension.", applies: LIVE },
     ],
   },
   {
@@ -89,7 +90,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       { path: ["goneSessionRetention"], kind: "duration", default: "24h", description: "How long files of disconnected sessions are kept (30m, 24h, 7d, 0s).", applies: RESTART },
       { path: ["emptySessionRetention"], kind: "duration", default: "5m", description: "How long files of a disconnected session with no tasks or agents are kept.", applies: RESTART },
       { path: ["parkedAgentRetention"], kind: "duration", default: "24h", description: "How long an idle, parked hosted child's control record is kept.", applies: RESTART },
-      { path: ["finishedAgentRetention"], kind: "duration", default: "24h", description: "How long finished subagent records and transcripts are kept.", applies: RESTART },
       { path: ["subagentSessionRetention"], kind: "duration", default: "60d", description: "How long a hosted child's pi session file is kept after its last write.", applies: RESTART },
       { path: ["finishedTaskRetention"], kind: "duration", default: "24h", description: "How long finished task records and output are kept.", applies: RESTART },
       int(["hosted", "parentDisconnectGraceMs"], "0", "How long a crashed parent may stay gone before running hosted children are aborted (ms). 0 aborts immediately."),

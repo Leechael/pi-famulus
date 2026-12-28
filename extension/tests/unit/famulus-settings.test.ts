@@ -47,8 +47,15 @@ it("lists every retention key the daemon reads, with its default", () => {
     goneSessionRetention: ["duration", "24h"],
     emptySessionRetention: ["duration", "5m"],
     parkedAgentRetention: ["duration", "24h"],
-    finishedAgentRetention: ["duration", "24h"],
     subagentSessionRetention: ["duration", "60d"],
     finishedTaskRetention: ["duration", "24h"],
   });
+});
+
+it("shows finishedAgentRetention as the extension's, taking effect without a restart", () => {
+  const section = SETTINGS_SECTIONS.find((s) => s.specs.some((spec) => spec.path[0] === "finishedAgentRetention"))!;
+  const spec = section.specs.find((spec) => spec.path[0] === "finishedAgentRetention")!;
+  expect(section.label).not.toBe("Manager daemon");
+  expect(spec.applies ?? section.applies).toBe("applies immediately");
+  expect(spec.description).toContain("Read by the extension");
 });
