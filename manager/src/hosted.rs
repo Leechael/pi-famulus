@@ -135,6 +135,18 @@ impl Hosted {
             .unwrap_or_default()
     }
 
+    /// Parent sessions with a child process that is still alive.
+    pub fn live_parents(&self) -> HashSet<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .values()
+            .filter(|a| a.residency == "warm" || a.pid != 0)
+            .map(|a| a.parent_session.clone())
+            .collect()
+    }
+
     pub fn warm_count(&self) -> usize {
         self.inner
             .lock()

@@ -236,6 +236,9 @@ struct IntercomOp {
 
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
+
+/// Bytes the `status` session list may take of the 4 MiB frame.
+const STATUS_SESSIONS_BUDGET: usize = 2 * 1024 * 1024;
 /// Bound on remembered revoked script leases.
 const REVOKED_LEASES_MAX: usize = 2048;
 const LOAD_TICK: Duration = Duration::from_millis(500);
@@ -1923,7 +1926,17 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::ShutdownSession => {
             respond(&tx, &id, handle_shutdown_session(&state, conn_id)).await
         }
-        RequestKind::Status => respond(&tx, &id, handle_status(&state, conn_id)).await,
+        RequestKind::Status {
+            include_sessions,
+            include_disconnected,
+        } => {
+            let status = handle_status(
+                &state,
+                include_sessions.unwrap_or(true),
+                include_disconnected.unwrap_or(true),
+            );
+            respond(&tx, &id, status).await
+        }
         RequestKind::AcquireAgent { child_id, .. } => {
             let _ = child_id;
             respond(
@@ -3955,15 +3968,44 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
     })
 }
 
-fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> {
-    let messaging = messaging_status(state);
-    let st = state.lock().unwrap();
-    // Status is read-only. Extensions need it so task_list can drop ghost
-    // agents whose session is no longer connected. Shutdown stays cli-only.
-    let sessions = st
+/// Sessions that still own something running: a task, a process group left
+/// behind by one, or a hosted child.
+fn sessions_with_work(st: &DaemonState) -> HashSet<String> {
+    let mut working = st.hosted.live_parents();
+    working.extend(
+        st.registry
+            .tasks
+            .values()
+            .filter(|e| e.record.status == TaskStatus::Running || e.owns_live_group())
+            .map(|e| e.record.session_id.clone()),
+    );
+    working
+}
+
+/// The `status` session list, within [`STATUS_SESSIONS_BUDGET`]: connected
+/// sessions, then those with work, then the others, the latest seen first.
+/// The flag says whether the budget cut it.
+fn list_sessions(st: &DaemonState, include_disconnected: bool) -> (Vec<SessionInfo>, bool) {
+    let working = sessions_with_work(st);
+    let mut ordered: Vec<(u8, &String, &SessionEntry)> = st
         .sessions
         .iter()
-        .map(|(sid, s)| SessionInfo {
+        .filter_map(|(sid, s)| {
+            let rank = match (s.conn_id, working.contains(sid)) {
+                (Some(_), _) => 0,
+                (None, true) => 1,
+                (None, false) if include_disconnected => 2,
+                (None, false) => return None,
+            };
+            Some((rank, sid, s))
+        })
+        .collect();
+    ordered.sort_by_key(|(rank, sid, s)| (*rank, std::cmp::Reverse(s.last_seen), *sid));
+    let now = now_ms();
+    let mut listed = Vec::new();
+    let mut size = 0;
+    for (_, sid, s) in ordered {
+        let info = SessionInfo {
             session_id: sid.clone(),
             pi_pid: s.pi_pid,
             connected: s.conn_id.is_some(),
@@ -3972,12 +4014,40 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
             protocol: s.protocol,
             connected_at: s.connected_at,
             last_seen: if s.conn_id.is_some() {
-                now_ms()
+                now
             } else {
                 s.last_seen
             },
-        })
-        .collect();
+        };
+        size += serde_json::to_vec(&info).map_or(0, |v| v.len() + 1);
+        if size > STATUS_SESSIONS_BUDGET {
+            return (listed, true);
+        }
+        listed.push(info);
+    }
+    (listed, false)
+}
+
+fn handle_status(
+    state: &Shared,
+    include_sessions: bool,
+    include_disconnected: bool,
+) -> Result<StatusOk, ProtoError> {
+    let messaging = messaging_status(state);
+    let st = state.lock().unwrap();
+    // Status is read-only. Extensions need it so task_list can drop ghost
+    // agents whose session is no longer connected. Shutdown stays cli-only.
+    let (sessions, sessions_truncated) = if include_sessions {
+        list_sessions(&st, include_disconnected)
+    } else {
+        (Vec::new(), false)
+    };
+    let connected = st.sessions.values().filter(|s| s.conn_id.is_some()).count();
+    let session_counts = SessionCounts {
+        connected,
+        disconnected: st.sessions.len() - connected,
+        total: st.sessions.len(),
+    };
     let running = st
         .registry
         .tasks
@@ -3991,6 +4061,8 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
         pid: std::process::id(),
         uptime_ms: now_ms().saturating_sub(st.started_at_ms),
         sessions,
+        session_counts: Some(session_counts),
+        sessions_truncated,
         task_counts: TaskCounts { running, terminal },
         agent_capacity: None,
         load_scheduler: Some(load),
@@ -5931,6 +6003,118 @@ mod tests {
                 ended_clean: false,
             },
         );
+    }
+
+    fn memory_session(conn_id: Option<u64>, last_seen: u64) -> SessionEntry {
+        SessionEntry {
+            pi_pid: 1,
+            conn_id,
+            cwd: Some("/work/somewhere/in/a/project".into()),
+            extension_version: Some("9.9.9".into()),
+            protocol: Some(PROTOCOL),
+            connected_at: 1,
+            last_seen,
+            ended_clean: false,
+        }
+    }
+
+    fn running_task(st: &mut DaemonState, sid: &str, task_id: &str) {
+        let mut record = sample_shell(&st.home, task_id, 0, false);
+        record.session_id = sid.into();
+        let output = Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+        st.registry
+            .tasks
+            .insert(task_id.into(), TaskEntry::bare(record, output));
+    }
+
+    fn memory_state() -> Shared {
+        let home = std::env::temp_dir().join(format!("pi-famulus-mem-{}", std::process::id()));
+        Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home),
+            false,
+        )))
+    }
+
+    /// The reply to one request, as it is queued for the connection's writer.
+    async fn reply_to(state: &Shared, request: serde_json::Value) -> (usize, serde_json::Value) {
+        let (tx, mut rx) = mpsc::channel(8);
+        let req = parse_request(&serde_json::to_vec(&request).unwrap()).unwrap();
+        dispatch(state.clone(), 1, req, tx).await;
+        let frame = rx.recv().await.expect("a reply");
+        (
+            frame.bytes.len(),
+            serde_json::from_slice(&frame.bytes).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn status_stays_within_a_frame_with_tens_of_thousands_of_sessions() {
+        let state = memory_state();
+        {
+            let mut st = state.lock().unwrap();
+            for i in 0..40_000u64 {
+                st.sessions
+                    .insert(format!("gone-{i:05}"), memory_session(None, 1_000 + i));
+            }
+            for i in 0..3u64 {
+                st.sessions
+                    .insert(format!("live-{i}"), memory_session(Some(100 + i), 1));
+                st.sessions
+                    .insert(format!("busy-{i}"), memory_session(None, 1));
+                running_task(&mut st, &format!("busy-{i}"), &format!("sh_busy{i}"));
+            }
+        }
+
+        let (len, reply) = reply_to(
+            &state,
+            serde_json::json!({"v": PROTO_VERSION, "id": "1", "type": "status"}),
+        )
+        .await;
+
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["sessions_truncated"], true);
+        assert_eq!(
+            reply["session_counts"],
+            serde_json::json!({"connected": 3, "disconnected": 40_003, "total": 40_006})
+        );
+        let ids: Vec<&str> = reply["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["session_id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids[..3].iter().all(|id| id.starts_with("live-")),
+            "{:?}",
+            &ids[..6]
+        );
+        assert!(
+            ids[3..6].iter().all(|id| id.starts_with("busy-")),
+            "{:?}",
+            &ids[..6]
+        );
+        // Then the disconnected ones, the most recently seen first.
+        assert_eq!(ids[6..8], ["gone-39999", "gone-39998"]);
+
+        let (_, reply) = reply_to(
+            &state,
+            serde_json::json!({"v": PROTO_VERSION, "id": "2", "type": "status",
+                "include_disconnected": false}),
+        )
+        .await;
+        assert_eq!(reply["sessions"].as_array().unwrap().len(), 6);
+        assert_eq!(reply.get("sessions_truncated"), None);
+
+        let (_, reply) = reply_to(
+            &state,
+            serde_json::json!({"v": PROTO_VERSION, "id": "3", "type": "status",
+                "include_sessions": false}),
+        )
+        .await;
+        assert_eq!(reply["sessions"], serde_json::json!([]));
+        assert_eq!(reply["session_counts"]["total"], 40_006);
     }
 
     #[tokio::test(start_paused = true)]

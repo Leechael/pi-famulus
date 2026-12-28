@@ -766,7 +766,7 @@ pub async fn cmd_upgrade(home: &Path) -> Result<(), String> {
         outln!("pi-famulus is not running; the next client starts the installed binary");
         return Ok(());
     };
-    let before: StatusOk = conn.roundtrip(RequestKind::Status).await?;
+    let before: StatusOk = conn.roundtrip(RequestKind::status()).await?;
     if before.protocol < PROTOCOL_UPGRADE {
         return Err(format!(
             "the running manager (pid {}, {}, protocol {}) predates in-place upgrade, so it cannot upgrade itself. \
@@ -805,7 +805,7 @@ pub async fn cmd_upgrade(home: &Path) -> Result<(), String> {
         let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await else {
             continue;
         };
-        let Ok(st) = c.roundtrip::<StatusOk>(RequestKind::Status).await else {
+        let Ok(st) = c.roundtrip::<StatusOk>(RequestKind::status()).await else {
             continue;
         };
         if st.pid != before.pid {
@@ -1246,7 +1246,7 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     let daemon_running = match lifecycle::clean_if_no_daemon(home) {
         Ok(None) => {
             match connect_existing(home, &HelloMode::Cli).await {
-                Ok(mut c) => match c.roundtrip::<StatusOk>(RequestKind::Status).await {
+                Ok(mut c) => match c.roundtrip::<StatusOk>(RequestKind::status()).await {
                     Ok(st) => {
                         r.ok("daemon", format!("running, pid {}, hello ok", st.pid));
                         status = Some(st);

@@ -435,7 +435,14 @@ pub enum RequestKind {
         task_id: String,
     },
     ShutdownSession,
-    Status,
+    Status {
+        /// `false`: no `sessions` list, only `session_counts`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_sessions: Option<bool>,
+        /// `false`: list only connected sessions and those with work.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_disconnected: Option<bool>,
+    },
     /// Request an idempotent machine-wide agent permit.
     AcquireAgent {
         child_id: String,
@@ -814,11 +821,25 @@ pub struct TaskCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionCounts {
+    pub connected: usize,
+    pub disconnected: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusOk {
     pub version: String,
     pub pid: u32,
     pub uptime_ms: u64,
     pub sessions: Vec<SessionInfo>,
+    /// Sessions in the daemon's memory, listed or not. Missing from an older
+    /// daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_counts: Option<SessionCounts>,
+    /// `sessions` was cut to fit a frame.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sessions_truncated: bool,
     pub task_counts: TaskCounts,
     /// Machine-wide active subagent permits / configured maximum (protocol 4+).
     /// Older extensions still read this; current daemons omit it.
@@ -1200,6 +1221,16 @@ pub fn encode<T: Serialize>(v: &T) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // id / randomness helpers
 // ---------------------------------------------------------------------------
+
+impl RequestKind {
+    /// `status` with everything it lists by default.
+    pub fn status() -> Self {
+        RequestKind::Status {
+            include_sessions: None,
+            include_disconnected: None,
+        }
+    }
+}
 
 /// Fill buf from the OS CSPRNG, falling back to a time/pid mix.
 pub fn random_bytes(buf: &mut [u8]) {

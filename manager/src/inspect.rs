@@ -305,7 +305,7 @@ pub async fn snapshot(home: &Path, live: Live) -> Result<Snapshot, String> {
     };
     let (daemon, tasks) = match conn {
         Some(mut c) => {
-            let st: StatusOk = c.roundtrip(RequestKind::Status).await?;
+            let st: StatusOk = c.roundtrip(RequestKind::status()).await?;
             let tasks = client::list_tasks(&mut c, None).await?;
             (Some(st), tasks)
         }
@@ -1956,7 +1956,7 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
     let mut conn = client::connect_existing(home, &HelloMode::Cli)
         .await
         .map_err(|_| "pi-famulus is not running".to_string())?;
-    let st: StatusOk = conn.roundtrip(RequestKind::Status).await?;
+    let st: StatusOk = conn.roundtrip(RequestKind::status()).await?;
     let net: Option<NetworkStatusOk> = conn.roundtrip(RequestKind::NetworkStatus).await.ok();
     let connected: HashSet<String> = st
         .sessions
@@ -2028,11 +2028,11 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
             load.reniced_shells
         );
     }
-    outln!(
-        "sessions: {} ({} connected)",
-        st.sessions.len(),
-        st.sessions.iter().filter(|s| s.connected).count()
+    let (total, connected_total) = st.session_counts.as_ref().map_or_else(
+        || (st.sessions.len(), connected.len()),
+        |c| (c.total, c.connected),
     );
+    outln!("sessions: {total} ({connected_total} connected)");
     outln!(
         "tasks:    {} running, {} finished (shells {}/{}, agents {}/{})",
         st.task_counts.running + a_running,

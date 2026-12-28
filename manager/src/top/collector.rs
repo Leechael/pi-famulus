@@ -263,7 +263,7 @@ async fn live_daemon(
     let Ok(mut c) = client::connect_existing(home, &HelloMode::Cli).await else {
         return (None, Vec::new(), None);
     };
-    let st = c.roundtrip(RequestKind::Status).await.ok();
+    let st = c.roundtrip(RequestKind::status()).await.ok();
     let (tasks, net) = match &st {
         Some(_) => (
             client::list_tasks(&mut c, None).await.unwrap_or_default(),
