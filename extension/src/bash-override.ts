@@ -186,6 +186,7 @@ async function executeLocal(
   signal: AbortSignal | undefined,
   ctx: ExtensionContext,
   clock: Clock,
+  env: Record<string, string>,
   customShellPath?: string,
 ): Promise<AgentToolResult<FamulusBashDetails | undefined>> {
   const timeoutMs = resolveTimeoutMs(params.timeout);
@@ -216,7 +217,7 @@ async function executeLocal(
     (resolve, reject) => {
       const child = spawn(shell.shell, viaStdin ? shell.args : [...shell.args, params.command], {
         cwd: ctx.cwd,
-        env: process.env,
+        env,
         stdio: [viaStdin ? "pipe" : "ignore", "pipe", "pipe"],
         windowsHide: true,
         // Its own process group, so a timeout or abort reaches what it started.
@@ -519,7 +520,7 @@ export function createBashOverride(
       const managed = client !== null && (await client.ensureAvailable());
       if (!managed || client === null) {
         // Degraded mode: run locally like the built-in bash tool.
-        return executeLocal(input, signal, ctx, deps.clock ?? realClock, shellPath);
+        return executeLocal(input, signal, ctx, deps.clock ?? realClock, fullEnv(ctx, deps), shellPath);
       }
 
       const clock = deps.clock ?? realClock;
@@ -544,7 +545,7 @@ export function createBashOverride(
           );
         }
         // Manager request failed mid-session; degrade to local execution.
-        return executeLocal(input, signal, ctx, clock, shellPath);
+        return executeLocal(input, signal, ctx, clock, fullEnv(ctx, deps), shellPath);
       }
       const startQueued = start.queued === true || start.pid === 0;
       deps.trackTask(start.task_id, { kind: "shell", command: input.command, cwd: ctx.cwd, queued: startQueued, nice: start.nice });

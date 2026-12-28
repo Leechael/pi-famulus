@@ -213,6 +213,22 @@ describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () =
     }
   });
 
+  it("gives local bash the session variables a daemon-run command gets", async () => {
+    const pi = await startPi("print");
+    try {
+      const echo = 'echo "$PI_SESSION_ID|$PI_PROVIDER|$PI_MODEL|$PI_REASONING_LEVEL|${PI_SESSION_FILE-unset}"';
+      pi.faux.setResponses([call("bash", { command: echo }), say("done")]);
+      await pi.session.prompt("go");
+      const { provider, id } = pi.faux.getModel();
+      expect(toolResults(pi.session.messages)[0].text.trim()).toBe(
+        // An in-memory session has no file: set, and empty.
+        `${pi.session.sessionManager.getSessionId()}|${provider}|${id}|${pi.session.thinkingLevel}|`,
+      );
+    } finally {
+      await pi.stop();
+    }
+  });
+
   it("starts no daemon when none is listening", async () => {
     const pi = await startPi("print");
     try {
