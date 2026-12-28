@@ -2409,3 +2409,51 @@ fn input_is_not_sent_to_a_process_that_replaced_the_one_it_woke() {
         assert_eq!(found["hosted"]["last_text"], Value::Null, "{found}");
     }
 }
+
+/// The extension sends the field with every `agent_input`: it says nothing
+/// about an op that puts nothing into the conversation.
+#[test]
+fn only_an_op_that_adds_to_the_conversation_is_held_to_the_field() {
+    let home = Home::new("conv-ops");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let id = "ch_03000005";
+    let (reply, log) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("fresh"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let input = |conn: &mut Conn, op: &str, conversation: &str| {
+        conn.request(json!({
+            "type": "agent_input", "child_id": id, "op": op, "text": "x",
+            "source": "parent", "conversation": conversation,
+        }))
+    };
+    let reads = [
+        "get_state",
+        "get_entries",
+        "get_session_stats",
+        "get_last_assistant_text",
+        "abort",
+        "clear_queue",
+        "set_steering_mode",
+    ];
+
+    for op in reads {
+        let reply = input(&mut conn, op, "required");
+        assert_eq!(reply["ok"], json!(true), "{op}: {reply}");
+    }
+    // What is not known to add nothing is taken to add something.
+    for op in ["prompt", "prompt_steer", "prompt_follow", "follow_up"] {
+        assert_refused(&input(&mut conn, op, "required"), "E_NO_SESSION");
+    }
+
+    // A read warms a parked child as it did before, whatever the field says.
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    let reply = input(&mut conn, "get_entries", "required");
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log).len(), 2);
+    // It gave the new process nothing: the task may still follow, once.
+    let reply = input(&mut conn, "prompt", "fresh");
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let reply = input(&mut conn, "get_state", "fresh");
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+}

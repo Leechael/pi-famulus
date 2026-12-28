@@ -875,6 +875,12 @@ impl Hosted {
                 "cross-run messaging not allowed",
             ));
         }
+        // What adds nothing to the conversation assumes nothing of it.
+        let conversation = if puts_content(op) {
+            conversation
+        } else {
+            Conversation::Unsaid
+        };
         let generation = self.ensure_warm(child_id, conversation).await?;
         let assumed = (conversation != Conversation::Unsaid).then_some((generation, conversation));
         self.rpc_ready(child_id, op, text, source, since, assumed)
@@ -925,7 +931,7 @@ impl Hosted {
                     "child stdin closed",
                 ));
             }
-            agent.holds |= op.starts_with("prompt");
+            agent.holds |= puts_content(op);
             // Only once it is on its way: a claimed child has no stdin, and
             // stays `external`.
             if source == "user" {
@@ -2432,6 +2438,22 @@ async fn spawn_rpc(
         #[cfg(unix)]
         status_read,
     })
+}
+
+/// Whether the `agent_input` op `op` adds to the child's conversation. An op
+/// that is not known to add nothing is taken to add something: `rpc_line`
+/// passes it on to pi as it is.
+fn puts_content(op: &str) -> bool {
+    !matches!(
+        op,
+        "abort"
+            | "clear_queue"
+            | "get_state"
+            | "get_entries"
+            | "get_last_assistant_text"
+            | "get_session_stats"
+            | "set_steering_mode"
+    )
 }
 
 fn rpc_line(id: &str, op: &str, text: &str, since: Option<&str>) -> String {
