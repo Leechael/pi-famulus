@@ -146,8 +146,16 @@ export function isPrintModeArgv(argv: readonly string[] = process.argv): boolean
 }
 
 /**
+ * pi's one-shot modes: process the input, then exit. A one-shot process does
+ * not use the daemon at all.
+ */
+export function isOneShotMode(mode: string | undefined): boolean {
+  return mode === "print" || mode === "json";
+}
+
+/**
  * Determine whether the current host supports wake-triggered follow-up turns.
- * One-shot print mode (from runtime `mode` or load-time CLI `argv`) and explicit
+ * One-shot print/json mode (from runtime `mode` or load-time CLI `argv`) and explicit
  * opt-out disable background tools and promises.
  */
 export function detectCanContinue(
@@ -157,7 +165,7 @@ export function detectCanContinue(
 ): boolean {
   const flag = env.PI_FAMULUS_NO_CONTINUATION;
   if (flag === "1" || flag === "true") return false;
-  if (mode !== undefined) return mode !== "print";
+  if (mode !== undefined) return !isOneShotMode(mode);
   if (isPrintModeArgv(argv)) return false;
   return true;
 }

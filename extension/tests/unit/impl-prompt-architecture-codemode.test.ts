@@ -116,6 +116,18 @@ describe("session policy resolver (§1.1)", () => {
     expect(p.promptBody).toContain("await every shell call");
   });
 
+  it.each(["print", "json"])("exposes no background tools and no auto-background timer in %s mode", (mode) => {
+    const p = resolveSessionPolicy({
+      identity: "parent",
+      workMode: "orchestrate",
+      codemodeMode: "off",
+      canContinue: detectCanContinue(mode, {}, ["node", "pi"]),
+    });
+    expect(p.exposeTaskStart).toBe(false);
+    expect(p.exposeMonitor).toBe(false);
+    expect(p.autoBackgroundBash).toBe(false);
+  });
+
   it("disables background tools and wake promises without continuation (print mode)", () => {
     expect(detectCanContinue("print", {})).toBe(false);
     expect(detectCanContinue("interactive", { PI_FAMULUS_NO_CONTINUATION: "1" })).toBe(false);
