@@ -881,6 +881,41 @@ fn a_child_spawned_from_its_record_keeps_its_file_when_pi_dies_at_once() {
     assert_eq!(record["session_file"], json!(session), "{record}");
 }
 
+/// Where every pi run is shorter than the daemon's first tick, the way out
+/// is the only sweep there is.
+#[test]
+fn an_idle_exit_before_the_first_tick_sweeps_expired_session_files() {
+    let home = Home::new("hosted-idle-arch");
+    fs::write(
+        home.path.join("config.json"),
+        r#"{"subagentSessionRetention":"2s"}"#,
+    )
+    .unwrap();
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    let [claimed, unused] = ["2026_ch_01d1e000.jsonl", "2026_ch_01d1e001.jsonl"].map(|name| {
+        let file = archive.join(name);
+        fs::write(&file, "{}\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+            .unwrap();
+        file
+    });
+    let mut daemon = home.start_daemon();
+    home.wait_timer("gc", 10_000);
+    drop(open_as_parent(&home, "sess-idle", &claimed));
+
+    home.advance("idle", 5_000);
+    let exit = wait_child(&mut daemon, Duration::from_secs(10));
+
+    assert!(exit.is_some(), "no idle exit");
+    assert!(!unused.exists(), "left in the archive");
+    assert!(claimed.exists(), "a user's pi opened it");
+}
+
 /// At start no client has had time to say what it has open, so the first
 /// archive sweep is the first tick's.
 #[test]

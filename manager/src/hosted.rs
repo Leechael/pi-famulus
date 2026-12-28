@@ -248,12 +248,14 @@ impl Hosted {
     /// Remove the scanned archives that nothing uses, judged now, under the
     /// lock that Hello, spawn and migration also hold: not claimed, not open
     /// in a connected pi, not named by a record in memory and not the file of
-    /// a child in memory. They go to the trash for the caller to empty.
+    /// a child in memory. Up to `limit` of them go to the trash for the
+    /// caller to empty.
     /// `Err` (the claimed set): nothing more is removed.
     pub fn commit_archive_removals(
         &self,
         candidates: &[PathBuf],
         retention_ms: u64,
+        limit: usize,
     ) -> Result<usize, String> {
         let mut removed = 0;
         for batch in candidates.chunks(ARCHIVE_COMMIT_BATCH) {
@@ -269,6 +271,9 @@ impl Hosted {
             let trash = crate::gc::trash_dir(&g.home);
             std::fs::create_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
             for file in batch {
+                if removed == limit {
+                    return Ok(removed);
+                }
                 let real = canonical(file);
                 let in_use = claimed.contains(&real)
                     || referenced.contains(&real)

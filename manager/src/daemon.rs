@@ -22,9 +22,11 @@ const IDLE_SHUTDOWN: Duration = Duration::from_secs(5);
 /// sessions to reconnect after a crash, however long the interval is.
 const FIRST_SWEEP_MAX: Duration = Duration::from_secs(10);
 /// What the sweep before an idle shutdown does at most, so that exit is not
-/// held: session directories removed, and legacy session files migrated.
+/// held: session directories removed, legacy session files migrated, and
+/// expired session archives removed.
 const IDLE_SWEEP_MAX_SESSIONS: usize = 256;
 const IDLE_SWEEP_MAX_MIGRATIONS: usize = 64;
+const IDLE_SWEEP_MAX_ARCHIVES: usize = 256;
 /// §3.2/§3.3: SIGTERM grace before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Hygiene: a connection must complete hello within this window (it does not
@@ -1706,6 +1708,7 @@ fn spawn_session_gc(state: &Shared) {
     let sweeper = Arc::new(SessionSweeper {
         retention_ms: retention,
         empty_retention_ms: empty_retention,
+        archive_retention_ms: subagent_session_retention,
         migration: Default::default(),
         swept: Default::default(),
     });
@@ -1751,11 +1754,12 @@ fn spawn_session_gc(state: &Shared) {
     });
 }
 
-/// What session GC and migration need, for the periodic loop and for the
+/// What session GC, migration and the archive sweep need, for the periodic loop and for the
 /// sweep before an idle shutdown.
 struct SessionSweeper {
     retention_ms: u64,
     empty_retention_ms: u64,
+    archive_retention_ms: u64,
     migration: Arc<tokio::sync::Mutex<Option<crate::hosted::session_migration::Migration>>>,
     /// A session sweep has completed in this daemon lifetime.
     swept: std::sync::atomic::AtomicBool,
@@ -1783,6 +1787,52 @@ async fn sweep_before_idle_exit(state: Shared) {
         IDLE_SWEEP_MAX_MIGRATIONS,
     )
     .await;
+    let (home, hosted, hold_idle) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), st.hosted.clone(), st.hold_idle)
+    };
+    // Not during the post-upgrade grace, as on a tick.
+    if hold_idle {
+        return;
+    }
+    let retention_ms = sweeper.archive_retention_ms;
+    let removed = tokio::task::spawn_blocking(move || {
+        let removed = sweep_session_archive(&home, &hosted, retention_ms, IDLE_SWEEP_MAX_ARCHIVES);
+        crate::gc::empty_trash(&home);
+        removed
+    })
+    .await
+    .unwrap_or_default();
+    log_removed_archives(&state.lock().unwrap().home.clone(), removed);
+}
+
+/// Move up to `limit` expired subagent session archives that nothing uses to
+/// the trash. Returns how many.
+fn sweep_session_archive(
+    home: &std::path::Path,
+    hosted: &crate::hosted::Hosted,
+    retention_ms: u64,
+    limit: usize,
+) -> usize {
+    let cold = crate::gc::scan_subagent_sessions(home, retention_ms);
+    hosted
+        .commit_archive_removals(&cold, retention_ms, limit)
+        .unwrap_or_else(|e| {
+            lifecycle::log_line(
+                home,
+                &format!("gc: session archives kept: claimed sessions: {e}"),
+            );
+            0
+        })
+}
+
+fn log_removed_archives(home: &std::path::Path, removed: usize) {
+    if removed > 0 {
+        lifecycle::log_line(
+            home,
+            &format!("gc: removed {removed} expired subagent session archive(s)"),
+        );
+    }
 }
 
 /// What task GC needs of a task it retires. Not the record: up to 2,000 of
@@ -2136,21 +2186,11 @@ async fn run_agent_gc(
         ids.dedup();
         // Not during the post-upgrade grace: the pis that have these
         // files open have not said so yet.
-        let archive_retention = subagent_session_retention_ms.filter(|_| !hold_idle);
-        let cold = archive_retention
-            .map(|ms| crate::gc::scan_subagent_sessions(&home_sweep, ms))
-            .unwrap_or_default();
-        let cold_sessions =
-            match hosted.commit_archive_removals(&cold, archive_retention.unwrap_or_default()) {
-                Ok(removed) => removed,
-                Err(e) => {
-                    lifecycle::log_line(
-                        &home_sweep,
-                        &format!("gc: session archives kept: claimed sessions: {e}"),
-                    );
-                    0
-                }
-            };
+        let cold_sessions = subagent_session_retention_ms
+            .filter(|_| !hold_idle)
+            .map_or(0, |ms| {
+                sweep_session_archive(&home_sweep, &hosted, ms, usize::MAX)
+            });
         crate::gc::empty_trash(&home_sweep);
         (ids, cold_sessions)
     })
@@ -2166,12 +2206,7 @@ async fn run_agent_gc(
             ),
         );
     }
-    if removed_cold_sessions > 0 {
-        lifecycle::log_line(
-            &home,
-            &format!("gc: removed {removed_cold_sessions} expired subagent session archive(s)"),
-        );
-    }
+    log_removed_archives(&home, removed_cold_sessions);
 }
 
 fn release_settled_sibling_permit(st: &mut DaemonState, notice: &crate::hosted::Notice) {
@@ -6974,6 +7009,7 @@ mod tests {
         let sweeper = Arc::new(SessionSweeper {
             retention_ms: 86_400_000,
             empty_retention_ms: 86_400_000,
+            archive_retention_ms: 86_400_000,
             migration: Default::default(),
             swept: Default::default(),
         });
@@ -7009,6 +7045,52 @@ mod tests {
             st.idle_timer.as_ref().is_none_or(|t| t.is_finished())
         })
         .await;
+    }
+
+    /// A daemon over `files` archived session files an hour old, about to
+    /// sweep on its way out, keeping them for a second.
+    fn idle_archive(tag: &str, files: usize) -> (PathBuf, Shared) {
+        let home = gc_home(tag);
+        for n in 0..files {
+            archived_session(&home, &format!("2026_ch_{n:08x}.jsonl"));
+        }
+        let state = daemon_over(&home);
+        state.lock().unwrap().sweeper = Some(Arc::new(SessionSweeper {
+            retention_ms: 86_400_000,
+            empty_retention_ms: 86_400_000,
+            archive_retention_ms: 1_000,
+            migration: Default::default(),
+            swept: Default::default(),
+        }));
+        (home, state)
+    }
+
+    fn archive_count(home: &std::path::Path) -> usize {
+        std::fs::read_dir(home.join("agents/sessions"))
+            .unwrap()
+            .count()
+    }
+
+    /// The pis that have these files open have not said so yet.
+    #[tokio::test]
+    async fn an_idle_exit_in_the_upgrade_grace_keeps_every_session_file() {
+        let (home, state) = idle_archive("idle-grace", 1);
+        state.lock().unwrap().hold_idle = true;
+
+        sweep_before_idle_exit(state.clone()).await;
+
+        assert_eq!(archive_count(&home), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn an_idle_exit_removes_a_bounded_number_of_session_files() {
+        let (home, state) = idle_archive("idle-bound", IDLE_SWEEP_MAX_ARCHIVES + 1);
+
+        sweep_before_idle_exit(state.clone()).await;
+
+        assert_eq!(archive_count(&home), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
@@ -7559,7 +7641,10 @@ mod tests {
         hosted.insert_warm_for_test("ch_0000000a", "s1");
         set_age(&written, 0);
 
-        assert_eq!(hosted.commit_archive_removals(&found, 1_000), Ok(1));
+        assert_eq!(
+            hosted.commit_archive_removals(&found, 1_000, usize::MAX),
+            Ok(1)
+        );
         assert!(opened.exists() && resumed.exists() && written.exists());
         assert!(!idle.exists());
         let _ = std::fs::remove_dir_all(&home);
