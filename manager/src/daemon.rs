@@ -248,9 +248,6 @@ const USAGE_MAX_DEPTH: usize = 8;
 /// Longest identifier or path a cut event carries.
 const EVENT_ID_MAX_BYTES: usize = 4 << 10;
 
-/// Longest error message a reply carries.
-const ERROR_MESSAGE_MAX_BYTES: usize = 64 * 1024;
-
 /// Disconnected sessions without work kept in memory.
 const DISCONNECTED_SESSIONS_MEM_MAX: usize = 512;
 /// Bound on remembered revoked script leases.
@@ -2370,22 +2367,37 @@ fn encode_ok<T: Serialize>(id: &str, body: &T) -> OutFrame {
         body,
     });
     if bytes.len() > MAX_FRAME_SIZE as usize {
-        return encode_error(id, E_INTERNAL, "response exceeds the 4 MiB frame limit");
+        return oversized_reply(id);
     }
     OutFrame::plain(Arc::new(bytes))
 }
 
-/// Every error reply is built here. A message can quote the request, so it is
-/// cut to a size that fits.
+/// Every error reply is built here. A message can quote the request, so this
+/// one too can be too large for a frame.
 fn encode_error(id: &str, code: &str, message: &str) -> OutFrame {
-    OutFrame::plain(Arc::new(encode(&Response {
+    let bytes = error_bytes(id, code, message);
+    if bytes.len() > MAX_FRAME_SIZE as usize {
+        return oversized_reply(id);
+    }
+    OutFrame::plain(Arc::new(bytes))
+}
+
+/// What replaces a reply that does not fit. Only the id is the request's: one
+/// near the frame size leaves no room for any answer, and the writer drops it.
+fn oversized_reply(id: &str) -> OutFrame {
+    let message = "response exceeds the 4 MiB frame limit";
+    OutFrame::plain(Arc::new(error_bytes(id, E_INTERNAL, message)))
+}
+
+fn error_bytes(id: &str, code: &str, message: &str) -> Vec<u8> {
+    encode(&Response {
         v: PROTO_VERSION,
         id: id.to_string(),
         ok: false,
         body: ErrorBody {
-            error: ProtoError::new(code, truncate_utf8_bytes(message, ERROR_MESSAGE_MAX_BYTES)),
+            error: ProtoError::new(code, message),
         },
-    })))
+    })
 }
 
 fn encode_event(kind: &EventKind) -> OutFrame {
@@ -6564,11 +6576,7 @@ mod tests {
         let ids: Vec<&str> = read.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["1", "2", "3"]);
         assert_eq!(read[0]["error"]["code"], E_INTERNAL);
-        assert_eq!(read[1]["error"]["code"], E_BAD_REQUEST);
-        assert!(read[1]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("unknown session xxx"));
+        assert_eq!(read[1]["error"]["code"], E_INTERNAL);
         assert_eq!(read[2]["ok"], true);
     }
 
