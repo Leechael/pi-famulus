@@ -147,6 +147,25 @@ impl Hosted {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_warm_for_test(&self, child_id: &str, parent: &str) {
+        let mut agent = Agent::new(
+            child_id,
+            parent,
+            "run",
+            "name",
+            "token",
+            Vec::new(),
+            ".".into(),
+        );
+        agent.residency = "warm".into();
+        self.inner
+            .lock()
+            .unwrap()
+            .agents
+            .insert(child_id.into(), agent);
+    }
+
     pub fn warm_count(&self) -> usize {
         self.inner
             .lock()

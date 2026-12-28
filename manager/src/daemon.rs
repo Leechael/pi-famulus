@@ -239,6 +239,9 @@ const START_KEYS_MAX: usize = 512;
 
 /// Bytes the `status` session list may take of the 4 MiB frame.
 const STATUS_SESSIONS_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Disconnected sessions without work kept in memory.
+const DISCONNECTED_SESSIONS_MEM_MAX: usize = 512;
 /// Bound on remembered revoked script leases.
 const REVOKED_LEASES_MAX: usize = 2048;
 const LOAD_TICK: Duration = Duration::from_millis(500);
@@ -1436,6 +1439,11 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         for t in st.registry.tasks.values_mut() {
             t.watchers.remove(&conn_id);
         }
+        // Not for a rebind, which registers the session again, nor for an
+        // upgrade, which closes everyone and hands the sessions over.
+        if why == "closed" {
+            prune_sessions(st);
+        }
         st.load_notify.notify_one();
     }
 }
@@ -1659,6 +1667,7 @@ fn remove_file_if_present(path: &std::path::Path) -> bool {
 
 fn run_session_gc(state: &Shared, retention_ms: u64) {
     let mut st = state.lock().unwrap();
+    prune_sessions(&mut st);
     // Never sweep a session that is connected or still owns live processes.
     let mut keep: HashSet<String> = st
         .sessions
@@ -3982,6 +3991,28 @@ fn sessions_with_work(st: &DaemonState) -> HashSet<String> {
     working
 }
 
+/// Keep at most [`DISCONNECTED_SESSIONS_MEM_MAX`] disconnected sessions
+/// without work, dropping the longest unseen. Only memory: their files stay,
+/// and a session that reconnects is registered again.
+fn prune_sessions(st: &mut DaemonState) {
+    let disconnected = st.sessions.values().filter(|s| s.conn_id.is_none()).count();
+    if disconnected <= DISCONNECTED_SESSIONS_MEM_MAX {
+        return;
+    }
+    let working = sessions_with_work(st);
+    let mut idle: Vec<(u64, String)> = st
+        .sessions
+        .iter()
+        .filter(|(sid, s)| s.conn_id.is_none() && !working.contains(*sid))
+        .map(|(sid, s)| (s.last_seen, sid.clone()))
+        .collect();
+    let excess = idle.len().saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
+    idle.sort_unstable();
+    for (_, sid) in idle.into_iter().take(excess) {
+        st.sessions.remove(&sid);
+    }
+}
+
 /// The `status` session list, within [`STATUS_SESSIONS_BUDGET`]: connected
 /// sessions, then those with work, then the others, the latest seen first.
 /// The flag says whether the budget cut it.
@@ -6115,6 +6146,92 @@ mod tests {
         .await;
         assert_eq!(reply["sessions"], serde_json::json!([]));
         assert_eq!(reply["session_counts"]["total"], 40_006);
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_disconnected_sessions_without_work_stay_in_memory() {
+        let state = memory_state();
+        let (tx, _rx) = mpsc::channel(8);
+        let die = Arc::new(Notify::new());
+        let written: Written = Arc::new(Mutex::new(HashMap::new()));
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let connect = |sid: String| {
+            register_conn(
+                &state,
+                &tx,
+                &die,
+                &written,
+                &writer,
+                ClientKind::Extension,
+                Some(sid),
+                Some(1),
+                HelloInfo {
+                    cwd: None,
+                    extension_version: None,
+                    protocol: Some(PROTOCOL),
+                    role: ConnRole::Parent,
+                    child_id: None,
+                    token: None,
+                    session_file: None,
+                    pi_version: None,
+                },
+            )
+            .unwrap()
+        };
+        let disconnect = |conn: u64| remove_conn(&mut state.lock().unwrap(), conn, "closed");
+
+        // The three that must outlive every other are also the oldest.
+        let live = connect("live".into());
+        disconnect(connect("busy".into()));
+        disconnect(connect("parent".into()));
+        {
+            let mut st = state.lock().unwrap();
+            running_task(&mut st, "busy", "sh_busy");
+            st.hosted.insert_warm_for_test("ch_warm", "parent");
+            for sid in ["live", "busy", "parent"] {
+                st.sessions.get_mut(sid).unwrap().last_seen = 0;
+            }
+        }
+        let cap = DISCONNECTED_SESSIONS_MEM_MAX;
+        for i in 0..cap + 20 {
+            let sid = format!("s{i:04}");
+            disconnect(connect(sid.clone()));
+            state
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(&sid)
+                .unwrap()
+                .last_seen = 10 + i as u64;
+        }
+        disconnect(connect("last".into()));
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.sessions["live"].conn_id, Some(live));
+        for sid in ["busy", "parent", "last"] {
+            assert!(st.sessions.contains_key(sid), "{sid} was dropped");
+        }
+        // cap without work, plus one connected and two with work.
+        assert_eq!(st.sessions.len(), cap + 3);
+        assert!(!st.sessions.contains_key("s0020"));
+        assert!(st.sessions.contains_key("s0021"));
+    }
+
+    #[tokio::test]
+    async fn a_session_sweep_starts_by_pruning_memory() {
+        let state = memory_state();
+        let cap = DISCONNECTED_SESSIONS_MEM_MAX;
+        {
+            let mut st = state.lock().unwrap();
+            for i in 0..cap + 10 {
+                st.sessions
+                    .insert(format!("s{i:04}"), memory_session(None, i as u64));
+            }
+        }
+        run_session_gc(&state, u64::MAX);
+        let st = state.lock().unwrap();
+        assert_eq!(st.sessions.len(), cap);
+        assert!(!st.sessions.contains_key("s0009"));
     }
 
     #[tokio::test(start_paused = true)]
