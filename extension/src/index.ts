@@ -470,13 +470,17 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         await handle.interrupt().catch(() => {});
         if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return [];
       } else {
-        writeAgentChildRecord(home, {
-          ...rec,
-          status: "interrupted",
-          ended_at: rec.ended_at ?? clock.now(),
-          end_reason: "interrupted",
-          error: rec.error ?? "parent session ended",
-        });
+        try {
+          writeAgentChildRecord(home, {
+            ...rec,
+            status: "interrupted",
+            ended_at: rec.ended_at ?? clock.now(),
+            end_reason: "interrupted",
+            error: rec.error ?? "parent session ended",
+          });
+        } catch (err) {
+          recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });
+        }
       }
       lost.push(rec);
     }
@@ -724,24 +728,35 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       error,
       { ...extra, ...(sid ? { session_id: sid } : {}) },
     );
+    // Called from catch blocks: what cannot be written must not end the work
+    // that reported it. The event log above already has the warning.
+    const persist = (write: () => void): void => {
+      try {
+        write();
+      } catch (err) {
+        logEvent("warn.unrecorded", { code, error: err instanceof Error ? err.message : String(err) });
+      }
+    };
     if (sid) {
-      writeSessionHealth(home, sid, {
+      persist(() => writeSessionHealth(home, sid, {
         reconcile_code: rec.code,
         reconcile_error: rec.message,
         reconcile_at: rec.at,
-      });
+      }));
     }
     const childId = typeof extra.child_id === "string" ? extra.child_id : undefined;
     if (childId) {
       workIndex.patch(childId, { reconcileError: rec.message, reconcileCode: rec.code });
-      const existing = findAgentChildRecord(home, childId, sid);
-      if (existing) {
-        writeAgentChildRecord(home, {
-          ...existing,
-          reconcile_error: rec.message,
-          reconcile_code: rec.code,
-        });
-      }
+      persist(() => {
+        const existing = findAgentChildRecord(home, childId, sid);
+        if (existing) {
+          writeAgentChildRecord(home, {
+            ...existing,
+            reconcile_error: rec.message,
+            reconcile_code: rec.code,
+          });
+        }
+      });
     }
     return rec;
   };
@@ -1095,6 +1110,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     createSubagentTool({
       getRegistry: () => subagentRegistry,
       getNotifyCenter: () => notifyCenter,
+      // deferred: these loops stop at the first record that cannot be written, here and in onWakeUndelivered | impact: if the wake also fails to land, a later sibling has no wake_due and a restart does not replay it | trigger: a report of a lost completion on a session with write errors
       onTerminalWake: (run) => {
         const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? "";
         for (const child of run.children) {
@@ -1218,7 +1234,14 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           const found = await lookupRecordedChild(manager, rec);
           if (replaced()) return;
           // Output produced while no parent was watching.
-          if (found?.last_text) noteAgentConversation(home, rec.session_id, rec.child_id);
+          if (found?.last_text) {
+            try {
+              noteAgentConversation(home, rec.session_id, rec.child_id);
+            } catch (err) {
+              // The child is adopted all the same.
+              warnRecovery(rec, err);
+            }
+          }
           const activity = typeof found?.activity === "string" ? found.activity : "";
           if (found && (activity === "running" || activity === "starting")) {
             try {
@@ -1257,7 +1280,11 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       try {
         // Written ahead of the report, which may wait for a live sibling.
         for (const rec of ended.values()) {
-          writeAgentChildRecord(home, { ...rec, wake_due: true });
+          try {
+            writeAgentChildRecord(home, { ...rec, wake_due: true });
+          } catch (err) {
+            warnRecovery(rec, err);
+          }
           markReplayed(rec);
         }
         // Every child is registered before any is attached, so that one
@@ -1306,8 +1333,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             warnRecovery(rec, err);
             // The registry has settled it; the parent is still owed the news.
             // deferred: a child the daemon still runs is not aborted here | impact: it is shown interrupted while its process may finish a turn nobody is told about | trigger: a report of an interrupted child that kept working
-            const stored = findAgentChildRecord(home, rec.child_id, rec.session_id) ?? rec;
-            writeAgentChildRecord(home, { ...stored, status: "interrupted", wake_due: true });
+            try {
+              const stored = findAgentChildRecord(home, rec.child_id, rec.session_id) ?? rec;
+              writeAgentChildRecord(home, { ...stored, status: "interrupted", wake_due: true });
+            } catch (writeError) {
+              warnRecovery(rec, writeError);
+            }
             markReplayed(rec);
           }
           if (replaced()) return;
@@ -1946,7 +1977,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           rec.tool_calls = c.restored.toolCalls;
         }
         // `run` is in this registry: launched, adopted or recovered here.
-        writeAgentChildRecord(home, rec, { owned: true });
+        try {
+          writeAgentChildRecord(home, rec, { owned: true });
+        } catch (err) {
+          // The children after this one are still to be written.
+          logEvent("agent.record-unwritten", { child_id: c.childId, error: err instanceof Error ? err.message : String(err) });
+        }
         workIndex.upsert({
           id: c.childId,
           kind: "agent",

@@ -505,13 +505,19 @@ export class SubagentRegistry implements RunRegistry {
       const failed = child.handle as DisposableChildHandle | undefined;
       child.handle = undefined;
       await failed?.dispose?.();
-      this.noteAttachFailure(child, error);
-      this.settleChild(child.childId, {
-        status: "interrupted",
-        text: child.prior?.resultText ?? "",
-        error: `could not reattach: ${error instanceof Error ? error.message : String(error)}`,
-        durationMs: Math.max(0, this.now() - child.startedAt),
-      });
+      // Marked and settled in one report: announced on its own, the mark would
+      // be recorded on a child still shown as running.
+      if (child.status === "running") {
+        if (error instanceof ConversationGoneError) child.conversationGone = true;
+        this.settleChild(child.childId, {
+          status: "interrupted",
+          text: child.prior?.resultText ?? "",
+          error: `could not reattach: ${error instanceof Error ? error.message : String(error)}`,
+          durationMs: Math.max(0, this.now() - child.startedAt),
+        });
+      } else {
+        this.noteAttachFailure(child, error);
+      }
       throw error;
     }
     if (!this.children.has(child.childId)) return handle;
