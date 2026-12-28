@@ -204,12 +204,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     );
 
     // 1. Park: no request is served and no task is read from now on.
-    {
-        let mut st = state.lock().unwrap();
-        st.upgrading = true;
-        // send_replace: `send` would drop the value when nobody listens.
-        st.park_tx.send_replace(true);
-    }
+    park_requests(state);
     if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, park_all(state)).await {
         let msg = format!("quiesce timed out ({e}); resumed");
         resume(state);
@@ -321,6 +316,19 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     )
 }
 
+/// Start a quiesce: parks requests and task pumps, and stops a pending idle
+/// shutdown. The idle sweep the timer may be waiting for is its own task and
+/// runs on, as the periodic sweep does.
+pub(crate) fn park_requests(state: &Shared) {
+    let mut st = state.lock().unwrap();
+    st.upgrading = true;
+    if let Some(timer) = st.idle_timer.take() {
+        timer.abort();
+    }
+    // send_replace: `send` would drop the value when nobody listens.
+    st.park_tx.send_replace(true);
+}
+
 fn fail(state: &Shared, from: &str, to: Option<String>, trigger: &str, error: String) -> String {
     let mut st = state.lock().unwrap();
     crate::lifecycle::log_line(&st.home, &format!("upgrade failed ({trigger}): {error}"));
@@ -386,7 +394,7 @@ async fn park_all(state: &Shared) {
 
 /// Undo a quiesce that did not end in exec: tasks are read again, requests
 /// served again.
-fn resume(state: &Shared) {
+pub(crate) fn resume(state: &Shared) {
     let ids: Vec<String> = {
         let mut st = state.lock().unwrap();
         st.park_tx.send_replace(false);

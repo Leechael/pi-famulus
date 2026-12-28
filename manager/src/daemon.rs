@@ -2233,41 +2233,47 @@ fn start_agent_loops(state: &Shared) {
                 st.home.clone()
             };
             crate::lifecycle::rotate_home_logs(&home);
+            // Not every way a child stops being warm closes a connection.
+            maybe_arm_idle_timer(&state);
         }
     });
 }
 
-/// §3.2: arm the 5s idle timer when the last parent/cli connection went away
-/// and no hosted subagent is still warm.
-pub fn maybe_arm_idle_timer(state: &Shared) {
-    let mut st = state.lock().unwrap();
+/// Whether something keeps the daemon from shutting down for idleness.
+fn idle_exit_blocked(st: &DaemonState) -> bool {
     let session_conn = st.conns.values().any(|c| c.role != ConnRole::Child);
     let warm = st.hosted.warm_count() > 0;
-    if st.shutdown
-        || st.upgrading
-        || st.hold_idle
-        || session_conn
-        || warm
-        || st.idle_timer.is_some()
-    {
+    st.shutdown || st.upgrading || st.hold_idle || session_conn || warm
+}
+
+/// §3.2: arm the 5s idle timer when the last parent/cli connection went away
+/// and no hosted subagent is still warm.
+///
+/// The timer decides only while it is still the one in `idle_timer`: a hello
+/// or an upgrade takes it out. Whatever it decides, it leaves the slot empty,
+/// so a later idle period can arm again.
+pub fn maybe_arm_idle_timer(state: &Shared) {
+    let mut st = state.lock().unwrap();
+    if idle_exit_blocked(&st) || st.idle_timer.is_some() {
         return;
     }
     let state2 = state.clone();
     let clock = st.clock.clone();
     st.idle_timer = Some(tokio::spawn(async move {
         clock.sleep("idle", IDLE_SHUTDOWN).await;
-        // Its own task: a new connection aborts this timer, not the sweep.
+        // Its own task: an abort of this timer does not cut the sweep short.
         let _ = tokio::spawn(sweep_before_idle_exit(state2.clone())).await;
         let fired = {
             let mut st = state2.lock().unwrap();
-            let session_conn = st.conns.values().any(|c| c.role != ConnRole::Child);
-            let warm = st.hosted.warm_count() > 0;
-            if !session_conn && !warm && !st.shutdown {
-                st.shutdown = true;
-                Some((st.home.clone(), st.shutdown_notify.clone()))
-            } else {
-                None
+            if st.idle_timer.as_ref().map(|t| t.id()) != Some(tokio::task::id()) {
+                return;
             }
+            st.idle_timer = None;
+            // Asked again: the sweep takes time.
+            (!idle_exit_blocked(&st)).then(|| {
+                st.shutdown = true;
+                (st.home.clone(), st.shutdown_notify.clone())
+            })
         };
         if let Some((home, notify)) = fired {
             lifecycle::log_line(&home, "no active connections for 5s; graceful shutdown");
@@ -6932,6 +6938,113 @@ mod tests {
             Registry::new(home.to_path_buf()),
             false,
         )))
+    }
+
+    /// Yield until `ready`, for what another task is about to do.
+    async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// An idle daemon on a manual clock whose idle timer has fired and whose
+    /// sweep on the way out is held until the returned guard is dropped.
+    async fn idle_sweep_held(
+        home: &std::path::Path,
+    ) -> (
+        Shared,
+        tokio::sync::OwnedMutexGuard<Option<crate::hosted::session_migration::Migration>>,
+    ) {
+        let state = daemon_over(home);
+        let sweeper = Arc::new(SessionSweeper {
+            retention_ms: 86_400_000,
+            empty_retention_ms: 86_400_000,
+            migration: Default::default(),
+            swept: Default::default(),
+        });
+        let held = sweeper.migration.clone().lock_owned().await;
+        {
+            let mut st = state.lock().unwrap();
+            st.clock = crate::clock::Clock::manual_for_test();
+            st.sweeper = Some(sweeper.clone());
+        }
+        maybe_arm_idle_timer(&state);
+        step_idle(&state).await;
+        until("the session sweep", || {
+            sweeper.swept.load(std::sync::atomic::Ordering::Acquire)
+        })
+        .await;
+        (state, held)
+    }
+
+    /// Run the armed idle timer's grace out.
+    async fn step_idle(state: &Shared) {
+        let clock = state.lock().unwrap().clock.clone();
+        let manual = clock.manual().unwrap();
+        until("an idle timer", || {
+            manual.status().pending.iter().any(|t| t.label == "idle")
+        })
+        .await;
+        manual.advance(IDLE_SHUTDOWN.as_millis() as u64);
+    }
+
+    async fn idle_timer_done(state: &Shared) {
+        until("the idle timer's decision", || {
+            let st = state.lock().unwrap();
+            st.idle_timer.as_ref().is_none_or(|t| t.is_finished())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_during_the_idle_sweep_is_not_shut_down() {
+        let home = gc_home("idle-upgrade");
+        let (state, held) = idle_sweep_held(&home).await;
+        state.lock().unwrap().upgrading = true;
+        drop(held);
+        idle_timer_done(&state).await;
+        assert!(!state.lock().unwrap().shutdown);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The quiesce of a real upgrade, and its undoing when the exec fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upgrade_quiesce_stops_the_idle_timer_and_its_resume_rearms_it() {
+        let home = gc_home("idle-quiesce");
+        let (state, held) = idle_sweep_held(&home).await;
+        crate::handover::park_requests(&state);
+        assert!(state.lock().unwrap().idle_timer.is_none());
+        drop(held);
+        // The next idle period, after the upgrade did not happen.
+        crate::handover::resume(&state);
+        assert!(!state.lock().unwrap().shutdown);
+        step_idle(&state).await;
+        until("the idle exit", || state.lock().unwrap().shutdown).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A child that became warm with no connection to show for it, then parked.
+    #[tokio::test]
+    async fn activity_during_the_idle_sweep_leaves_a_later_idle_period_to_exit() {
+        let home = gc_home("idle-again");
+        let (state, held) = idle_sweep_held(&home).await;
+        start_agent_loops(&state);
+        state.lock().unwrap().hosted.set_warm("ch_0000000a", true);
+        drop(held);
+        idle_timer_done(&state).await;
+        assert!(!state.lock().unwrap().shutdown);
+
+        state.lock().unwrap().hosted.set_warm("ch_0000000a", false);
+        let clock = state.lock().unwrap().clock.clone();
+        until("the idle exit", || {
+            clock.manual().unwrap().advance(250);
+            state.lock().unwrap().shutdown
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn record_ids(home: &std::path::Path) -> Vec<String> {

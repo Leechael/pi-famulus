@@ -209,6 +209,17 @@ impl Hosted {
             .count()
     }
 
+    /// A child in memory, warm or parked, with no process behind it.
+    #[cfg(test)]
+    pub(crate) fn set_warm(&self, child_id: &str, warm: bool) {
+        let mut g = self.inner.lock().unwrap();
+        let agent = g.agents.entry(child_id.into()).or_insert_with(|| {
+            Agent::new(child_id, "gone", "r1", child_id, "t", vec![], "/".into())
+        });
+        agent.residency = if warm { "warm" } else { "parked" }.into();
+        agent.activity = "idle".into();
+    }
+
     /// IDs of all agents currently loaded in memory (kept during disk GC).
     pub fn all_ids(&self) -> HashSet<String> {
         self.inner.lock().unwrap().agents.keys().cloned().collect()
