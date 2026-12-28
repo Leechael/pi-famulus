@@ -260,6 +260,7 @@ Ask the daemon to upgrade in place to the current file at its own path (quiesce 
 ```json
 → {"type":"status"}
 ← {"ok":true, "version":"0.1.0+066598ae00", "pid":4321, "uptime_ms":3600000, "protocol":5,
+   "session_counts":{"connected":1,"disconnected":0,"total":1},
    "generation":1, "exe":"/usr/local/bin/pi-famulus",
    "last_upgrade":{"at":1726...,"ok":true,"from_version":"0.1.0+abc1234500",
                     "to_version":"0.1.0+066598ae00","trigger":"cli"},
@@ -268,6 +269,8 @@ Ask the daemon to upgrade in place to the current file at its own path (quiesce 
    "task_counts":{"running":2,"terminal":5},
    "agent_capacity":{"used":2,"total":8,"by_kind":{"test":{"used":1,"total":2},"test-suite":{"used":1,"total":2},"build":{"used":0,"total":8},"lint/type":{"used":0,"total":8},"other":{"used":0,"total":8},"git":{"used":0,"total":8},"read/search":{"used":0,"total":8}}}}
 ```
+`status` takes two optional flags, both `true` when omitted: `include_sessions:false` leaves the `sessions` list empty, and `include_disconnected:false` lists only connected sessions and those with work. The list takes at most 2 MiB of the frame: connected sessions first, then those with work, then the others, the latest seen first; a list cut by that budget sets `sessions_truncated`. `session_counts` counts every session in memory, listed or not. The daemon holds at most 512 disconnected sessions without work in memory and drops the longest unseen; their files stay, and a session that reconnects is registered again. `warm_agents` lists the ids of the hosted children held as alive (warm, or with a process that has not exited). The extension asks for no session list, and `top` for no disconnected sessions.
+
 `status.load_scheduler` reports 1-minute load, virtual load, effective load, configured/effective `maxLoad`, ncpu, and running/queued/reniced shell counts. `agent_capacity` is omitted.
 `protocol` is the manager's protocol level; `connected_at` = this manager's first hello from that session (unchanged on reconnect); `last_seen` = most recent request or disconnect (current time while connected). `generation` is this pid's count of in-place upgrades, starting at 0. `last_upgrade` is the latest upgrade attempt (success or failure), omitted if none; `error` (only on failed upgrades) explains why the switch did not happen and the daemon still runs the old binary; `trigger` is `"cli"` (`pi-famulus upgrade`) or `"binary-changed"` (the daemon noticed its file was replaced). `exe` is the daemon's own binary path: an upgrade `exec()`s the current file there, which is not necessarily the requesting CLI's own path (`pi-famulus upgrade` notes when they differ).
 
@@ -289,9 +292,21 @@ Protocol 5 preserves the immediate `global_capacity` rejection when the machine 
 | event | Fields | Push condition |
 |---|---|---|
 | `task_started` | task_id, kind, command, pid, ts | Always (to owning session) |
-| `output` | task_id, chunk, next_cursor, monitor_records? | Only after watch; optional Rust-framed monitor records, see [metadata v1](../manager/MONITOR_OUTPUT.md) |
+| `output` | task_id, chunk, next_cursor, monitor_records?, monitor_records_dropped? | Only after watch; optional Rust-framed monitor records, see [metadata v1](../manager/MONITOR_OUTPUT.md) |
 | `task_exited` | task_id, exit_code, signal, duration_ms, output_path, output_size, ts, end_reason | Always (except orphan marking during crash scan, below) |
 | `session_rebound` | — | To the replaced old connection |
+
+**Oversized events.** An event that does not fit a frame is cut instead of being dropped; an `agent_rpc` or `agent_ui` payload nested more than 64 levels deep is treated the same way.
+
+| Event | How it is cut |
+|---|---|
+| `agent_rpc` | The payload is trimmed step by step until it fits; what identifies the record (type, ids, role, tool name, stop reason, error flags, usage) is kept; the record is marked `payload_truncated` with `original_bytes` |
+| `agent_ui` | Only `id` and `method` are kept, with `truncated` and `original_bytes` |
+| `output` | `monitor_records` are left out and `monitor_records_dropped` says how many; `chunk` is whole |
+| Cross-session messages | Not cut; the sender gets an error |
+| Others | Free text is cut to 64 KiB, ids, names and paths to 4 KiB |
+
+<!-- deferred: refusing ids over 4 KiB where they come in; only an event too large for a frame has them cut | impact: a decision request with such a `request_id` is named by a cut one, so the reply finds nothing and the child waits out the 10 minutes | trigger: a client that makes ids that long -->
 
 Note: `task_exited`'s "always" means while the daemon lives. When the crash scan (§3.4) marks still-running records orphaned, it **pushes no events**—the old daemon is dead, with no session to push to. Clients learn the change through `list` after reconnect (the extension's reconnect reconcile) or `wait`; do not wait for an event that will never arrive.
 
@@ -303,7 +318,7 @@ Note: `task_exited`'s "always" means while the daemon lives. When the crash scan
 - Manager writes: `session.connect {pi_pid, cwd, extension_version, protocol}`, `session.disconnect {reason: closed|rebound}`, `task.start {kind, command(≤200 characters), origin, pid}`, `task.background {after_ms}`, `task.stop {reason}`, `task.exit {exit_code, signal, end_reason, duration_ms, cpu_user_ms?, cpu_sys_ms?, max_rss_kb?}` (including orphaned and force-ended tasks at shutdown), `capacity.changed {budget:"max-agents"|"max-<work-kind>", previous, total}` when `pi-famulus config set max-agents` or a per-kind setting changes the persisted budget, `daemon.start {pid, version, protocol, orphaned, loaded}` / `daemon.shutdown {pid, killed_tasks}` (also in manager.log)
 - Extension writes: `wake.emit {kind, ids[], batch}`, `wake.deliver {kind, mode: trigger|steer|passive}` (passive = `triggerTurn:false`, no new turn: clean monitor exit within 2s of an event, leftover lines and exit from a monitor stopped by the model), `wake.inject {kind, ids[], as_of?, lag_ms?}` (the wake entered the model's context: pi's extension `message_end` for the custom message, emitted right before it is pushed into the agent's context, for steered and turn-triggering wakes; `lag_ms` = inject time − `as_of`. Passive wakes never reach extension `message_end`; they are appended when sent, which the NotifyCenter does only while the agent is idle, so their `wake.deliver mode=passive` is the proxy), `wake.dedupe {id}`, `monitor.drop {id, lines}`, `monitor.stop {id, reason}`, `agent.start {child_id, run_id, name, agent, work_kind, queue_ms, model}`, `agent.settle {child_id, status, work_kind, error?, stalls?, queue_ms?, duration_ms}`, `agent.usage {child_id, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, llm_ms, tool_ms, queue_ms, wall_other_ms, wall_approximate}` (absolute cumulative totals, refreshed on child message/tool activity; `tokens_input` is exactly provider `usage.input`; cache read/write are separate; output tok/s = output tokens / observed LLM ms × 1000), `agent.stall {child_id, attempt}` (written on **every stall detection**, including before auto-resume; does not mean failure—use `agent.settle` with error=stalled to determine failure), `agent.overrun {child_id, run_id, reminder, elapsed_ms, budget_ms, shell_task_id?, shell_elapsed_ms?, output_bytes?, growing?}` (soft deadline passed, child keeps running; one per reminder, see §4.6 child lifecycle), `agent.timeout {child_id}` (only the opt-in hard ceiling `hardTimeoutMs`; the child was aborted), `decision.request/reply/timeout {child_id}`
 - Readers (CLI `events`/`show`/`sessions`) skip unparseable lines or lines missing `ts`/`type`
-- Retention: stored with the session directory; no rotation in v1 (deferred | rotation | impact | disk growth for very long sessions | trigger | doctor reports sessions directory > 100MB)
+- Retention: stored with the session directory. A session's log rotates to `events.jsonl.1` when a line the manager writes finds it at `logMaxBytes`, one old file being kept; the CLI reads the current file only. The daemon-level log rotates with `manager.log`
 
 #### Agent records (extension-owned, `<home>/sessions/<sid>/agents/`)
 
@@ -324,6 +339,7 @@ running ──exit 0──► completed
        ──manager crash (marked at next startup)──► orphaned
 ```
 
+- A record keeps at most 256 KiB of `command`, ending in `…` when cut; the whole command still runs. A record saved whole by an earlier version is cut when loaded
 - TaskRecord (on disk `<task_id>.json`): `{task_id, session_id, kind, command, cwd, pid, status, exit_code, signal, started_at, ended_at, output_path, output_size, origin?, backgrounded_at?, end_reason?, cpu_user_ms?, cpu_sys_ms?, max_rss_kb?}` (`origin`…`end_reason` added by the observability contract, the last three by CPU accounting; all optional, older records still load). The CPU fields are set at exit from the runner's report and absent when there was none: the runner was SIGKILLed with its group (`timeout_ms`, a stop that outlived its grace), the record predates them, or an older runner (still running after an in-place upgrade) wrote a valid status line with no usage tail. They cover the command's wait chain only; a process that escaped it (`setsid`, an unwaited `&`, a worker orphaned when its parent died first) is not counted. On macOS, a process that reaps children and then `exec`s loses their times, so reported usage may omit descendants that were waited for. `max_rss_kb` is the peak of the single largest process, not a sum. Live daemon responses may additionally carry `live_cpu_user_ms`, `live_cpu_sys_ms`, `live_cpu_percent`, `live_cpu_sampled_at`, and `live_cpu_stale` while a task runs. The totals and percent are refreshed about every 5 s from currently visible Linux process-group members, are best-effort, and are never persisted. `live_cpu_sampled_at` is the epoch-millisecond timestamp of the last successful sample; `live_cpu_stale` is true when the latest sampling attempt failed (the last successful timestamp and cumulative totals are retained, but the live rate is unavailable). The percent is CPU time gained in the last sample interval divided by elapsed monotonic wall time (100% = one core). These optional response-only fields did not change `protocol`; every reader ignores unknown fields.
 - Output: in-memory ring buffer (64KB) + full append-only disk log; `output_size` increases monotonically
 - **Startup after a crash (no crash recovery)**: read the state directory. Still-running records belong to a daemon that died without shutdown; its runners have already seen the lifeline break and cleaned up their process groups (§3.2), leaving nothing to adopt: mark records `orphaned` (`end_reason:"manager-crash"`, `ended_at` set to startup time), persist them, and recover `output_size` from file length. **Send no signal to pid/pgid from old records** (pids may have been reused).
@@ -385,6 +401,7 @@ Dependencies: tokio (full), usage-rs (derive CLI parser), serde + serde_json, in
 **Memory bounds (§3.4 hardening)**:
 - In-memory ring has a hard 64KB cap (`RING_CAPACITY`); full output goes only to `.output` on disk
 - tee→fanout uses bounded mpsc (`CHUNK_CHANNEL_CAP=64`, approximately ≤512KB in flight), preventing slow watches from exhausting the process
+- At most 512 disconnected sessions without work are kept in memory; finished tasks are capped as well as aged (500 per session, 2,000 in all); a child's last reply is kept up to 64 KiB
 - Connection map / sessions grow and shrink with connections; terminal task entries remain for list/output until `finishedTaskRetention` (default 24h) removes them (not unbounded growth in the running tee)
 - Zero active connections → kill tasks → remove socket/pid → exit (§3.2)
 

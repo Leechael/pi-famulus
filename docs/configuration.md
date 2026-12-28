@@ -53,8 +53,8 @@ The daemon reads these keys from the same file:
 | `goneSessionRetention` | `"24h"` | How long a disconnected session's files stay on disk. See [CLI: retention](cli.md#retention-of-gone-sessions). |
 | `finishedTaskRetention` | `"24h"` | How long a finished task's record and output stay on disk, even in a connected session. |
 | `hosted.parentDisconnectGraceMs` | `0` | How long a crashed parent may stay gone before running hosted children are aborted (ms). `0` aborts immediately. A same-session Hello cancels the abort. |
-| `logMaxBytes` | `16777216` (16 MiB) | Rotate `manager.log` and daemon `events.jsonl` when a file reaches this many bytes. `0` disables rotation. |
-| `logMaxFiles` | `4` | How many log files to keep, including the current one (`manager.log`, `manager.log.1`, …). |
+| `logMaxBytes` | `16777216` (16 MiB) | Rotate `manager.log`, the daemon `events.jsonl` and each session's `events.jsonl` when a file reaches this many bytes. `0` disables rotation. A session log is checked when the daemon writes to it and keeps one old file. |
+| `logMaxFiles` | `4` | How many daemon log files to keep, including the current one (`manager.log`, `manager.log.1`, …). |
 | `maxLoad` | auto (CPU count) | Host/managed load cap for shell queueing. Change with `pi-famulus config set max-load`; see [global capacity](global-capacity.md). |
 | `loadPolicy` | `"hybrid"` | Shell load scheduling policy (`"hybrid"`, `"managed"`, `"host"`). Change with `pi-famulus config set load-policy`; see [global capacity](global-capacity.md). |
 

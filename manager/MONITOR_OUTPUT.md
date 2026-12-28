@@ -19,6 +19,7 @@ interface MonitorOutputRecord {
 ```
 
 - Missing array means metadata is unavailable: use the legacy raw path. An empty array means framing is active but no record is ready. Clients must flush pending legacy raw content before switching to metadata.
+- An `output` event too large for a frame is sent without the array and with `monitor_records_dropped`, the number of records left out. `chunk` is whole, so the client treats it as metadata being unavailable.
 - `line` represents one LF-terminated logical line, or a nonempty trailing line at EOF. Its fingerprints cover **all original bytes excluding LF**, including any CR, before UTF-8 display replacement or preview truncation. EOF after LF adds no empty record.
 - Exact identity is `blake3:v1:<64 lowercase hex digits>`. This is the default client mode.
 - Optional timestamp-normalized identity is `blake3:iso-edge-v1:<64 lowercase hex digits>`. Both hashes are supplied for complete lines; the client chooses explicitly. Only a strict leading timestamp followed by one ASCII space and/or trailing timestamp preceded by one ASCII space is removed. Accepted timestamps are `YYYY-MM-DDTHH:MM:SS[.1..9 digits](Z|±HH:MM)`, with valid calendar/time fields. Other whitespace/content, internal timestamps, arbitrary numbers, paths, and IDs remain significant. Bracketed timestamps, lowercase `t`/`z`, and CRLF normalization are not supported.
