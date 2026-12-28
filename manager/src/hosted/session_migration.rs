@@ -603,13 +603,13 @@ impl Hosted {
         io: Io,
     ) -> Outcome {
         let mut g = self.inner.lock().unwrap();
-        let target = match eligible(&g, id, file, archive, now, io) {
-            Ok(target) => target,
+        let (target, owners) = match eligible(&g, id, file, archive, now, io) {
+            Ok(eligible) => eligible,
             Err(outcome) => return outcome,
         };
         match fs::create_dir_all(archive).and_then(|()| (io.rename)(file, &target)) {
             Ok(()) => {
-                repoint(&mut g, file, &target);
+                repoint(&mut g, &owners, &target);
                 Outcome::Moved
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Outcome::Gone,
@@ -630,8 +630,8 @@ impl Hosted {
         io: Io,
     ) -> Outcome {
         let mut g = self.inner.lock().unwrap();
-        let target = match eligible(&g, id, file, archive, now, io) {
-            Ok(target) => target,
+        let (target, owners) = match eligible(&g, id, file, archive, now, io) {
+            Ok(eligible) => eligible,
             Err(outcome) => return outcome,
         };
         if stamp_of(file).ok() != Some(copied) {
@@ -647,7 +647,7 @@ impl Hosted {
                 return Outcome::Failed(std::io::Error::new(kind, format!("{e}; {rename}")));
             }
         }
-        repoint(&mut g, file, &target);
+        repoint(&mut g, &owners, &target);
         if let Err(e) = fs::remove_file(file) {
             crate::lifecycle::log_line(
                 &g.home,
@@ -661,7 +661,9 @@ impl Hosted {
     }
 }
 
-/// Where `file` may be moved to now, or why not.
+/// Where `file` may be moved to now and the children whose records name it,
+/// or why not. Asked while the file is still there: a recorded symlink to it
+/// no longer resolves once it has moved.
 fn eligible(
     g: &super::Inner,
     id: &str,
@@ -669,9 +671,16 @@ fn eligible(
     archive: &Path,
     now: u64,
     io: Io,
-) -> Result<PathBuf, Outcome> {
-    let old = file.to_string_lossy().into_owned();
-    let owns = |a: &super::Agent| a.child_id == id || a.session_file.as_deref() == Some(&old);
+) -> Result<(PathBuf, Vec<String>), Outcome> {
+    let real = canonical(file);
+    let names = |recorded: &str| canonical(Path::new(recorded)) == real;
+    let owners: Vec<String> = g
+        .agents
+        .values()
+        .filter(|a| a.session_file.as_deref().is_some_and(names))
+        .map(|a| a.child_id.clone())
+        .collect();
+    let owns = |a: &super::Agent| a.child_id == id || owners.contains(&a.child_id);
     if g.agents.values().any(|a| owns(a) && a.protected_from_gc()) {
         return Err(Outcome::Skipped { retry: true });
     }
@@ -697,7 +706,7 @@ fn eligible(
     }
     // The agent has moved on to another file: this one is not current.
     let current = g.agents.get(id).and_then(|a| a.session_file.as_deref());
-    if current.is_some_and(|c| c != old && Path::new(c).exists()) {
+    if current.is_some_and(|c| !names(c) && Path::new(c).exists()) {
         return Err(Outcome::Skipped { retry: false });
     }
     let Some(modified) = (io.modified)(file) else {
@@ -715,27 +724,23 @@ fn eligible(
     if target.symlink_metadata().is_ok() {
         return Err(Outcome::Skipped { retry: false });
     }
-    Ok(target)
+    Ok((target, owners))
 }
 
-/// Point the records that named `file` at `target`.
-fn repoint(g: &mut super::Inner, file: &Path, target: &Path) {
-    let old = file.to_string_lossy().into_owned();
+/// Point the records of `owners` at `target`.
+fn repoint(g: &mut super::Inner, owners: &[String], target: &Path) {
     let new = target.to_string_lossy().into_owned();
     let home = g.home.clone();
-    let owners: Vec<String> = g
-        .agents
-        .values()
-        .filter(|a| a.session_file.as_deref() == Some(&old))
-        .map(|a| a.child_id.clone())
-        .collect();
     for owner in owners {
-        if let Some(agent) = g.agents.get_mut(&owner) {
-            agent.session_file = Some(new.clone());
-            agent.persist(&home);
+        let Some(agent) = g.agents.get_mut(owner) else {
+            continue;
+        };
+        let old = agent.session_file.replace(new.clone());
+        agent.persist(&home);
+        if let Some(old) = old {
+            g.by_file.remove(&old);
         }
-        g.by_file.remove(&old);
-        g.by_file.insert(new.clone(), owner);
+        g.by_file.insert(new.clone(), owner.clone());
     }
 }
 
@@ -928,6 +933,58 @@ mod tests {
             assert!(migration.done);
             legacy.assert_untouched(&file);
         }
+    }
+
+    /// `ch_0000000b` records the file the scan finds, named for another
+    /// child, through a symlink to the sessions root.
+    #[cfg(unix)]
+    fn recorded_through_a_link(legacy: &Legacy) -> (PathBuf, Hosted, Migration) {
+        let name = "2026-01-01_ch_0000000a.jsonl";
+        let file = legacy.file("--w-a--", name);
+        let alias = legacy.home.join("alias");
+        std::os::unix::fs::symlink(&legacy.root, &alias).unwrap();
+        legacy.record("ch_0000000b", &alias.join("--w-a--").join(name));
+        let hosted = legacy.load();
+        // Only the real spelling of the directory is known to the migration.
+        fs::remove_file(state_path(&legacy.home)).unwrap();
+        let migration = Migration::from_session_files(&legacy.home, [file.clone()].into_iter());
+        (file, hosted, migration)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_child_keeps_its_file_however_its_record_spells_it() {
+        let legacy = Legacy::new("link-busy");
+        let (file, hosted, mut migration) = recorded_through_a_link(&legacy);
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_0000000b")
+            .unwrap()
+            .residency = "warm".into();
+
+        let first = pass(&mut migration, &hosted);
+
+        assert!(first.moved.is_empty(), "{first:?}");
+        legacy.assert_untouched(&file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_file_is_repointed_however_its_record_spelled_it() {
+        let legacy = Legacy::new("link-moved");
+        let (file, hosted, mut migration) = recorded_through_a_link(&legacy);
+
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000a"]);
+
+        let new = legacy.archived(&file).to_string_lossy().into_owned();
+        assert_eq!(session_file(&hosted, "ch_0000000b"), Some(new.clone()));
+        assert_eq!(legacy.recorded("ch_0000000b"), new);
+        let g = hosted.inner.lock().unwrap();
+        assert_eq!(g.by_file.get(&new).map(String::as_str), Some("ch_0000000b"));
+        assert_eq!(g.by_file.len(), 1, "{:?}", g.by_file);
     }
 
     /// pi appends by path, claim or no claim: what a connected session has
