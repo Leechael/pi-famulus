@@ -1356,6 +1356,25 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// pi opened a link to a file that was not there yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_opened_through_a_dangling_link_stays() {
+        let legacy = Legacy::new("dangling");
+        let name = "2026-01-01_ch_0000000a.jsonl";
+        let target = legacy.root.join("--w-a--").join(name);
+        let alias = legacy.home.join("favorite.jsonl");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let hosted = legacy.load();
+        hosted.session_opened(7, &alias.to_string_lossy());
+        let file = legacy.file("--w-a--", name);
+        let mut migration = Migration::from_session_files(&legacy.home, [file.clone()].into_iter());
+
+        assert!(pass(&mut migration, &hosted).moved.is_empty());
+
+        legacy.assert_untouched(&file);
+    }
+
     /// An extension without `owner.json` resumes by `--session-id` alone and
     /// would find nothing once the file had moved.
     #[test]

@@ -1741,6 +1741,12 @@ fn spawn_session_gc(state: &Shared) {
             if state2.lock().unwrap().shutdown {
                 break;
             }
+            {
+                let st = state2.lock().unwrap();
+                if !st.hold_idle {
+                    st.hosted.prune_claims();
+                }
+            }
             run_session_gc(&state2, retention, empty_retention, usize::MAX).await;
             run_session_migration(
                 &state2,

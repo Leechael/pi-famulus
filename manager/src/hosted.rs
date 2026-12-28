@@ -60,6 +60,8 @@ struct Inner {
 }
 
 struct OpenFile {
+    /// Whether `file` is what the reported path leads to.
+    sure: bool,
     /// Canonical.
     file: PathBuf,
     /// Reported by the hosted child whose conversation it is.
@@ -542,14 +544,29 @@ impl Hosted {
         claimant: Option<&str>,
     ) {
         let mut g = self.inner.lock().unwrap();
-        let file = canonical(Path::new(session_file));
-        g.open_files.insert(conn_id, OpenFile { file, by_child });
+        let resolved = claims::resolve(Path::new(session_file));
+        let sure = resolved.is_some();
+        let file = resolved.unwrap_or_else(|| PathBuf::from(session_file));
+        g.open_files.insert(
+            conn_id,
+            OpenFile {
+                file,
+                sure,
+                by_child,
+            },
+        );
         if let Some(session_id) = claimant {
             claim_locked(&mut g, conn_id, session_id, session_file);
         }
         if !by_child {
             claim_child_file(&mut g, Path::new(session_file));
         }
+    }
+
+    /// The pi sessions of before a start or upgrade have had their time to
+    /// reconnect: a claim on a file that is gone and not open may be dropped.
+    pub fn prune_claims(&self) {
+        self.inner.lock().unwrap().claims.prune = true;
     }
 
     /// The claimed session files, merged with the set on disk and saved.
@@ -2030,7 +2047,14 @@ fn sync_claims(g: &mut Inner) -> Result<std::collections::BTreeSet<PathBuf>, Str
         .filter(|o| !o.by_child)
         .map(|o| o.file.as_path())
         .collect();
-    g.claims.sync(&open)
+    let synced = g.claims.sync(&open);
+    match g.open_files.values().find(|o| !o.sure) {
+        Some(o) => Err(format!(
+            "cannot tell what the open file {} leads to",
+            o.file.display()
+        )),
+        None => synced,
+    }
 }
 
 /// Refuse to start `child_id` on a session file that a connected pi session,

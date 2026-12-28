@@ -2457,3 +2457,126 @@ fn only_an_op_that_adds_to_the_conversation_is_held_to_the_field() {
     let reply = input(&mut conn, "get_state", "fresh");
     assert_eq!(reply["ok"], json!(true), "{reply}");
 }
+
+/// A session file last written longer ago than the default retention.
+fn write_expired(path: &std::path::Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "{}\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(61 * 86_400))
+        .unwrap();
+}
+
+/// `alias -> mid -> real`, relative targets, in the archive; `real` is not
+/// written yet.
+fn chain_in_archive(home: &Home, id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    let real = archive.join(format!("real_{id}.jsonl"));
+    let mid = home.path.join("mid.jsonl");
+    let alias = archive.join("alias.jsonl");
+    std::os::unix::fs::symlink(format!("agents/sessions/real_{id}.jsonl"), &mid).unwrap();
+    std::os::unix::fs::symlink("../../mid.jsonl", &alias).unwrap();
+    (alias, real)
+}
+
+#[test]
+fn a_claim_through_a_dangling_link_keeps_the_file_on_the_regular_sweep() {
+    let home = Home::new("link-dangling");
+    let _daemon = home.start_daemon();
+    let mut cli = home.connect();
+    cli.hello_cli();
+    home.wait_timer("gc", 10_000);
+    let id = "ch_0400000a";
+    let (alias, real) = chain_in_archive(&home, id);
+    let unused = home.path.join("agents/sessions/2026_ch_0400000b.jsonl");
+
+    let _user = open_as_parent(&home, "sess-user", &alias);
+    write_expired(&real);
+    write_expired(&unused);
+    let mut parent = home.connect();
+    parent.hello_ext("sess-origin");
+    let flags = ["--mode", "rpc", "--session", real.to_str().unwrap()];
+    let (refused, log) = spawn_saying(&home, &mut parent, id, &flags, None, None);
+    assert_refused(&refused, "E_FORBIDDEN");
+    assert!(started_with(&log).is_empty());
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+
+    assert!(!unused.exists(), "no sweep ran");
+    assert!(real.exists(), "a file a user's pi has open was deleted");
+}
+
+#[test]
+fn a_claim_through_a_dangling_link_keeps_the_file_on_the_idle_sweep() {
+    let home = Home::new("link-idle");
+    let mut daemon = home.start_daemon();
+    home.wait_timer("gc", 10_000);
+    let (alias, real) = chain_in_archive(&home, "ch_0400000c");
+    let unused = home.path.join("agents/sessions/2026_ch_0400000d.jsonl");
+
+    let user = open_as_parent(&home, "sess-user", &alias);
+    write_expired(&real);
+    write_expired(&unused);
+    drop(user);
+    home.advance("idle", 5_000);
+    let exit = wait_child(&mut daemon, Duration::from_secs(30));
+
+    assert!(exit.is_some(), "no idle exit");
+    assert!(!unused.exists(), "no sweep ran");
+    assert!(real.exists(), "a user's file was deleted");
+}
+
+/// Where a link leads cannot always be told: then nothing is removed.
+#[test]
+fn a_link_that_cannot_be_followed_stops_every_removal() {
+    let home = Home::new("link-loop");
+    let _daemon = home.start_daemon();
+    let mut cli = home.connect();
+    cli.hello_cli();
+    home.wait_timer("gc", 10_000);
+    let unused = home.path.join("agents/sessions/2026_ch_0400000e.jsonl");
+    write_expired(&unused);
+    let [a, b] = ["a.jsonl", "b.jsonl"].map(|name| home.path.join(name));
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+
+    let _user = open_as_parent(&home, "sess-user", &a);
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+
+    assert!(unused.exists());
+}
+
+/// At start no pi has had time to say what it has open: the claim on a file
+/// that is not written yet waits for it, as the archive sweep does.
+#[test]
+fn a_claim_on_an_unwritten_file_survives_a_restart_until_the_first_tick() {
+    let home = Home::new("link-restart");
+    let mut daemon = home.start_daemon();
+    home.wait_timer("gc", 10_000);
+    let file = home.path.join("agents/sessions/2026_ch_0400000f.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let user = open_as_parent(&home, "sess-user", &file);
+    let claimed = claimed_set(&home);
+    assert_eq!(claimed.len(), 1);
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    drop(user);
+
+    let _restarted = home.start_daemon();
+    home.wait_timer("gc", 10_000);
+    assert_eq!(claimed_set(&home), claimed, "dropped at start");
+    let mut cli = home.connect();
+    cli.hello_cli();
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+
+    let pruned = poll_until(Duration::from_secs(5), || {
+        claimed_set(&home).is_empty().then_some(())
+    });
+    assert!(pruned.is_some(), "{:?}", claimed_set(&home));
+}
