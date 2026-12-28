@@ -26,6 +26,8 @@ pub(crate) use claims::canonical;
 pub use start::Conversation;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// What a child whose start was given up has to exit on its closed stdin.
+const GIVE_UP_GRACE: Duration = Duration::from_secs(2);
 /// Archive removals committed per hold of the hosted lock.
 const ARCHIVE_COMMIT_BATCH: usize = 64;
 /// Parked agents evicted per hold of the hosted lock.
@@ -939,7 +941,7 @@ impl Hosted {
                 agent.pid = proc.pid;
             }
         }
-        self.pump(
+        let give_up = self.pump(
             child_id.to_string(),
             generation,
             proc.stdout,
@@ -958,12 +960,12 @@ impl Hosted {
             Ok(v) => v,
             Err(e) => {
                 self.unpin(child_id, generation);
-                // deferred: killing a parked or replaced process that never says its state; only its stdin is closed, as for any park | impact: a hung pi process stays until the daemon exits | trigger: a report of pi processes left behind
-                if let Some(pid) = self.mark_failed(child_id, generation, &e.message) {
-                    if pid != 0 {
-                        let _ = task::signal_group(pid, task::SIGKILL);
-                    }
-                }
+                // Marked failed, it goes now. Parked, replaced or claimed
+                // meanwhile, it was told to exit by its closed stdin.
+                // deferred: a child that answered its first state request and then ignores its closed stdin, and one whose start is cancelled by an upgrade | impact: a hung pi process stays until the daemon exits, and a child parked in a turn keeps it from idling out | trigger: a report of pi processes left behind
+                let failed = self.mark_failed(child_id, generation, &e.message);
+                let grace = failed.map_or(GIVE_UP_GRACE, |_| Duration::ZERO);
+                let _ = give_up.send(grace);
                 return Err(e);
             }
         };
@@ -1658,7 +1660,9 @@ impl Hosted {
         mut rx: mpsc::UnboundedReceiver<String>,
         mut child: tokio::process::Child,
         #[cfg(unix)] status_read: std::os::fd::OwnedFd,
-    ) {
+        // Sent: the process is to be gone within that long. It is signalled
+        // only by the task that reaps it, so never once its pid is free.
+    ) -> oneshot::Sender<Duration> {
         let hosted = self.clone();
         let out_id = child_id.clone();
         tokio::spawn(async move {
@@ -1692,12 +1696,27 @@ impl Hosted {
             drop(stdin);
         });
         let hosted_wait = self.clone();
+        let (give_up, given_up) = oneshot::channel();
         tokio::spawn(async move {
             #[cfg(unix)]
             let _keep_status_read = status_read;
-            let status = child.wait().await;
+            let status = tokio::select! {
+                status = child.wait() => status,
+                // A start that succeeds drops the sender.
+                Ok(grace) = given_up => match tokio::time::timeout(grace, child.wait()).await {
+                    Ok(status) => status,
+                    Err(_) => {
+                        // Its own process group: the runner leads it.
+                        if let Some(pid) = child.id() {
+                            let _ = task::signal_group(pid, task::SIGKILL);
+                        }
+                        child.wait().await
+                    }
+                },
+            };
             hosted_wait.on_exit(&child_id, generation, status.ok().and_then(|s| s.code()));
         });
+        give_up
     }
 
     fn generation_of(&self, child_id: &str) -> Option<u64> {
@@ -3110,6 +3129,98 @@ mod tests {
         let after = hosted.commit_archive_removals(std::slice::from_ref(&file), 0, usize::MAX);
         assert_eq!(after, Ok(1));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A child that neither reads nor answers: it says its pid and sleeps,
+    /// whatever happens to its stdin.
+    #[cfg(unix)]
+    fn start_hung(
+        hosted: &Hosted,
+        pid_file: PathBuf,
+    ) -> tokio::task::JoinHandle<Result<Value, ProtoError>> {
+        let script = format!("echo $$ > '{}'; exec sleep 120", pid_file.display());
+        let argv = ["/bin/sh", "-c", script.as_str()].map(String::from);
+        let hosted = hosted.clone();
+        tokio::spawn(async move {
+            hosted
+                .spawn(
+                    "s1",
+                    "ch_0000000a",
+                    "r",
+                    "n",
+                    argv.to_vec(),
+                    None,
+                    "/".into(),
+                    HashMap::new(),
+                    Conversation::Unsaid,
+                )
+                .await
+        })
+    }
+
+    #[cfg(unix)]
+    async fn pid_in(file: &Path) -> u32 {
+        for _ in 0..500 {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            if let Ok(pid) = text.trim().parse() {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the child never started");
+    }
+
+    #[cfg(unix)]
+    async fn gone(pid: u32) -> bool {
+        for _ in 0..500 {
+            if !task::pid_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// Parked while it was starting, a child that never answers and does not
+    /// exit with its stdin is stopped once its start is given up: replaced,
+    /// or out of time. The replacement is another process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_start_is_stopped_and_its_replacement_is_not() {
+        let (dir, hosted) = trim_home("hung");
+        let [first_pid, second_pid] = ["first", "second"].map(|n| dir.join(n));
+        let first = start_hung(&hosted, first_pid.clone());
+        let old = pid_in(&first_pid).await;
+        hosted.park("ch_0000000a", "test").unwrap();
+        let second = start_hung(&hosted, second_pid.clone());
+        let new = pid_in(&second_pid).await;
+
+        assert!(first.await.unwrap().is_err());
+        let old_gone = gone(old).await;
+        let new_alive = task::pid_alive(new);
+        // Parked in turn, and this time nothing replaces it.
+        hosted.park("ch_0000000a", "test").unwrap();
+        assert!(second.await.unwrap().is_err());
+        let new_gone = gone(new).await;
+        let counted = hosted.warm_count();
+        // Only what a failure leaves behind, by the pid it gave.
+        for (pid, gone) in [(old, old_gone), (new, new_gone)] {
+            if !gone {
+                let _ = crate::sys::kill_pid(pid, crate::sys::SIGKILL);
+            }
+        }
+
+        assert!(old_gone, "the replaced process was left running");
+        assert!(
+            new_alive,
+            "the replacement was signalled for another's start"
+        );
+        assert!(
+            new_gone,
+            "the process of a start out of time was left running"
+        );
+        assert_eq!(counted, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
