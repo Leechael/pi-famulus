@@ -59,14 +59,16 @@ describe("looking up a child", () => {
     }
   });
 
+  // An id of the registry's own shape is never looked up as a name, so only
+  // another shape reaches the check for a recorded id.
   it("takes a recorded child's id over a held child named like it", async () => {
     const sessionId = "sess-scan-shadow";
-    seed(sessionId, "ch_0000bbbb", "archivist");
+    seed(sessionId, "ch_oldstyle", "archivist");
     const ext = await startHostedExtension({ sessionId, cwd: home });
     try {
-      const namesake = await ext.spawnChild("work", "ch_0000bbbb");
-      const status = textOf(await ext.run({ action: "status", child_id: "ch_0000bbbb" }));
-      expect(status).toContain("run_ch_0000bbbb");
+      const namesake = await ext.spawnChild("work", "ch_oldstyle");
+      const status = textOf(await ext.run({ action: "status", child_id: "ch_oldstyle" }));
+      expect(status).toContain("run_ch_oldstyle");
       expect(status).not.toContain(namesake);
     } finally {
       await ext.shutdown();
