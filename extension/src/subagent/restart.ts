@@ -27,8 +27,10 @@ export async function reviveChild(
   // Held and waiting for a slot: it has a turn coming.
   const queued = child.status === "pending" && registry.get(run.runId)?.children.some((c) => c.childId === childId);
   const restarted = !queued && !registry.live(childId);
-  if (restarted && child.conversationGone) throw new ConversationGoneError(childId);
   const ended = child.status !== "running" && child.status !== "pending";
+  // A held child can know it too: its session outlives a failed re-creation.
+  // deferred: the first resume of a held child whose file has just gone is accepted and fails when the daemon is asked | impact: the call answers "Resumed", then the turn fails as conversation-gone; later calls are refused | trigger: a report of a resume that answered and then failed this way
+  if ((restarted || ended) && child.conversationGone) throw new ConversationGoneError(childId);
   // Decided and composed before recovery: attaching may create the child's
   // session file, and a child whose task is lost must not be started at all.
   const plan = restarted || ended ? await planRevival?.(childId) : undefined;

@@ -515,6 +515,8 @@ export class SubagentRegistry implements RunRegistry {
       throw error;
     }
     if (!this.children.has(child.childId)) return handle;
+    // Reattached: whatever its record said, the conversation is in use.
+    child.conversationGone = false;
     child.handle = handle;
     handle.result.then((result) => this.settleChild(child.childId, result));
     const resolved = handle.resolvedModel();
