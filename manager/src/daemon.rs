@@ -7633,6 +7633,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// An idle daemon on a manual clock set to the wall clock, on which the
+    /// children's idle clocks run, with its agent tick going.
+    fn ticking_daemon(home: &std::path::Path) -> Shared {
+        let state = manual_daemon(home);
+        let clock = state.lock().unwrap().clock.clone();
+        clock.manual().unwrap().set_now_ms(now_ms());
+        start_agent_loops(&state);
+        state
+    }
+
+    /// Step the clock until the daemon shuts itself down.
+    async fn idles_out(state: &Shared) {
+        let clock = state.lock().unwrap().clock.clone();
+        until("the idle exit", || {
+            clock.manual().unwrap().advance(600_000);
+            state.lock().unwrap().shutdown
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_child_a_user_only_looked_at_or_failed_to_prompt_is_parked() {
+        for (op, success) in [
+            ("get_entries", true),
+            ("get_state", true),
+            ("get_session_stats", false),
+            ("prompt", false),
+        ] {
+            let home = gc_home("idle-look");
+            let state = ticking_daemon(&home);
+            let hosted = state.lock().unwrap().hosted.clone();
+            let mut sent = hosted.insert_idle_for_test("ch_0000000a", "s1");
+            let _ = hosted
+                .answered_for_test(&mut sent, "ch_0000000a", op, "user", success)
+                .await;
+
+            idles_out(&state).await;
+
+            assert_eq!(hosted.warm_count(), 0, "{op}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parked_child_still_in_its_turn_blocks_the_idle_exit() {
+        let home = gc_home("idle-winding");
+        let state = manual_daemon(&home);
+        let hosted = state.lock().unwrap().hosted.clone();
+        let _sent = hosted.insert_idle_for_test("ch_0000000a", "s1");
+        hosted.event_for_test("ch_0000000a", "agent_start");
+        hosted.park("ch_0000000a", "test").unwrap();
+
+        maybe_arm_idle_timer(&state);
+        assert!(state.lock().unwrap().idle_timer.is_none());
+
+        hosted.event_for_test("ch_0000000a", "agent_settled");
+        maybe_arm_idle_timer(&state);
+        step_idle(&state).await;
+        until("the idle exit", || state.lock().unwrap().shutdown).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A child that became warm with no connection to show for it, then parked.
     #[tokio::test]
     async fn activity_during_the_idle_sweep_leaves_a_later_idle_period_to_exit() {

@@ -111,6 +111,11 @@ struct Agent {
     pinned: Option<PathBuf>,
     last_user_ms: Option<u64>,
     user_spoke: bool,
+    /// Prompts of a user that pi has not answered yet: one it takes is what
+    /// attaches the user.
+    user_input: HashSet<String>,
+    /// Parked in a turn or while starting, and its process is not done yet.
+    winding_down: bool,
     last_text: String,
     /// completed / aborted / failed; None while a turn is in flight.
     last_settle: Option<String>,
@@ -207,6 +212,51 @@ impl Hosted {
         self.inner.lock().unwrap().agents.insert(child_id.into(), a);
     }
 
+    /// A warm, idle child of `parent` whose process is the returned channel,
+    /// idle from now on.
+    #[cfg(test)]
+    pub(crate) fn insert_idle_for_test(
+        &self,
+        child_id: &str,
+        parent: &str,
+    ) -> mpsc::UnboundedReceiver<String> {
+        let (stdin, sent) = mpsc::unbounded_channel();
+        let mut a = Agent::new(child_id, parent, "r", child_id, "t", vec![], "/tmp".into());
+        a.residency = "warm".into();
+        a.activity = "idle".into();
+        a.idle_since = Some(now_ms());
+        a.stdin = Some(stdin);
+        self.inner.lock().unwrap().agents.insert(child_id.into(), a);
+        sent
+    }
+
+    /// Send `op` to the child of [`Hosted::insert_idle_for_test`] and have
+    /// its process answer.
+    #[cfg(test)]
+    pub(crate) async fn answered_for_test(
+        &self,
+        sent: &mut mpsc::UnboundedReceiver<String>,
+        child_id: &str,
+        op: &str,
+        source: &str,
+        success: bool,
+    ) -> Result<Value, ProtoError> {
+        let asking = self.rpc(child_id, op, "hi", source, None, Conversation::Unsaid);
+        let answering = async {
+            let line: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            let response = json!({"type": "response", "id": line["id"], "success": success});
+            self.on_line(child_id, 0, &response.to_string());
+        };
+        tokio::join!(asking, answering).0
+    }
+
+    /// An event from the process of a child of
+    /// [`Hosted::insert_idle_for_test`].
+    #[cfg(test)]
+    pub(crate) fn event_for_test(&self, child_id: &str, kind: &str) {
+        self.on_line(child_id, 0, &json!({ "type": kind }).to_string());
+    }
+
     pub fn watcher_ids(&self, child_id: &str) -> Vec<u64> {
         self.inner
             .lock()
@@ -217,13 +267,15 @@ impl Hosted {
             .unwrap_or_default()
     }
 
+    /// How many children keep the daemon from idling out: those
+    /// [`Hosted::warm_children`] lists.
     pub fn warm_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap()
             .agents
             .values()
-            .filter(|a| a.residency == "warm")
+            .filter(|a| a.is_live())
             .count()
     }
 
@@ -253,9 +305,7 @@ impl Hosted {
             .unwrap()
             .agents
             .values()
-            .filter(|a| {
-                a.residency == "warm" || matches!(a.activity.as_str(), "starting" | "running")
-            })
+            .filter(|a| a.is_live())
             .map(|a| (a.child_id.clone(), a.parent_session.clone()))
             .collect();
         warm.sort();
@@ -832,6 +882,7 @@ impl Hosted {
             };
             agent.stdin = Some(stdin_tx);
             agent.park_scheduled = false;
+            agent.winding_down = false;
             agent.idle_since = None;
             (start_argv, generation)
         };
@@ -841,6 +892,10 @@ impl Hosted {
         let proc = spawn_rpc(&start_argv, &cwd, &env).await.map_err(|e| {
             self.unpin(child_id, generation);
             self.mark_failed(child_id, generation, &e.to_string());
+            // Parked meanwhile: there is no process to wait for.
+            if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+                agent.winding_down &= agent.generation != generation;
+            }
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
         })?;
         {
@@ -897,11 +952,13 @@ impl Hosted {
                 if let Some(id) = state.get("sessionId").and_then(|v| v.as_str()) {
                     agent.pi_session_id = Some(id.to_string());
                 }
+                let streaming = state
+                    .get("isStreaming")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // Parked while starting, with no turn to finish.
+                agent.winding_down &= streaming;
                 if agent.activity == "starting" {
-                    let streaming = state
-                        .get("isStreaming")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
                     if streaming {
                         agent.activity = "running".into();
                     } else {
@@ -991,17 +1048,15 @@ impl Hosted {
                 ));
             }
             agent.holds |= puts_content(op);
-            // Only once it is on its way: a claimed child has no stdin, and
-            // stays `external`.
-            if source == "user" {
-                agent.driver = "user".into();
-                agent.last_user_ms = Some(now_ms());
-                agent.user_spoke = true;
-                agent.idle_since = None;
+            // A look at a child, or an abort, attaches nobody. A prompt does
+            // once pi takes it (`on_line`); until then, and if it never
+            // starts a turn, the idle clock runs from here.
+            if source == "user" && puts_content(op) {
+                agent.user_input.insert(id.clone());
+                if !matches!(agent.activity.as_str(), "running" | "starting") {
+                    agent.idle_since = Some(now_ms());
+                }
             }
-        }
-        if source == "user" {
-            self.emit_state(child_id);
         }
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await {
             Ok(Ok(v)) => {
@@ -1443,6 +1498,8 @@ impl Hosted {
             agent.residency = "parked".into();
             if agent.activity == "running" || agent.activity == "starting" {
                 agent.activity = "idle".into();
+                // deferred: a child parked in a turn whose process then hangs | impact: the daemon does not idle out until that process exits | trigger: a report of a daemon staying up with every child parked
+                agent.winding_down = true;
             }
             agent.hand_back_to_parent();
             agent.idle_since = Some(now_ms());
@@ -1475,6 +1532,9 @@ impl Hosted {
             // No claim to spare here: input reaches no claimed child.
             agent.hand_back_to_parent();
             agent.user_spoke = false;
+            if !matches!(agent.activity.as_str(), "running" | "starting") {
+                agent.idle_since.get_or_insert_with(now_ms);
+            }
             spoke.then(|| {
                 (
                     agent.parent_session.clone(),
@@ -1625,6 +1685,7 @@ impl Hosted {
         let mut ui_cancel: Option<String> = None;
         let mut capped = Vec::new();
         let mut persist_settle = false;
+        let mut attached = false;
         {
             let mut g = self.inner.lock().unwrap();
             let Some(agent) = g.agents.get_mut(child_id) else {
@@ -1638,6 +1699,18 @@ impl Hosted {
             if typ == "response" {
                 if let Some(id) = value.get("id").and_then(|i| i.as_str()) {
                     completed = agent.pending.remove(id);
+                    let taken = value.get("success").and_then(|s| s.as_bool()) != Some(false);
+                    // Not a child that was parked, or claimed, meanwhile.
+                    if agent.user_input.remove(id)
+                        && taken
+                        && agent.residency == "warm"
+                        && agent.stdin.is_some()
+                    {
+                        agent.driver = "user".into();
+                        agent.last_user_ms = Some(now_ms());
+                        agent.user_spoke = true;
+                        attached = true;
+                    }
                 }
             } else {
                 forward = true;
@@ -1650,6 +1723,7 @@ impl Hosted {
                         agent.last_settle = None;
                     }
                     "agent_settled" => {
+                        agent.winding_down = false;
                         let aborted = value.get("aborted").and_then(|v| v.as_bool());
                         if agent.activity != "failed" {
                             agent.activity = "idle".into();
@@ -1700,6 +1774,9 @@ impl Hosted {
             if let Some(agent) = g.agents.get(child_id) {
                 agent.persist(&home);
             }
+        }
+        if attached {
+            self.emit_state(child_id);
         }
         if let Some(tx) = completed {
             let _ = tx.send(value.clone());
@@ -1770,6 +1847,7 @@ impl Hosted {
             }
             agent.stdin.take();
             agent.pid = 0;
+            agent.winding_down = false;
             let parent = agent.parent_session.clone();
             if agent.park_scheduled || agent.residency == "parked" {
                 agent.residency = "parked".into();
@@ -2258,6 +2336,8 @@ impl Agent {
             pinned: None,
             last_user_ms: None,
             user_spoke: false,
+            user_input: HashSet::new(),
+            winding_down: false,
             last_text: String::new(),
             last_settle: None,
             child_conn: None,
@@ -2269,6 +2349,13 @@ impl Agent {
             generation: 0,
             park_scheduled: false,
         }
+    }
+
+    /// Warm or being brought up, or parked with a process still at work.
+    fn is_live(&self) -> bool {
+        self.residency == "warm"
+            || matches!(self.activity.as_str(), "running" | "starting")
+            || self.winding_down
     }
 
     /// Live (warm, running, starting) or in a user's hands: attached and
@@ -2311,6 +2398,7 @@ impl Agent {
     /// Its process is gone or going, and with it whoever was typing into it.
     /// A live claim is on the file, not the process, and stays.
     fn hand_back_to_parent(&mut self) {
+        self.user_input.clear();
         if self.claimers.is_empty() {
             self.driver = "parent".into();
             self.user_spoke = false;
@@ -3102,6 +3190,157 @@ mod tests {
         let record: Value =
             serde_json::from_slice(&std::fs::read(dir.join("agents/ch_a.json")).unwrap()).unwrap();
         assert_eq!(record["driver"], "external");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn detaches(notices: &mut mpsc::UnboundedReceiver<Notice>) -> usize {
+        std::iter::from_fn(|| notices.try_recv().ok())
+            .filter(|n| matches!(n.event, EventKind::AgentDetach { .. }))
+            .count()
+    }
+
+    fn driven(hosted: &Hosted, id: &str) -> (String, bool, Option<u64>) {
+        let g = hosted.inner.lock().unwrap();
+        let a = &g.agents[id];
+        (a.driver.clone(), a.user_spoke, a.idle_since)
+    }
+
+    /// A cache that keeps the child warm past the attachment's end.
+    fn keep_warm(hosted: &Hosted, id: &str) {
+        let mut g = hosted.inner.lock().unwrap();
+        g.agents.get_mut(id).unwrap().cache_expires_at = Some(now_ms() + 2 * LATER);
+    }
+
+    /// Past the ten minutes a user's attachment lasts.
+    const LATER: u64 = 11 * 60 * 1000;
+
+    #[tokio::test]
+    async fn an_op_that_adds_nothing_leaves_the_driver_and_the_idle_clock() {
+        let (dir, hosted) = trim_home("look");
+        let mut sent = hosted.insert_idle_for_test("ch_a", "s1");
+        let before = driven(&hosted, "ch_a");
+
+        for op in [
+            "get_entries",
+            "get_state",
+            "get_session_stats",
+            "get_last_assistant_text",
+            "abort",
+            "clear_queue",
+            "set_steering_mode",
+        ] {
+            for success in [true, false] {
+                let _ = hosted
+                    .answered_for_test(&mut sent, "ch_a", op, "user", success)
+                    .await;
+                assert_eq!(driven(&hosted, "ch_a"), before, "{op} {success}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_user_prompt_attaches_nobody() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-famulus-hosted-refused-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        let mut sent = hosted.insert_idle_for_test("ch_a", "s1");
+        keep_warm(&hosted, "ch_a");
+
+        let refused = hosted
+            .answered_for_test(&mut sent, "ch_a", "prompt", "user", false)
+            .await;
+
+        assert!(refused.is_err());
+        let (driver, spoke, idle) = driven(&hosted, "ch_a");
+        assert_eq!((driver.as_str(), spoke), ("parent", false));
+        assert!(idle.is_some(), "no idle clock");
+        hosted.tick(now_ms() + LATER);
+        assert_eq!(detaches(&mut notices), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_users_turn_attaches_and_later_detaches_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-famulus-hosted-turn-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        let mut sent = hosted.insert_idle_for_test("ch_a", "s1");
+        keep_warm(&hosted, "ch_a");
+
+        let reply = hosted
+            .answered_for_test(&mut sent, "ch_a", "prompt", "user", true)
+            .await
+            .unwrap();
+        assert_eq!(reply["driver"], "user");
+        hosted.event_for_test("ch_a", "agent_start");
+        hosted.event_for_test("ch_a", "agent_settled");
+        assert_eq!(driven(&hosted, "ch_a").0, "user");
+
+        hosted.tick(now_ms() + LATER);
+        hosted.tick(now_ms() + LATER);
+
+        assert_eq!(driven(&hosted, "ch_a").0, "parent");
+        assert_eq!(detaches(&mut notices), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ended_attachment_leaves_an_idle_child_an_idle_clock() {
+        let (dir, hosted) = trim_home("release");
+        let _sent = hosted.insert_idle_for_test("ch_a", "s1");
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            let a = g.agents.get_mut("ch_a").unwrap();
+            a.driver = "user".into();
+            a.idle_since = None;
+        }
+
+        hosted.release_driver("ch_a");
+
+        assert!(driven(&hosted, "ch_a").2.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A park closes a child's stdin; the process may still be at work.
+    #[test]
+    fn a_parked_child_counts_until_its_process_is_done() {
+        let (dir, hosted) = trim_home("winding");
+        let counted = || (hosted.warm_count(), hosted.warm_children().len());
+        for (activity, done) in [("running", "agent_settled"), ("starting", "exit")] {
+            let _sent = hosted.insert_idle_for_test("ch_a", "s1");
+            hosted
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get_mut("ch_a")
+                .unwrap()
+                .activity = activity.into();
+            hosted.park("ch_a", "test").unwrap();
+            assert_eq!(counted(), (1, 1), "{activity}");
+            match done {
+                "exit" => hosted.on_exit("ch_a", 0, Some(0)),
+                event => hosted.event_for_test("ch_a", event),
+            }
+            assert_eq!(counted(), (0, 0), "{activity}");
+        }
+        // A turn that starts after the park.
+        let _sent = hosted.insert_idle_for_test("ch_a", "s1");
+        hosted.park("ch_a", "test").unwrap();
+        assert_eq!(counted(), (0, 0));
+        hosted.event_for_test("ch_a", "agent_start");
+        assert_eq!(counted(), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
