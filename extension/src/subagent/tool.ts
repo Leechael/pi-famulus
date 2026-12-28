@@ -645,15 +645,16 @@ export function createSubagentTool(
     const named = found.childId;
 
     let prompt: ComposedPrompt | undefined;
+    // Chosen once: reviving a child changes the states the choice is made from.
+    const target = named ?? (action === "resume" || action === "steer" ? soleTarget(action, record) : undefined);
 
     // Only an action that needs a live child may start one, and only that one.
     if (action === "resume" || action === "steer") {
-      const childId = named ?? soleTarget(action, record);
-      if (childId !== undefined && record.children.some((c) => c.childId === childId)) {
+      if (target !== undefined && record.children.some((c) => c.childId === target)) {
         const revived = await reviveChild(
           { registry, recoverChild: deps.recoverChild, planRevival: deps.planRevival, resolveAgent },
           record,
-          childId,
+          target,
           message,
         );
         prompt = revived.prompt;
@@ -718,25 +719,24 @@ export function createSubagentTool(
     }
 
     if (action === "steer") {
-      const childId = named ?? soleTarget(action, record);
-      const target = record.children.find((c) => c.childId === childId);
-      if (target && target.status !== "running" && target.status !== "pending") {
-        const { queuedBehind } = await registry.resumeChild(target.childId, prompt ?? message);
-        armResumeWake(target.childId);
+      const child = record.children.find((c) => c.childId === target);
+      if (child && child.status !== "running" && child.status !== "pending") {
+        const { queuedBehind } = await registry.resumeChild(child.childId, prompt ?? message);
+        armResumeWake(child.childId);
         return {
           content: [{
             type: "text",
             text: fill("tools.subagent.result.resumed", {
-              name: target.name,
-              childId: target.childId,
+              name: child.name,
+              childId: child.childId,
               runId: record.runId,
               queued: queuedText(queuedBehind),
             }),
           }],
-          details: { run_id: record.runId, child_id: target.childId, queued_behind: queuedBehind },
+          details: { run_id: record.runId, child_id: child.childId, queued_behind: queuedBehind },
         };
       }
-      const handle = resolveSingleActiveChild(registry, record, childId, "steer");
+      const handle = resolveSingleActiveChild(registry, record, target, "steer");
       await handle.steer(message);
       return {
         content: [{ type: "text", text: `Steered subagent in run ${record.runId}: delivered "${message}".` }],
