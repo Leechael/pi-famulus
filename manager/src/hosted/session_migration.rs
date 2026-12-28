@@ -15,6 +15,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+/// How many files a pass examines for each it may move.
+const EXAMINED_PER_MOVE: usize = 4;
+
 /// A file written more recently than this may still have a pi appending to it.
 const QUIET_MS: u64 = 3_600_000;
 
@@ -345,16 +348,21 @@ impl Migration {
         (files, unread)
     }
 
-    /// Move up to `limit` files. One candidate per child: the file its agent
-    /// names, else the newest.
+    /// Move up to `limit` files, looking under the lock at no more than
+    /// `EXAMINED_PER_MOVE` times as many: claimed ones are passed over before
+    /// that. One candidate per child: the file its agent names, else the
+    /// newest.
     pub fn pass(&mut self, hosted: &Hosted, now: u64, limit: usize) -> Pass {
-        if let Err(e) = hosted.claimed_files() {
-            crate::lifecycle::log_line(
-                &self.home,
-                &format!("session migration skipped: claimed sessions: {e}"),
-            );
-            return Pass::default();
-        }
+        let claimed = match hosted.claimed_files() {
+            Ok(claimed) => claimed,
+            Err(e) => {
+                crate::lifecycle::log_line(
+                    &self.home,
+                    &format!("session migration skipped: claimed sessions: {e}"),
+                );
+                return Pass::default();
+            }
+        };
         let archive = archive_dir(&self.home);
         // Each mtime read once: sorting must see one answer per file. One
         // that cannot be read sorts first, so no older file of the same child
@@ -404,14 +412,17 @@ impl Migration {
                 ),
             );
         }
+        // deferred: files that are never moved for another reason than a claim count at every pass | impact: with more of them than one pass examines, the files after them stay where they are | trigger: a report of session files never migrated
+        let mut examined = 0;
         for (id, file) in by_child {
-            if pass.moved.len() >= limit {
+            if pass.moved.len() >= limit || examined >= limit.saturating_mul(EXAMINED_PER_MOVE) {
                 again = true;
                 break;
             }
-            let outcome = if archived.contains(&id) {
+            let outcome = if archived.contains(&id) || claimed.contains(&canonical(&file)) {
                 Outcome::Skipped { retry: false }
             } else {
+                examined += 1;
                 hosted.archive_session_file(&id, &file, &archive, now, self.io)
             };
             let outcome = match outcome {
@@ -976,6 +987,28 @@ mod tests {
         assert_eq!(pass(&mut migration, &hosted).moved.len(), 2);
         legacy.assert_moved(&recorded);
         legacy.assert_moved(&unrecorded);
+    }
+
+    /// What a pass looks at is bounded, not only what it moves.
+    #[test]
+    fn a_pass_examines_a_bounded_number_of_files() {
+        let legacy = Legacy::new("examined");
+        let kept: Vec<PathBuf> = (0..EXAMINED_PER_MOVE)
+            .map(|n| legacy.child(&format!("ch_{n:08x}")))
+            .collect();
+        let beyond = legacy.child("ch_ffffffff");
+        let hosted = legacy.load();
+        for (conn, file) in kept.iter().enumerate() {
+            hosted.session_opened(conn as u64, &file.to_string_lossy());
+        }
+        let mut migration = Migration::discover(&legacy.home);
+        let now = crate::proto::now_ms();
+
+        let first = migration.pass(&hosted, now, 1);
+
+        assert!(first.moved.is_empty(), "{first:?}");
+        assert!(!migration.done);
+        legacy.assert_untouched(&beyond);
     }
 
     #[test]

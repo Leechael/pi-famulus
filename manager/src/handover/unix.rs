@@ -429,16 +429,19 @@ pub(crate) fn park_requests(state: &Shared) {
 }
 
 fn fail(state: &Shared, from: &str, to: Option<String>, trigger: &str, error: String) -> String {
-    let mut st = state.lock().unwrap();
-    crate::lifecycle::log_line(&st.home, &format!("upgrade failed ({trigger}): {error}"));
-    st.last_upgrade = Some(UpgradeInfo {
-        at: now_ms(),
-        ok: false,
-        from_version: from.to_string(),
-        to_version: to,
-        error: Some(error.clone()),
-        trigger: trigger.to_string(),
-    });
+    let home = {
+        let mut st = state.lock().unwrap();
+        st.last_upgrade = Some(UpgradeInfo {
+            at: now_ms(),
+            ok: false,
+            from_version: from.to_string(),
+            to_version: to,
+            error: Some(error.clone()),
+            trigger: trigger.to_string(),
+        });
+        st.home.clone()
+    };
+    crate::lifecycle::log_line(&home, &format!("upgrade failed ({trigger}): {error}"));
     error
 }
 

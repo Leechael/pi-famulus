@@ -23,7 +23,7 @@ const IDLE_SHUTDOWN: Duration = Duration::from_secs(5);
 const FIRST_SWEEP_MAX: Duration = Duration::from_secs(10);
 /// What the sweep before an idle shutdown does at most, so that exit is not
 /// held: session directories removed, legacy session files migrated, and
-/// expired session archives removed.
+/// expired session archives examined.
 const IDLE_SWEEP_MAX_SESSIONS: usize = 256;
 const IDLE_SWEEP_MAX_MIGRATIONS: usize = 64;
 const IDLE_SWEEP_MAX_ARCHIVES: usize = 256;
@@ -1748,7 +1748,15 @@ fn spawn_session_gc(state: &Shared) {
         crate::gc::subagent_session_retention_ms(&home),
         crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
     );
+    let every = Duration::from_millis(crate::gc::interval_ms(
+        retention
+            .min(task_retention)
+            .min(empty_retention)
+            .min(crate::gc::FAST_SWEEP_INTERVAL_MS),
+    ));
+    let first_wait = every.min(FIRST_SWEEP_MAX);
     let sweeper = Arc::new(SessionSweeper {
+        archive_from_ms: clock.now_ms() + first_wait.as_millis() as u64,
         retention_ms: retention,
         empty_retention_ms: empty_retention,
         archive_retention_ms: subagent_session_retention,
@@ -1771,13 +1779,7 @@ fn spawn_session_gc(state: &Shared) {
         run_task_gc(&state2, task_retention).await;
         // No archive sweep yet: a live pi may not have said what it has open.
         run_agent_gc(&state2, agent_retention, None).await;
-        let every = Duration::from_millis(crate::gc::interval_ms(
-            retention
-                .min(task_retention)
-                .min(empty_retention)
-                .min(crate::gc::FAST_SWEEP_INTERVAL_MS),
-        ));
-        let mut wait = every.min(FIRST_SWEEP_MAX);
+        let mut wait = first_wait;
         loop {
             clock.sleep("gc", wait).await;
             wait = every;
@@ -1810,6 +1812,10 @@ struct SessionSweeper {
     empty_retention_ms: u64,
     archive_retention_ms: u64,
     migration: Arc<tokio::sync::Mutex<Option<crate::hosted::session_migration::Migration>>>,
+    /// Before this, on the daemon clock, no session archive is removed: the
+    /// pis of a daemon just started have not said what they have open. It is
+    /// when the periodic loop first sweeps.
+    archive_from_ms: u64,
     /// A session sweep has completed in this daemon lifetime.
     swept: std::sync::atomic::AtomicBool,
 }
@@ -1836,14 +1842,33 @@ async fn sweep_before_idle_exit(state: Shared) {
         IDLE_SWEEP_MAX_MIGRATIONS,
     )
     .await;
-    let (home, hosted, held) = {
+    let retention_ms = sweeper.archive_retention_ms;
+    let (home, clock) = {
         let st = state.lock().unwrap();
-        (st.home.clone(), st.hosted.clone(), st.sweeps_held())
+        (st.home.clone(), st.clock.clone())
+    };
+    let early = sweeper.archive_from_ms.saturating_sub(clock.now_ms());
+    if early > 0 {
+        // The exit waits for the grace only if there is something to remove.
+        let home = home.clone();
+        let expired = tokio::task::spawn_blocking(move || {
+            !crate::gc::scan_subagent_sessions(&home, retention_ms).is_empty()
+        })
+        .await;
+        if !expired.unwrap_or_default() {
+            return;
+        }
+        clock
+            .sleep("archive-grace", Duration::from_millis(early))
+            .await;
+    }
+    let (hosted, held) = {
+        let st = state.lock().unwrap();
+        (st.hosted.clone(), st.sweeps_held())
     };
     if held {
         return;
     }
-    let retention_ms = sweeper.archive_retention_ms;
     let removed = tokio::task::spawn_blocking(move || {
         let removed = sweep_session_archive(&home, &hosted, retention_ms, IDLE_SWEEP_MAX_ARCHIVES);
         crate::gc::empty_trash(&home);
@@ -1851,7 +1876,9 @@ async fn sweep_before_idle_exit(state: Shared) {
     })
     .await
     .unwrap_or_default();
-    log_removed_archives(&state.lock().unwrap().home.clone(), removed);
+    // Not under the state lock, which a temporary guard would keep.
+    let home = state.lock().unwrap().home.clone();
+    log_removed_archives(&home, removed);
 }
 
 /// Move up to `limit` expired subagent session archives that nothing uses to
@@ -1874,6 +1901,7 @@ fn sweep_session_archive(
         })
 }
 
+// deferred: log lines still written under the state lock on error paths (a tee that does not start, a hung shell start, a record that cannot be persisted, a claim that cannot be saved at a Hello) | impact: a log write that stalls stalls every request | trigger: a report of a daemon hanging with a slow or full disk
 fn log_removed_archives(home: &std::path::Path, removed: usize) {
     if removed > 0 {
         lifecycle::log_line(
@@ -2093,9 +2121,6 @@ fn commit_session_removals(
     }
     let active = active_session_ids_locked(st);
     let trash = crate::gc::trash_dir(&st.home);
-    if std::fs::create_dir_all(&trash).is_err() {
-        return Vec::new();
-    }
     let mut removed = Vec::new();
     for c in batch {
         let seen_since = st.sessions.get(&c.sid).is_some_and(|s| s.activity > since);
@@ -2158,6 +2183,9 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
             &mut cache.lock().unwrap(),
         );
         found.truncate(limit);
+        // Once for the sweep, and before the state lock is taken. Without it
+        // every rename fails and the sessions stay.
+        let _ = std::fs::create_dir_all(crate::gc::trash_dir(&home_sweep));
         let mut removed = Vec::new();
         for batch in found.chunks(SESSION_GC_COMMIT_BATCH) {
             let mut st = state_sweep.lock().unwrap();
@@ -7066,6 +7094,16 @@ mod tests {
         )))
     }
 
+    /// As `run_session_gc` commits: with the trash it has made.
+    fn commit_session_removals(
+        st: &mut DaemonState,
+        batch: &[crate::gc::Candidate],
+        since: u64,
+    ) -> Vec<String> {
+        std::fs::create_dir_all(crate::gc::trash_dir(&st.home)).unwrap();
+        super::commit_session_removals(st, batch, since)
+    }
+
     /// Yield until `ready`, for what another task is about to do.
     async fn until(what: &str, mut ready: impl FnMut() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -7088,6 +7126,7 @@ mod tests {
             retention_ms: 86_400_000,
             empty_retention_ms: 86_400_000,
             archive_retention_ms: 86_400_000,
+            archive_from_ms: 0,
             migration: Default::default(),
             swept: Default::default(),
         });
@@ -7133,14 +7172,20 @@ mod tests {
             archived_session(&home, &format!("2026_ch_{n:08x}.jsonl"));
         }
         let state = daemon_over(&home);
+        sweeper_over(&state);
+        (home, state)
+    }
+
+    /// Session files older than a second are expired.
+    fn sweeper_over(state: &Shared) {
         state.lock().unwrap().sweeper = Some(Arc::new(SessionSweeper {
             retention_ms: 86_400_000,
             empty_retention_ms: 86_400_000,
             archive_retention_ms: 1_000,
+            archive_from_ms: 0,
             migration: Default::default(),
             swept: Default::default(),
         }));
-        (home, state)
     }
 
     fn archive_count(home: &std::path::Path) -> usize {
@@ -7168,6 +7213,131 @@ mod tests {
         sweep_before_idle_exit(state.clone()).await;
 
         assert_eq!(archive_count(&home), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Files that are kept are examined like any other: the sweep on the way
+    /// out looks at so many, whatever it removes.
+    #[tokio::test]
+    async fn an_idle_exit_examines_a_bounded_number_of_session_files() {
+        let home = gc_home("idle-examined");
+        let cap = crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
+        // As many kept, each for a record naming it, as one exit examines.
+        for n in 0..IDLE_SWEEP_MAX_ARCHIVES {
+            let kept = archived_session(&home, &format!("a{n:04}.jsonl"));
+            let id = format!("ch_{n:08x}");
+            parked_record(&home, &id, &format!("s{}", n / cap), now_ms() - 3_600_000);
+            let record = home.join(format!("agents/{id}.json"));
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            v["session_file"] = serde_json::json!(kept);
+            std::fs::write(&record, v.to_string()).unwrap();
+        }
+        let beyond = archived_session(&home, "b.jsonl");
+        let state = daemon_over(&home);
+        sweeper_over(&state);
+
+        sweep_before_idle_exit(state.clone()).await;
+
+        assert!(beyond.exists(), "examined past the bound");
+        assert_eq!(archive_count(&home), IDLE_SWEEP_MAX_ARCHIVES + 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Claimed files stay for good: they must not fill the bound at every
+    /// exit and leave the rest unexamined.
+    #[tokio::test]
+    async fn claimed_files_do_not_use_up_an_idle_exits_bound() {
+        let home = gc_home("idle-claimed-files");
+        let claimed: Vec<PathBuf> = (0..IDLE_SWEEP_MAX_ARCHIVES)
+            .map(|n| {
+                let file = archived_session(&home, &format!("a{n:04}.jsonl"));
+                std::fs::canonicalize(file).unwrap()
+            })
+            .collect();
+        std::fs::write(
+            home.join("claimed-sessions.json"),
+            serde_json::to_vec(&claimed).unwrap(),
+        )
+        .unwrap();
+        let other = archived_session(&home, "b.jsonl");
+        let state = daemon_over(&home);
+        sweeper_over(&state);
+
+        sweep_before_idle_exit(state.clone()).await;
+
+        assert!(!other.exists());
+        assert_eq!(archive_count(&home), IDLE_SWEEP_MAX_ARCHIVES);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `manager.log` is a pipe nobody reads, so writing to it does not
+    /// return: the state lock must be free meanwhile.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_idle_sweep_writes_its_log_without_the_state_lock() {
+        let (home, state) = idle_archive("idle-log", 1);
+        let log = home.join("manager.log");
+        let _ = std::fs::remove_file(&log);
+        let path = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+        let sweep = tokio::spawn(sweep_before_idle_exit(state.clone()));
+        until("the archive sweep", || archive_count(&home) == 0).await;
+        // Long enough for the sweep to be at its log line.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let free = state.try_lock().is_ok();
+        let blocked = !sweep.is_finished();
+        let reader = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&log)
+            .unwrap();
+        sweep.await.unwrap();
+        drop(reader);
+
+        assert!(blocked, "the log line did not wait for a reader");
+        assert!(free, "the state lock is held across a log write");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// After a crash the live pis reconnect within moments, and until then
+    /// nothing says what they have open.
+    #[tokio::test]
+    async fn an_idle_exit_waits_for_the_reconnect_grace_to_sweep_the_archive() {
+        let home = gc_home("idle-early");
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"subagentSessionRetention":"1s"}"#,
+        )
+        .unwrap();
+        let file = archived_session(&home, "2026_ch_0000000a.jsonl");
+        let state = manual_daemon(&home);
+        spawn_session_gc(&state);
+        let sweeper = state.lock().unwrap().sweeper.clone().unwrap();
+        let clock = state.lock().unwrap().clock.clone();
+        maybe_arm_idle_timer(&state);
+
+        // The idle grace runs out, short of the reconnect grace.
+        step_idle(&state).await;
+        until("the session sweep", || {
+            sweeper.swept.load(std::sync::atomic::Ordering::Acquire)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(file.exists(), "swept before the reconnect grace");
+        assert!(!state.lock().unwrap().shutdown);
+
+        until("the idle exit", || {
+            clock
+                .manual()
+                .unwrap()
+                .advance(IDLE_SHUTDOWN.as_millis() as u64);
+            state.lock().unwrap().shutdown
+        })
+        .await;
+        assert!(!file.exists(), "left in the archive");
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -883,6 +883,13 @@ fn a_child_spawned_from_its_record_keeps_its_file_when_pi_dies_at_once() {
     assert_eq!(record["session_file"], json!(session), "{record}");
 }
 
+/// Step a daemon into its idle exit while there are session files to sweep:
+/// the sweep waits for the reconnect grace, the first tick's wait.
+fn idle_exit_with_sweep(home: &Home) {
+    home.advance("idle", 5_000);
+    home.advance("archive-grace", 5_000);
+}
+
 /// Where every pi run is shorter than the daemon's first tick, the way out
 /// is the only sweep there is.
 #[test]
@@ -910,8 +917,8 @@ fn an_idle_exit_before_the_first_tick_sweeps_expired_session_files() {
     home.wait_timer("gc", 10_000);
     drop(open_as_parent(&home, "sess-idle", &claimed));
 
-    home.advance("idle", 5_000);
-    let exit = wait_child(&mut daemon, Duration::from_secs(10));
+    idle_exit_with_sweep(&home);
+    let exit = wait_child(&mut daemon, Duration::from_secs(15));
 
     assert!(exit.is_some(), "no idle exit");
     assert!(!unused.exists(), "left in the archive");
@@ -2522,7 +2529,7 @@ fn a_claim_through_a_dangling_link_keeps_the_file_on_the_idle_sweep() {
     write_expired(&real);
     write_expired(&unused);
     drop(user);
-    home.advance("idle", 5_000);
+    idle_exit_with_sweep(&home);
     let exit = wait_child(&mut daemon, Duration::from_secs(30));
 
     assert!(exit.is_some(), "no idle exit");
@@ -2634,7 +2641,7 @@ fn the_idle_archive_sweep_removes_only_the_archives_own_files() {
     let unused = home.path.join("agents/sessions/2026_ch_0500000c.jsonl");
     write_expired(&unused);
 
-    home.advance("idle", 5_000);
+    idle_exit_with_sweep(&home);
     let exit = wait_child(&mut daemon, Duration::from_secs(30));
 
     assert!(exit.is_some(), "no idle exit");

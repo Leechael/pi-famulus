@@ -315,8 +315,13 @@ impl Hosted {
     /// Remove the scanned archives that nothing uses, judged now, under the
     /// lock that Hello, spawn and migration also hold: not claimed, not open
     /// in a connected pi, not named by a record in memory and not the file of
-    /// a child in memory. Up to `limit` of them go to the trash for the
-    /// caller to empty.
+    /// a child in memory. They go to the trash for the caller to empty.
+    ///
+    /// At most `limit` are examined, whatever becomes of them; those claimed
+    /// or of a child in memory by their name are passed over first, without a
+    /// look at the disk. The claimed set is read once, and the lock is let go
+    /// every `ARCHIVE_COMMIT_BATCH` files, so a Hello waits for one batch at
+    /// most. What is claimed, opened or named meanwhile is seen at its batch.
     /// `Err` (the claimed set): nothing more is removed.
     pub fn commit_archive_removals(
         &self,
@@ -324,14 +329,43 @@ impl Hosted {
         retention_ms: u64,
         limit: usize,
     ) -> Result<usize, String> {
-        let mut removed = 0;
-        for batch in candidates.chunks(ARCHIVE_COMMIT_BATCH) {
+        let (claimed, archive, trash, children) = {
             let mut g = self.inner.lock().unwrap();
             let claimed = sync_claims(&mut g)?;
-            let gate = g.gate.clone();
-            let Some(_pass) = gate.pass() else {
-                return Ok(removed);
+            let archive = canonical(&session_migration::archive_dir(&g.home));
+            let trash = crate::gc::trash_dir(&g.home);
+            let children: HashSet<String> = g.agents.keys().cloned().collect();
+            (claimed, archive, trash, children)
+        };
+        let chosen: Vec<&PathBuf> = candidates
+            .iter()
+            .filter(|file| {
+                let child = session_migration::child_id_of(file);
+                !child.is_some_and(|id| children.contains(id))
+                    && !file
+                        .file_name()
+                        .is_some_and(|n| claimed.contains(&archive.join(n)))
+            })
+            .take(limit)
+            .collect();
+        let mut removed = 0;
+        if chosen.is_empty() {
+            return Ok(removed);
+        }
+        std::fs::create_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
+        // What the records' files resolve to, looked up once each.
+        let mut resolved: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for batch in chosen.chunks(ARCHIVE_COMMIT_BATCH) {
+            let g = self.inner.lock().unwrap();
+            let Some(_pass) = g.gate.pass() else {
+                break;
             };
+            if let Some(o) = g.open_files.values().find(|o| !o.sure) {
+                return Err(format!(
+                    "cannot tell what the open file {} leads to",
+                    o.file.display()
+                ));
+            }
             let referenced: HashSet<PathBuf> = g
                 .agents
                 .values()
@@ -339,18 +373,19 @@ impl Hosted {
                     let recorded = a.session_file.as_deref().map(Path::new);
                     recorded.into_iter().chain(a.pinned.as_deref())
                 })
-                .map(canonical)
+                .map(|raw| match resolved.get(raw) {
+                    Some(real) => real.clone(),
+                    None => {
+                        let real = canonical(raw);
+                        resolved.insert(raw.to_path_buf(), real.clone());
+                        real
+                    }
+                })
                 .collect();
             let open: HashSet<&PathBuf> = g.open_files.values().map(|o| &o.file).collect();
-            let archive = canonical(&session_migration::archive_dir(&g.home));
-            let trash = crate::gc::trash_dir(&g.home);
-            std::fs::create_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
-            for file in batch {
-                if removed == limit {
-                    return Ok(removed);
-                }
+            for &file in batch {
                 let real = canonical(file);
-                let in_use = claimed.contains(&real)
+                let in_use = g.claims.holds(&real)
                     || referenced.contains(&real)
                     || open.contains(&real)
                     || session_migration::child_id_of(file)
