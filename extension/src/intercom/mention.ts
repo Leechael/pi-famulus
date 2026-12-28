@@ -206,10 +206,11 @@ export function submittedMentionContext(text: string, rows: SessionRow[], selfId
   for (const [name, unquoted] of names) {
     const find = (address: string) => {
       const session = parseSessionId(address);
-      return rows.filter((row) => row.id && row.id !== selfId && !isPlaintextTarget(row) &&
+      // A webhook is addressed by its exact id and never picked by name.
+      return rows.filter((row) => row.id && row.id !== selfId &&
         (session
           ? row.id === session.id && (session.machine === undefined || row.machine_id === session.machine)
-          : matchesSessionAddress(row, address)));
+          : !isPlaintextTarget(row) && matchesSessionAddress(row, address)));
     };
     let matches = find(name);
     // A sentence-ending dot is punctuation unless it belongs to a real label.
@@ -223,7 +224,11 @@ export function submittedMentionContext(text: string, rows: SessionRow[], selfId
           mention: `@${name}`,
           total: matches.length,
           // A qualified id keeps its machine: the bare id may be on several.
-          candidates: matches.slice(0, 3).map((row) => ({ id: session?.machine ? name : row.id, name: sessionAddress(row) })),
+          // A bare webhook id reaches only one hosted on this machine.
+          candidates: matches.slice(0, 3).map((row) => ({
+            id: session?.machine ? name : isPlaintextTarget(row) ? sessionAddress(row) : row.id,
+            name: sessionAddress(row),
+          })),
         }
       : { mention: `@${name}`, ...(exact ? { id: name } : { unresolved: true }) };
     const length = displayText(JSON.stringify(entry)).length;

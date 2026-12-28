@@ -121,6 +121,19 @@ describe("a target that is a session id names that session or none", () => {
     await h.emit("session_shutdown", {});
   });
 
+  it.each([false, true])("notes a mentioned webhook id (truncated list: %s)", async (truncated) => {
+    const rows = [...listed, { id: "webhook/hook", name: "hook", harness: "webhook", plaintext: true, machine_id: "desk" }];
+    const { h, send, sent, note } = await start(truncated, rows);
+    expect(await note("webhook/hook@desk")).toContain('"id":"webhook/hook@desk"');
+    // The daemon resolves a bare webhook id on this machine only.
+    expect(await note("webhook/hook")).toContain(truncated ? '"id":"webhook/hook"' : '"id":"webhook/hook@desk"');
+    // A webhook is addressed by its id, never picked by name.
+    expect(await note("hook")).not.toContain('"id":"webhook');
+    expect(await send("webhook/hook@desk")).toContain("Queued");
+    expect(sent()).toEqual(["webhook/hook@desk"]);
+    await h.emit("session_shutdown", {});
+  });
+
   it("still resolves a name with a slash in a complete list", async () => {
     const { h, send, sent } = await start();
     expect(await send("fix/login")).toContain("Queued");
