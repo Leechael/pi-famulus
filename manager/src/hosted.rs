@@ -21,7 +21,9 @@ const USER_DRIVER_MS: u64 = 10 * 60 * 1000;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 mod claims;
 pub mod session_migration;
+mod start;
 pub(crate) use claims::canonical;
+pub use start::Conversation;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Archive removals committed per hold of the hosted lock.
@@ -98,6 +100,9 @@ struct Agent {
     claimers: Vec<(u64, String)>,
     /// The parent a claim took the child from, to give it back to.
     claimed_from: Option<String>,
+    /// This generation holds a conversation: it was started on a session
+    /// file, a prompt was handed to it, or it has had a turn.
+    holds: bool,
     last_user_ms: Option<u64>,
     user_spoke: bool,
     last_text: String,
@@ -553,8 +558,41 @@ impl Hosted {
         sync_claims(&mut self.inner.lock().unwrap())
     }
 
+    /// `agent_spawn`: the names are the request's own.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
+        &self,
+        parent_session: &str,
+        child_id: &str,
+        run_id: &str,
+        name: &str,
+        argv: Vec<String>,
+        session_file: Option<String>,
+        cwd: String,
+        env: HashMap<String, String>,
+        conversation: Conversation,
+    ) -> Result<Value, ProtoError> {
+        self.start(
+            parent_session,
+            child_id,
+            run_id,
+            name,
+            argv,
+            session_file,
+            cwd,
+            env,
+            conversation,
+            true,
+        )
+        .await
+        .map(|(child, _)| child)
+    }
+
+    /// The only way a child's process is started. Returns the child and the
+    /// generation that is, or was already, running it. `requested`: the names
+    /// of a session file are this request's, not kept from an earlier one.
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
         &self,
         parent_session: &str,
         child_id: &str,
@@ -564,7 +602,9 @@ impl Hosted {
         mut session_file: Option<String>,
         cwd: String,
         mut env: HashMap<String, String>,
-    ) -> Result<Value, ProtoError> {
+        conversation: Conversation,
+        requested: bool,
+    ) -> Result<(Value, u64), ProtoError> {
         if argv.is_empty() || argv.iter().any(|a| a.is_empty()) {
             return Err(ProtoError::new(E_BAD_REQUEST, "agent argv is empty"));
         }
@@ -595,6 +635,7 @@ impl Hosted {
                     format!("child {child_id} belongs to another run"),
                 ));
             }
+            let archive = session_migration::archive_dir(&g.home);
             if let Some(agent) = g.agents.get(child_id) {
                 if agent.residency == "warm" {
                     if agent.parent_session != parent_session {
@@ -606,59 +647,77 @@ impl Hosted {
                             ),
                         ));
                     }
-                    return Ok(agent.public_json());
+                    let names_a_file = session_file.as_deref().is_some_and(|f| !f.is_empty())
+                        || session_migration::session_file_of(&argv).is_some();
+                    if conversation == Conversation::Fresh && requested && names_a_file {
+                        return Err(ProtoError::new(
+                            E_BAD_REQUEST,
+                            "a fresh conversation cannot name a session file",
+                        ));
+                    }
+                    agent.admits(conversation, &archive)?;
+                    return Ok((agent.public_json(), agent.generation));
                 }
             }
             env.insert("PI_FAMULUS_HOME".into(), g.home.display().to_string());
-            let archive = session_migration::archive_dir(&g.home);
-            let mut recorded = record.as_ref().and_then(|r| r.session_file.as_deref());
-            // Without a reply there was no file and no conversation: launch.
-            if let (Some(file), Some(false)) = (recorded, record.as_ref().map(|r| r.had_turn)) {
-                if !session_migration::session_exists(&cwd, &archive, file) {
+            let recorded = record.as_ref().and_then(|r| r.session_file.as_deref());
+            let had_turn = record.as_ref().is_some_and(|r| r.had_turn);
+            let named = session_file.as_deref().filter(|f| !f.is_empty());
+            let argv_named = session_migration::session_file_of(&argv);
+            // Before anything is decided or dropped, and whether or not a
+            // file is there yet: one file has one writer.
+            for file in [recorded, named, argv_named.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                for place in start::places(&cwd, &archive, file) {
+                    refuse_if_open(&g, child_id, &place)?;
+                }
+            }
+            // A recorded name that holds no conversation is not kept by
+            // whatever is started instead.
+            let dropped = recorded.is_some_and(|r| {
+                !matches!(start::find(&cwd, &archive, r), start::Presence::Holds(_))
+            });
+            let plan = start::decide(
+                conversation,
+                &start::Facts {
+                    cwd: &cwd,
+                    archive: &archive,
+                    had_turn,
+                    recorded,
+                    named,
+                    argv_named: argv_named.as_deref(),
+                    requested,
+                },
+            )?;
+            let start_argv =
+                session_migration::session_argv(argv.clone(), &plan, &archive, child_id);
+            let carried_file = recorded.filter(|_| !dropped).map(str::to_string);
+            match &plan {
+                start::Plan::Open {
+                    instead_of: Some(asked),
+                    ..
+                } => crate::lifecycle::log_line(
+                    &g.home,
+                    &format!(
+                        "{child_id}: the request named another session file ({asked}); opening the recorded one"
+                    ),
+                ),
+                start::Plan::Launch { lost: true } => {
                     crate::lifecycle::log_line(
                         &g.home,
                         &format!(
                             "{child_id} never replied and has no session file; starting it anew"
                         ),
                     );
-                    recorded = None;
-                    // Whoever else names that file means the same nothing,
-                    // and a restart from what is kept here must not find it.
-                    session_file.take_if(|named| {
-                        session_migration::names_session(&cwd, &archive, file, named)
-                    });
-                    argv = session_migration::relaunch_argv(argv, &cwd, &archive, file, child_id);
+                    // A restart from what is kept here must not find the
+                    // lost names.
+                    session_file = None;
+                    argv = start_argv.clone();
                 }
+                _ => {}
             }
-            // Only this process is started on the result; the stored argv
-            // stays as sent, but for a lost file.
-            let named = session_file.as_deref().filter(|f| !f.is_empty());
-            // Asked before the file is looked for: an open one may not be
-            // written yet, and is refused as open, not as lost.
-            let asked_for = recorded
-                .or(named)
-                .map(str::to_string)
-                .or_else(|| session_migration::session_file_of(&argv));
-            refuse_if_open(&g, child_id, &cwd, asked_for.as_deref())?;
-            let start_argv =
-                session_migration::session_argv(argv.clone(), &cwd, &archive, recorded, named)
-                    .map_err(|e| ProtoError::new(E_BAD_REQUEST, e))?;
-            if let (Some(_), Some(asked)) = (recorded, named) {
-                let real = |file: &str| canonical(&Path::new(&cwd).join(file));
-                if session_migration::session_file_of(&start_argv)
-                    .is_some_and(|chosen| real(&chosen) != real(asked))
-                {
-                    crate::lifecycle::log_line(
-                        &g.home,
-                        &format!(
-                            "{child_id}: the request named another session file ({asked}); opening the recorded one"
-                        ),
-                    );
-                }
-            }
-            // Claimed or not, loaded or not: one file has one writer.
-            let chosen = session_migration::session_file_of(&start_argv);
-            refuse_if_open(&g, child_id, &cwd, chosen.as_deref())?;
             let generation = g
                 .agents
                 .get(child_id)
@@ -669,12 +728,19 @@ impl Hosted {
             // names its file. A claim is kept, not released: it spares the
             // file from GC and, as for a child in memory, blocks no start
             // once the pi that made it is gone.
-            let had_turn = record.as_ref().is_some_and(|r| r.had_turn);
             let claimed = record.as_ref().is_some_and(|r| r.claimed);
-            let carried_file = recorded.map(str::to_string);
             if let Some(file) = carried_file.as_ref() {
                 if !g.agents.contains_key(child_id) {
                     g.by_file.insert(file.clone(), child_id.to_string());
+                }
+            }
+            if dropped {
+                let lost = g
+                    .agents
+                    .get_mut(child_id)
+                    .and_then(|a| a.session_file.take());
+                if let Some(lost) = lost {
+                    g.by_file.remove(&lost);
                 }
             }
             let agent = g.agents.entry(child_id.to_string()).or_insert_with(|| {
@@ -704,6 +770,7 @@ impl Hosted {
             agent.residency = "warm".into();
             agent.activity = "starting".into();
             agent.generation = generation;
+            agent.holds = matches!(plan, start::Plan::Open { .. });
             agent.stdin = Some(stdin_tx);
             agent.park_scheduled = false;
             agent.idle_since = None;
@@ -732,7 +799,7 @@ impl Hosted {
             proc.status_read,
         );
         let state = match self
-            .rpc_ready(child_id, "get_state", "", "daemon", None)
+            .rpc_ready(child_id, "get_state", "", "daemon", None, None)
             .await
         {
             Ok(v) => v,
@@ -791,7 +858,7 @@ impl Hosted {
         let g = self.inner.lock().unwrap();
         g.agents
             .get(child_id)
-            .map(|a| a.public_json())
+            .map(|a| (a.public_json(), generation))
             .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "child vanished"))
     }
 
@@ -802,6 +869,7 @@ impl Hosted {
         text: &str,
         source: &str,
         since: Option<&str>,
+        conversation: Conversation,
     ) -> Result<Value, ProtoError> {
         if source.starts_with("ch_") && source != child_id && !self.same_run(source, child_id) {
             return Err(ProtoError::new(
@@ -809,8 +877,10 @@ impl Hosted {
                 "cross-run messaging not allowed",
             ));
         }
-        self.ensure_warm(child_id).await?;
-        self.rpc_ready(child_id, op, text, source, since).await
+        let generation = self.ensure_warm(child_id, conversation).await?;
+        let assumed = (conversation != Conversation::Unsaid).then_some((generation, conversation));
+        self.rpc_ready(child_id, op, text, source, since, assumed)
+            .await
     }
 
     async fn rpc_ready(
@@ -820,16 +890,31 @@ impl Hosted {
         text: &str,
         source: &str,
         since: Option<&str>,
+        // What the input assumes, of the generation that was found or made
+        // ready for it.
+        assumed: Option<(u64, Conversation)>,
     ) -> Result<Value, ProtoError> {
         let id = format!("in_{}", fresh_token());
         let line = rpc_line(&id, op, text, since);
         let (tx, rx) = oneshot::channel();
         {
             let mut g = self.inner.lock().unwrap();
+            let archive = session_migration::archive_dir(&g.home);
             let agent = g
                 .agents
                 .get_mut(child_id)
                 .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
+            // Under the hold that enqueues: a park and respawn, or a turn,
+            // may have come since the child was made ready.
+            if let Some((generation, conversation)) = assumed {
+                if agent.generation != generation {
+                    return Err(ProtoError::new(
+                        crate::proto::E_INTERNAL,
+                        "the child was restarted while the input was on its way; nothing was sent",
+                    ));
+                }
+                agent.admits(conversation, &archive)?;
+            }
             let stdin = agent
                 .stdin
                 .clone()
@@ -842,6 +927,7 @@ impl Hosted {
                     "child stdin closed",
                 ));
             }
+            agent.holds |= op.starts_with("prompt");
             // Only once it is on its way: a claimed child has no stdin, and
             // stays `external`.
             if source == "user" {
@@ -1231,7 +1317,8 @@ impl Hosted {
     fn ensure_warm(
         &self,
         child_id: &str,
-    ) -> impl std::future::Future<Output = Result<(), ProtoError>> + '_ {
+        conversation: Conversation,
+    ) -> impl std::future::Future<Output = Result<u64, ProtoError>> + '_ {
         let child_id = child_id.to_string();
         async move {
             let snapshot = {
@@ -1241,7 +1328,7 @@ impl Hosted {
                     .get(&child_id)
                     .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
                 if agent.residency == "warm" && agent.stdin.is_some() {
-                    return Ok(());
+                    return Ok(agent.generation);
                 }
                 if agent.residency == "parked" && agent.parent_session_claimed_externally() {
                     return Err(ProtoError::new(
@@ -1263,9 +1350,20 @@ impl Hosted {
                 )
             };
             let (argv, named, cwd, env, run_id, name, parent) = snapshot;
-            self.spawn(&parent, &child_id, &run_id, &name, argv, named, cwd, env)
-                .await
-                .map(|_| ())
+            self.start(
+                &parent,
+                &child_id,
+                &run_id,
+                &name,
+                argv,
+                named,
+                cwd,
+                env,
+                conversation,
+                false,
+            )
+            .await
+            .map(|(_, generation)| generation)
         }
     }
 
@@ -1469,6 +1567,7 @@ impl Hosted {
                 forward = true;
                 match typ {
                     "agent_start" => {
+                        agent.holds = true;
                         agent.activity = "running".into();
                         agent.idle_since = None;
                         agent.last_text.clear();
@@ -1922,16 +2021,8 @@ fn sync_claims(g: &mut Inner) -> Result<std::collections::BTreeSet<PathBuf>, Str
 
 /// Refuse to start `child_id` on a session file that a connected pi session,
 /// other than a hosted child, has open.
-fn refuse_if_open(
-    g: &Inner,
-    child_id: &str,
-    cwd: &str,
-    wanted: Option<&str>,
-) -> Result<(), ProtoError> {
-    let Some(wanted) = wanted else {
-        return Ok(());
-    };
-    let real = canonical(&Path::new(cwd).join(wanted));
+fn refuse_if_open(g: &Inner, child_id: &str, wanted: &Path) -> Result<(), ProtoError> {
+    let real = canonical(wanted);
     let Some((conn, _)) = g
         .open_files
         .iter()
@@ -2071,6 +2162,7 @@ impl Agent {
             had_turn: false,
             claimers: Vec::new(),
             claimed_from: None,
+            holds: false,
             last_user_ms: None,
             user_spoke: false,
             last_text: String::new(),
@@ -2092,6 +2184,35 @@ impl Agent {
         self.residency == "warm"
             || matches!(self.activity.as_str(), "running" | "starting")
             || matches!(self.driver.as_str(), "user" | "external")
+    }
+
+    /// Whether this process may be given a prompt that assumes `conversation`.
+    fn admits(&self, conversation: Conversation, archive: &Path) -> Result<(), ProtoError> {
+        match conversation {
+            Conversation::Unsaid => Ok(()),
+            Conversation::Required if self.holds => Ok(()),
+            Conversation::Required => Err(ProtoError::new(
+                crate::proto::E_NO_SESSION,
+                "the child has no conversation: its process has been given nothing yet",
+            )),
+            Conversation::Fresh if self.holds => Err(ProtoError::new(
+                crate::proto::E_SESSION_EXISTS,
+                "the child has already been given a prompt or a conversation; it is not given its task again",
+            )),
+            Conversation::Fresh => {
+                let argv_named = session_migration::session_file_of(&self.argv);
+                start::no_history(
+                    &self.cwd,
+                    archive,
+                    self.had_turn,
+                    [
+                        self.session_file.as_deref(),
+                        self.named_file.as_deref().filter(|f| !f.is_empty()),
+                        argv_named.as_deref(),
+                    ],
+                )
+            }
+        }
     }
 
     /// Its process is gone or going, and with it whoever was typing into it.
@@ -2617,6 +2738,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A park and respawn, or nothing having been sent yet, is seen under the
+    /// hold that enqueues the input.
+    #[tokio::test]
+    async fn input_goes_only_to_the_process_it_was_checked_against() {
+        let home =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-swap-{}", std::process::id()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(home.clone(), tx);
+        let (stdin, mut sent) = mpsc::unbounded_channel();
+        hosted.insert_warm_for_test("ch_a", "s1");
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_a")
+            .unwrap()
+            .stdin = Some(stdin);
+        for (conversation, holds) in [(Conversation::Required, true), (Conversation::Fresh, false)]
+        {
+            hosted
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get_mut("ch_a")
+                .unwrap()
+                .holds = holds;
+            let checked = hosted.ensure_warm("ch_a", conversation).await.unwrap();
+            hosted
+                .inner
+                .lock()
+                .unwrap()
+                .agents
+                .get_mut("ch_a")
+                .unwrap()
+                .generation += 1;
+
+            let refused = hosted
+                .rpc_ready(
+                    "ch_a",
+                    "prompt",
+                    "hi",
+                    "parent",
+                    None,
+                    Some((checked, conversation)),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(refused.message.contains("restarted"), "{refused:?}");
+            assert!(sent.try_recv().is_err(), "{conversation:?} was sent");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn user_claimed_parked_agent_is_protected_from_every_gc_path() {
         let dir =
@@ -2718,7 +2895,9 @@ mod tests {
         }
         hosted.claim_owner(7, "owner", Some("/s/a.jsonl")).unwrap();
 
-        let sent = hosted.rpc_ready("ch_a", "prompt", "hi", "user", None).await;
+        let sent = hosted
+            .rpc_ready("ch_a", "prompt", "hi", "user", None, None)
+            .await;
 
         assert!(sent.is_err(), "there is no process to take it");
         assert_eq!(

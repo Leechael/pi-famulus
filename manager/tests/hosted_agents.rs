@@ -1209,10 +1209,11 @@ fn a_child_that_never_replied_is_launched_again_over_an_empty_session_file() {
     assert_eq!(started_with(&log), [flags, flags]);
 }
 
-/// A session file that was recorded but never written is no file to open,
-/// whoever names it: the record, the request's `session_file` or argv.
+/// A session file that was recorded but never written is no file to open: a
+/// request that names none starts the child anew, one that names it asked for
+/// that conversation and is refused.
 #[test]
-fn a_never_replied_child_starts_fresh_whoever_names_its_lost_file() {
+fn a_never_replied_child_starts_fresh_only_if_the_request_names_no_file() {
     let home = Home::new("hosted-lost");
     let _daemon = home.start_daemon();
     let mut conn = home.connect();
@@ -1253,6 +1254,11 @@ fn a_never_replied_child_starts_fresh_whoever_names_its_lost_file() {
             let (reply, _) = spawn_wrapped(&home, &mut conn, &id, flags, field);
 
             let what = format!("{source}, empty {empty}");
+            if !matches!(source, "record" | "bare") {
+                assert_eq!(reply["error"]["code"], "E_BAD_REQUEST", "{what}: {reply}");
+                assert_eq!(started_with(&log).len(), 1, "{what}");
+                continue;
+            }
             assert_eq!(reply["ok"], json!(true), "{what}: {reply}");
             let fresh = [
                 "--mode",
@@ -1529,7 +1535,7 @@ fn a_wrapped_respawn_opens_the_recorded_file() {
     fs::write(&recorded, "{}\n").unwrap();
     let on_record = ["--mode", "rpc", "--session", &recorded, "--name", "n"];
     let other = session_at(&home, "2026_ch_0c1a6001.jsonl", "{}\n");
-    let _user = open_as_parent(&home, "sess-user", std::path::Path::new(&other));
+    let user = open_as_parent(&home, "sess-user", std::path::Path::new(&other));
     let logged = || fs::read_to_string(home.path.join("manager.log")).unwrap_or_default();
 
     parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0c1a6000"}));
@@ -1542,19 +1548,37 @@ fn a_wrapped_respawn_opens_the_recorded_file() {
         logged()
     );
 
-    // A request naming another file, one a user has open: it is not opened,
-    // so it blocks nothing.
+    // A request naming another conversation: refused as open while a user has
+    // it, and as a conflict afterwards. The recorded file never stands in.
     parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0c1a6000"}));
     let asked = ["--mode", "rpc", "--session", &other, "--name", "n"];
-    let (reply, _) = spawn_wrapped(&home, &mut parent, "ch_0c1a6000", &asked, Some(&other));
+    let (refused, _) = spawn_wrapped(&home, &mut parent, "ch_0c1a6000", &asked, Some(&other));
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    drop(user);
+    let conflict = poll_until(Duration::from_secs(5), || {
+        let (reply, _) = spawn_wrapped(&home, &mut parent, "ch_0c1a6000", &asked, Some(&other));
+        (reply["error"]["code"] == "E_BAD_REQUEST").then_some(reply)
+    })
+    .expect("still refused as open after the user's pi left");
+    let message = conflict["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&other) && message.contains(&recorded),
+        "{message}"
+    );
+    assert_eq!(started_with(&log).len(), 2);
+
+    // A name that holds nothing is no second conversation.
+    let nowhere = home.path.join("nowhere.jsonl");
+    let nowhere = nowhere.to_str().unwrap();
+    let asked = ["--mode", "rpc", "--session", nowhere, "--name", "n"];
+    let (reply, _) = spawn_wrapped(&home, &mut parent, "ch_0c1a6000", &asked, Some(nowhere));
     assert_eq!(reply["ok"], json!(true), "{reply}");
-    assert_eq!(started_with(&log).len(), 3);
     assert_eq!(started_with(&log).last().unwrap(), &on_record);
     let line = logged();
     assert!(
         line.lines().any(|l| l.contains("ch_0c1a6000")
             && l.contains("named another session file")
-            && l.contains(&other)),
+            && l.contains(nowhere)),
         "{line}"
     );
 }
@@ -1707,4 +1731,522 @@ fn warm_agents_lists_every_child_that_is_live_or_being_brought_up() {
     fs::remove_file(&working).unwrap();
     activity("idle");
     assert!(!listed(), "its process is done");
+}
+
+// --- what a prompt assumes of the child's conversation ---
+
+const ARGV_OF_LAUNCH: [&str; 6] = ["--mode", "rpc", "--session-id", "ch", "--name", "n"];
+
+/// An `agent_spawn` of the fake pi saying `conversation`.
+fn spawn_saying(
+    home: &Home,
+    conn: &mut Conn,
+    child_id: &str,
+    flags: &[&str],
+    session_file: Option<&str>,
+    conversation: Option<&str>,
+) -> (Value, std::path::PathBuf) {
+    let script = home.path.join("fake-pi.py");
+    fs::write(&script, FAKE_PI).unwrap();
+    let log = home.path.join(format!("{child_id}.argv"));
+    let mut env = task_env();
+    env["ARGV_LOG"] = json!(log);
+    env["FAKE_SESSION_FILE"] = json!(home.path.join(format!("{child_id}.jsonl")));
+    let mut argv = vec!["python3".to_string(), script.display().to_string()];
+    argv.extend(flags.iter().map(|f| f.to_string()));
+    let mut request = json!({
+        "type": "agent_spawn", "child_id": child_id, "run_id": "r",
+        "name": "worker", "argv": argv, "cwd": "/tmp", "env": env,
+    });
+    if let Some(file) = session_file {
+        request["session_file"] = json!(file);
+    }
+    if let Some(conversation) = conversation {
+        request["conversation"] = json!(conversation);
+    }
+    (conn.request(request), log)
+}
+
+fn prompt(conn: &mut Conn, child_id: &str, text: &str, conversation: Option<&str>) -> Value {
+    let mut request = json!({
+        "type": "agent_input", "child_id": child_id, "op": "prompt",
+        "text": text, "source": "parent",
+    });
+    if let Some(conversation) = conversation {
+        request["conversation"] = json!(conversation);
+    }
+    conn.request(request)
+}
+
+fn launch_of(id: &str) -> Vec<&str> {
+    let mut flags = ARGV_OF_LAUNCH.to_vec();
+    flags[3] = id;
+    flags
+}
+
+/// The record but for what the exit of a parked process stamps.
+fn stable_record(home: &Home, id: &str) -> Value {
+    let mut record = record_of(home, id);
+    record.as_object_mut().unwrap().remove("idle_since");
+    record
+}
+
+/// A child the daemon knows, parked, that never replied: its recorded file
+/// was never written. Returns that file.
+fn parked_never_replied(
+    home: &Home,
+    conn: &mut Conn,
+    id: &str,
+    flags: &[&str],
+) -> (String, std::path::PathBuf) {
+    let (reply, log) = spawn_saying(home, conn, id, flags, None, None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    (reply["session_file"].as_str().unwrap().to_string(), log)
+}
+
+fn code(reply: &Value) -> &str {
+    reply["error"]["code"].as_str().unwrap_or("accepted")
+}
+
+fn assert_refused(reply: &Value, wanted: &str) {
+    assert_eq!(code(reply), wanted, "{reply}");
+}
+
+#[test]
+fn a_prompt_that_needs_the_conversation_never_starts_a_fresh_one() {
+    let home = Home::new("conv-required-lost");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+
+    // The extension saw the file and planned a resume; it is gone on arrival.
+    let id = "ch_02000001";
+    let session = home.path.join(format!("{id}.jsonl"));
+    let resume = ["--mode", "rpc", "--session", session.to_str().unwrap()];
+    fs::write(&session, "{}\n").unwrap();
+    let (reply, log) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    fs::remove_file(&session).unwrap();
+    let before = stable_record(&home, id);
+
+    let (reply, _) = spawn_saying(
+        &home,
+        &mut conn,
+        id,
+        &resume,
+        session.to_str(),
+        Some("required"),
+    );
+    assert_refused(&reply, "E_NO_SESSION");
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("required"));
+    assert_refused(&reply, "E_NO_SESSION");
+    assert_refused(
+        &prompt(&mut conn, id, "more", Some("required")),
+        "E_NO_SESSION",
+    );
+    assert_eq!(started_with(&log).len(), 1);
+    assert_eq!(stable_record(&home, id), before);
+}
+
+#[test]
+fn a_prompt_reaches_a_live_child_only_if_its_conversation_is_as_assumed() {
+    let home = Home::new("conv-live");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let id = "ch_02000002";
+    let (reply, log) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("fresh"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+
+    // A brand new process has been given nothing, however warm it is.
+    assert_refused(
+        &prompt(&mut conn, id, "steer", Some("required")),
+        "E_NO_SESSION",
+    );
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("required"));
+    assert_refused(&reply, "E_NO_SESSION");
+    // Asking it a question gives it nothing either.
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": id, "op": "get_state", "source": "parent",
+    }));
+
+    let reply = prompt(&mut conn, id, "no-reply-abort", Some("fresh"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    // Given once: not again, and everything else may now follow.
+    assert_refused(
+        &prompt(&mut conn, id, "task", Some("fresh")),
+        "E_SESSION_EXISTS",
+    );
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("fresh"));
+    assert_refused(&reply, "E_SESSION_EXISTS");
+    let reply = prompt(&mut conn, id, "steer", Some("required"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("required"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log).len(), 1);
+}
+
+#[test]
+fn a_first_turn_still_in_flight_is_not_given_the_task_again() {
+    let home = Home::new("conv-in-flight");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let (_, abort_file, _) = spawn_busy(&home, &mut conn, "ch_02000003");
+
+    let reply = prompt(&mut conn, "ch_02000003", "task", Some("fresh"));
+
+    assert_refused(&reply, "E_SESSION_EXISTS");
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": "ch_02000003", "op": "abort", "source": "parent",
+    }));
+    assert!(abort_file.exists());
+}
+
+#[test]
+fn a_fresh_prompt_starts_a_parked_child_that_never_replied() {
+    let home = Home::new("conv-fresh");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let archive = home.path.join("agents/sessions");
+    let fresh = |id: &str| {
+        [
+            "--mode",
+            "rpc",
+            "--session-dir",
+            archive.to_str().unwrap(),
+            "--session-id",
+            id,
+        ]
+        .map(String::from)
+    };
+
+    // By input: the daemon's own restart, over the resume it had kept.
+    let id = "ch_02000004";
+    let session = home.path.join(format!("{id}.jsonl"));
+    fs::write(&session, "{}\n").unwrap();
+    let resume = ["--mode", "rpc", "--session", session.to_str().unwrap()];
+    let (_, log) = parked_never_replied(&home, &mut conn, id, &resume);
+    fs::remove_file(&session).unwrap();
+    let reply = prompt(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(reply["disposition"], "started", "{reply}");
+    assert_eq!(started_with(&log).last().unwrap(), &fresh(id));
+
+    // By spawn, from a command with no session flag of its own.
+    let id = "ch_02000005";
+    let bare = ["--mode", "rpc"];
+    let (_, log) = parked_never_replied(&home, &mut conn, id, &bare);
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &bare, None, Some("fresh"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log).last().unwrap(), &fresh(id));
+    let reply = prompt(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+}
+
+#[test]
+fn a_fresh_prompt_is_refused_where_a_conversation_is_or_may_be() {
+    let home = Home::new("conv-history");
+    // A turn and no file on record is history too.
+    let id = "ch_02000006";
+    unloaded_record(&home, id, json!({"had_turn": true, "session_file": null}));
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-unloaded");
+    let (reply, log) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("fresh"));
+    assert_refused(&reply, "E_SESSION_EXISTS");
+    assert_refused(
+        &prompt(&mut conn, id, "task", Some("fresh")),
+        "E_SESSION_EXISTS",
+    );
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("required"));
+    assert_refused(&reply, "E_NO_SESSION");
+    assert!(started_with(&log).is_empty());
+
+    // The file appeared after the caller planned.
+    let id = "ch_02000007";
+    let (lost, log) = parked_never_replied(&home, &mut conn, id, &launch_of(id));
+    fs::write(&lost, "{}\n").unwrap();
+    let before = stable_record(&home, id);
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some("fresh"));
+    assert_refused(&reply, "E_SESSION_EXISTS");
+    assert_refused(
+        &prompt(&mut conn, id, "task", Some("fresh")),
+        "E_SESSION_EXISTS",
+    );
+    assert_eq!(started_with(&log).len(), 1);
+    assert_eq!(stable_record(&home, id), before);
+
+    // A directory where the file would be proves nothing either way.
+    fs::remove_file(&lost).unwrap();
+    fs::create_dir(&lost).unwrap();
+    for conversation in [Some("fresh"), Some("required"), None] {
+        let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, conversation);
+        assert_refused(&reply, "E_BAD_REQUEST");
+        assert!(reply.to_string().contains("cannot tell"), "{reply}");
+    }
+    assert_refused(
+        &prompt(&mut conn, id, "task", Some("fresh")),
+        "E_BAD_REQUEST",
+    );
+    assert_eq!(started_with(&log).len(), 1);
+
+    let (reply, _) = spawn_saying(
+        &home,
+        &mut conn,
+        id,
+        &["--mode", "rpc"],
+        Some("/tmp/x.jsonl"),
+        Some("fresh"),
+    );
+    assert_refused(&reply, "E_BAD_REQUEST");
+}
+
+#[test]
+fn a_recorded_file_that_cannot_be_looked_at_is_not_taken_for_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: reads the caller's id.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let home = Home::new("conv-unreadable");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let id = "ch_02000008";
+    let (_, log) = parked_never_replied(&home, &mut conn, id, &launch_of(id));
+    let closed = home.path.join("closed");
+    fs::create_dir(&closed).unwrap();
+    let mut record = record_of(&home, id);
+    let hidden = "ch_02000009";
+    record["child_id"] = json!(hidden);
+    record["session_file"] = json!(closed.join("a.jsonl"));
+    fs::write(
+        home.path.join(format!("agents/{hidden}.json")),
+        record.to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o0)).unwrap();
+
+    let (reply, hidden_log) = spawn_saying(
+        &home,
+        &mut conn,
+        hidden,
+        &launch_of(hidden),
+        None,
+        Some("fresh"),
+    );
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_refused(&reply, "E_BAD_REQUEST");
+    assert!(started_with(&hidden_log).is_empty());
+    assert_eq!(started_with(&log).len(), 1);
+}
+
+/// An older extension says nothing: the form of its request decides, but for
+/// names only the daemon still holds.
+#[test]
+fn a_request_without_the_field_is_judged_by_its_form() {
+    let home = Home::new("conv-unsaid");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let id = "ch_02000010";
+    let (lost, log) = parked_never_replied(&home, &mut conn, id, &launch_of(id));
+    let resume = ["--mode", "rpc", "--session", &lost];
+
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &resume, Some(&lost), None);
+    assert_refused(&reply, "E_BAD_REQUEST");
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &resume, None, None);
+    assert_refused(&reply, "E_BAD_REQUEST");
+    assert_eq!(started_with(&log).len(), 1);
+
+    let (reply, _) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log).last().unwrap(), &launch_of(id));
+
+    // The stored command and the stored field name the lost file: a message
+    // alone does not fail for them.
+    let id = "ch_02000011";
+    let session = home.path.join(format!("{id}.jsonl"));
+    fs::write(&session, "{}\n").unwrap();
+    let resume = ["--mode", "rpc", "--session", session.to_str().unwrap()];
+    let (reply, log) = spawn_saying(&home, &mut conn, id, &resume, session.to_str(), None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    fs::remove_file(&session).unwrap();
+    let reply = prompt(&mut conn, id, "hi", None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert!(
+        started_with(&log)
+            .last()
+            .unwrap()
+            .contains(&"--session-id".to_string()),
+        "{:?}",
+        started_with(&log)
+    );
+}
+
+#[test]
+fn an_unknown_conversation_value_is_refused() {
+    let home = Home::new("conv-unknown");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let id = "ch_02000012";
+    for value in ["resume", ""] {
+        let (reply, log) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, Some(value));
+        assert_refused(&reply, "E_BAD_REQUEST");
+        assert!(started_with(&log).is_empty());
+    }
+    let (reply, log) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, None);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    assert_refused(&prompt(&mut conn, id, "hi", Some("Fresh")), "E_BAD_REQUEST");
+    assert_eq!(started_with(&log).len(), 1);
+}
+
+/// A user's pi has the file open before it is written: refused as open, before
+/// any name is dropped, whatever the caller says it assumes.
+#[test]
+fn an_open_file_is_refused_first_whatever_the_prompt_assumes() {
+    let home = Home::new("conv-open");
+    let ids = ["ch_02000013", "ch_02000014"];
+    // Not loaded in memory when the user opens it, and not written.
+    let lost = |id: &str| home.path.join(format!("agents/sessions/2026_{id}.jsonl"));
+    fs::create_dir_all(home.path.join("agents/sessions")).unwrap();
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    for id in ids {
+        unloaded_record(
+            &home,
+            id,
+            json!({"had_turn": false, "session_file": lost(id)}),
+        );
+    }
+    let _users: Vec<Conn> = ids
+        .iter()
+        .map(|id| open_as_parent(&home, &format!("user-{id}"), &lost(id)))
+        .collect();
+    let id = ids[0];
+    let file = lost(id);
+    let file = file.to_str().unwrap();
+    for conversation in [Some("required"), Some("fresh"), None] {
+        let naming = ["--mode", "rpc", "--session", file];
+        for (flags, field) in [(&naming[..], Some(file)), (&naming[..], None)] {
+            let (reply, log) = spawn_saying(&home, &mut conn, id, flags, field, conversation);
+            assert_refused(&reply, "E_FORBIDDEN");
+            assert!(started_with(&log).is_empty(), "a second writer was started");
+        }
+        let (reply, log) = spawn_saying(&home, &mut conn, id, &launch_of(id), None, conversation);
+        assert_refused(&reply, "E_FORBIDDEN");
+        assert!(started_with(&log).is_empty(), "a second writer was started");
+    }
+
+    // A parked child in memory, by input.
+    let id = "ch_02000015";
+    let (lost, log) = parked_never_replied(&home, &mut conn, id, &launch_of(id));
+    let mut pi = home.connect();
+    // Not a claim: the child stays its parent's to drive.
+    pi.request_ok(json!({
+        "type": "hello", "client_kind": "cli", "session_id": "user-cli",
+        "pi_pid": std::process::id(), "session_file": lost,
+        "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+    }));
+    for conversation in [Some("required"), Some("fresh"), None] {
+        let reply = prompt(&mut conn, id, "task", conversation);
+        assert_refused(&reply, "E_FORBIDDEN");
+    }
+    assert_eq!(started_with(&log).len(), 1);
+}
+
+/// Two names are one conversation only if they lead to one file: its own, or
+/// the archive's once nothing usable is where it was.
+#[test]
+fn a_migrated_counterpart_is_the_same_conversation_only_without_another_original() {
+    let home = Home::new("conv-counterpart");
+    let id = "ch_02000016";
+    let moved = home.path.join(format!("agents/sessions/2026_{id}.jsonl"));
+    let original = home.path.join(format!("2026_{id}.jsonl"));
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::write(&moved, "{\"recorded\":1}\n").unwrap();
+    fs::write(&original, "{\"other\":1}\n").unwrap();
+    unloaded_record(&home, id, json!({"had_turn": true, "session_file": moved}));
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-unloaded");
+    let original = original.to_str().unwrap();
+    let resume = ["--mode", "rpc", "--session", original];
+
+    for conversation in [Some("required"), None] {
+        let (reply, log) =
+            spawn_saying(&home, &mut conn, id, &resume, Some(original), conversation);
+        assert_refused(&reply, "E_BAD_REQUEST");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(original) && message.contains(moved.to_str().unwrap()),
+            "{message}"
+        );
+        assert!(started_with(&log).is_empty());
+    }
+
+    fs::remove_file(original).unwrap();
+    let (reply, log) = spawn_saying(
+        &home,
+        &mut conn,
+        id,
+        &resume,
+        Some(original),
+        Some("required"),
+    );
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(
+        started_with(&log),
+        [["--mode", "rpc", "--session", moved.to_str().unwrap()]]
+    );
+}
+
+#[test]
+fn a_lost_conversation_is_not_replaced_by_another_file_that_is_named() {
+    let home = Home::new("conv-lost-replied");
+    let id = "ch_02000017";
+    let other = session_at(&home, "2026_ch_0200ffff.jsonl", "{}\n");
+    let session = unloaded_record(&home, id, json!({"had_turn": true}));
+    fs::remove_file(session).unwrap();
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-unloaded");
+    let resume = ["--mode", "rpc", "--session", &other];
+
+    for (conversation, wanted) in [(Some("required"), "E_NO_SESSION"), (None, "E_BAD_REQUEST")] {
+        let (reply, log) = spawn_saying(&home, &mut conn, id, &resume, Some(&other), conversation);
+        assert_refused(&reply, wanted);
+        assert!(started_with(&log).is_empty());
+    }
+}
+
+/// A start that drops a lost name and then fails leaves none of it behind.
+#[test]
+fn a_failed_start_keeps_no_dropped_file() {
+    let home = Home::new("conv-failed");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-conv");
+    let id = "ch_02000018";
+    let (lost, _) = parked_never_replied(&home, &mut conn, id, &launch_of(id));
+
+    let reply = conn.request(json!({
+        "type": "agent_spawn", "child_id": id, "run_id": "r", "name": "worker",
+        "argv": ["/nonexistent/pi"], "cwd": "/tmp", "env": task_env(),
+    }));
+
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    let found = conn.request_ok(json!({"type": "hosted_lookup", "session_file": lost}));
+    assert_eq!(found["hosted"], Value::Null, "{found}");
+    let found = conn.request_ok(json!({"type": "hosted_lookup", "session_id": id}));
+    assert_eq!(found["hosted"]["session_file"], Value::Null, "{found}");
 }

@@ -2498,8 +2498,12 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             cwd,
             env,
             session_file,
-        } => match parent_session(&state, conn_id) {
-            Ok(parent) => {
+            conversation,
+        } => match parent_session(&state, conn_id).and_then(|parent| {
+            let conversation = crate::hosted::Conversation::parse(conversation.as_deref())?;
+            Ok((parent, conversation))
+        }) {
+            Ok((parent, conversation)) => {
                 let hosted = {
                     let st = state.lock().unwrap();
                     st.hosted.clone()
@@ -2517,6 +2521,7 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
                             session_file,
                             cwd,
                             env,
+                            conversation,
                         )
                         .await,
                 )
@@ -2530,9 +2535,12 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             text,
             source,
             since,
-        } => match authorize_agent(&state, conn_id, &child_id, true) {
+            conversation,
+        } => match authorize_agent(&state, conn_id, &child_id, true)
+            .and_then(|()| crate::hosted::Conversation::parse(conversation.as_deref()))
+        {
             Err(e) => respond(&tx, &id, Err::<serde_json::Value, _>(e)).await,
-            Ok(()) => {
+            Ok(conversation) => {
                 let hosted = {
                     let st = state.lock().unwrap();
                     st.hosted.clone()
@@ -2546,7 +2554,14 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
                     &tx,
                     &id,
                     hosted
-                        .rpc(&child_id, &op, &text, &source, since.as_deref())
+                        .rpc(
+                            &child_id,
+                            &op,
+                            &text,
+                            &source,
+                            since.as_deref(),
+                            conversation,
+                        )
                         .await,
                 )
                 .await

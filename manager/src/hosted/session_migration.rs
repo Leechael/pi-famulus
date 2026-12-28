@@ -8,6 +8,7 @@
 //! on the list.
 
 use super::claims::canonical;
+use super::start::Plan;
 use super::Hosted;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -58,21 +59,6 @@ pub(super) fn repointed(archive: &Path, session_file: &str) -> Option<String> {
 /// The flat directory the extension passes as `--session-dir`.
 pub fn archive_dir(home: &Path) -> PathBuf {
     home.join("agents").join("sessions")
-}
-
-/// Whether `path` holds a conversation. pi starts an empty one over a
-/// zero-length file, so such a file is as good as missing.
-fn holds_session(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
-}
-
-/// Whether [`session_argv`] can open the recorded `session_file`.
-pub(super) fn session_exists(cwd: &str, archive: &Path, session_file: &str) -> bool {
-    let path = Path::new(cwd).join(session_file);
-    holds_session(&path)
-        || path
-            .file_name()
-            .is_some_and(|name| holds_session(&archive.join(name)))
 }
 
 /// A directory with the name pi gives a cwd's sessions.
@@ -168,41 +154,32 @@ pub(super) fn session_file_of(argv: &[String]) -> Option<String> {
         .map(|f| f.value)
 }
 
-/// The argv to start a child with. `recorded` is the session file in the
-/// daemon's record of the child and `named` the one the request says it is to
-/// open (older extensions say it only in argv's `--session`): the first of
-/// these must be opened, at its own path or under the same base name in the
-/// archive, or the spawn fails; a start without it would be an empty
-/// conversation. pi is then given exactly that file as its only session flag.
-/// With none, this is a launch and argv stays as sent. A file is never chosen
-/// by child id: ids are unique only in memory. `cwd` resolves a relative path.
-pub fn session_argv(
+/// The argv to start a child with, as `plan` decided. A file to open is pi's
+/// only session flag. A launch stays as sent, unless a name for a lost file
+/// was dropped: then a command without `--session-id`, or with a `--session`,
+/// gets a first launch's flags.
+pub(super) fn session_argv(
     mut argv: Vec<String>,
-    cwd: &str,
+    plan: &Plan,
     archive: &Path,
-    recorded: Option<&str>,
-    named: Option<&str>,
-) -> Result<Vec<String>, String> {
+    child_id: &str,
+) -> Vec<String> {
     let flags = session_flags(&argv);
-    let explicit = flags.iter().find(|f| f.name == "--session");
-    let Some(wanted) = recorded.or(named).or(explicit.map(|f| f.value.as_str())) else {
-        return Ok(argv);
-    };
-    let path = Path::new(cwd).join(wanted);
-    let file = if holds_session(&path) {
-        wanted.to_string()
-    } else {
-        path.file_name()
-            .map(|name| archive.join(name))
-            .filter(|moved| holds_session(moved))
-            .ok_or_else(|| {
-                format!("session file {wanted} is gone or empty and not in the archive; not starting an empty session")
-            })?
-            .to_string_lossy()
-            .into_owned()
-    };
-    replace_session_flags(&mut argv, &flags, ["--session".to_string(), file]);
-    Ok(argv)
+    match plan {
+        Plan::Open { file, .. } => {
+            replace_session_flags(&mut argv, &flags, ["--session".to_string(), file.clone()]);
+        }
+        Plan::Launch { lost: true }
+            if flags.iter().any(|f| f.name == "--session")
+                || !flags.iter().any(|f| f.name == "--session-id") =>
+        {
+            let dir = archive.to_string_lossy().into_owned();
+            let launch = ["--session-dir", &dir, "--session-id", child_id].map(String::from);
+            replace_session_flags(&mut argv, &flags, launch);
+        }
+        Plan::Launch { .. } => {}
+    }
+    argv
 }
 
 /// Put `new` where pi's session flags `flags` are: directly after `--mode
@@ -226,40 +203,6 @@ fn replace_session_flags(
     }
     let at = at.min(argv.len());
     argv.splice(at..at, new);
-}
-
-/// Whether `name` means the session file `file`: the same path, or the one
-/// [`session_argv`] would look for in the archive instead.
-pub(super) fn names_session(cwd: &str, archive: &Path, file: &str, name: &str) -> bool {
-    let real = |path: &str| canonical(&Path::new(cwd).join(path));
-    let name = real(name);
-    name == real(file)
-        || Path::new(file)
-            .file_name()
-            .is_some_and(|base| name == canonical(&archive.join(base)))
-}
-
-/// The argv to start afresh a child whose session file `lost` holds nothing
-/// and never did: a `--session` naming it is dropped, and argv without one
-/// naming another file, or a `--session-id`, gets a first launch's flags.
-pub(super) fn relaunch_argv(
-    mut argv: Vec<String>,
-    cwd: &str,
-    archive: &Path,
-    lost: &str,
-    child_id: &str,
-) -> Vec<String> {
-    let flags = session_flags(&argv);
-    let keeps = match flags.iter().find(|f| f.name == "--session") {
-        Some(open) => !names_session(cwd, archive, lost, &open.value),
-        None => flags.iter().any(|f| f.name == "--session-id"),
-    };
-    if !keeps {
-        let dir = archive.to_string_lossy().into_owned();
-        let launch = ["--session-dir", &dir, "--session-id", child_id].map(String::from);
-        replace_session_flags(&mut argv, &flags, launch);
-    }
-    argv
 }
 
 /// What one pass did, by child id.
@@ -754,6 +697,7 @@ impl Migration {
 
 #[cfg(test)]
 mod tests {
+    use super::super::start::{decide, Conversation, Facts};
     use super::*;
     use std::time::{Duration, SystemTime};
 
@@ -1274,6 +1218,28 @@ mod tests {
         parts.iter().map(|s| s.to_string()).collect()
     }
 
+    /// An `agent_spawn` of an older extension for a child that had a turn if
+    /// a file is on record.
+    fn start_argv(
+        archive: &Path,
+        argv: Vec<String>,
+        recorded: Option<&str>,
+        named: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let asked = session_file_of(&argv);
+        let facts = Facts {
+            cwd: "/w",
+            archive,
+            had_turn: recorded.is_some(),
+            recorded,
+            named,
+            argv_named: asked.as_deref(),
+            requested: true,
+        };
+        let plan = decide(Conversation::Unsaid, &facts).map_err(|e| e.message)?;
+        Ok(session_argv(argv, &plan, archive, "ch_0000000a"))
+    }
+
     #[test]
     fn a_session_is_opened_by_path_or_not_at_all() {
         let home = temp("argv");
@@ -1288,7 +1254,7 @@ mod tests {
         let here = path(home.join("old/here.jsonl"));
         fs::write(&here, "{}").unwrap();
         let run = |parts: &[&str], recorded: Option<&str>| {
-            session_argv(argv(parts), "/w", &archive, recorded, None)
+            start_argv(&archive, argv(parts), recorded, None)
         };
         let as_sent = |parts: &[&str]| assert_eq!(run(parts, None), Ok(argv(parts)));
 
@@ -1323,8 +1289,10 @@ mod tests {
             "n",
         ];
         assert_eq!(run(&by_id, Some(&gone)), Ok(by_path));
+        // Never over another conversation that is there, too.
+        assert!(run(&["pi", "--session", &moved], Some(&here)).is_err());
         assert_eq!(
-            run(&["pi", "--session", &moved], Some(&here)),
+            run(&["pi", "--session", &nowhere], Some(&here)),
             Ok(argv(&["pi", "--session", &here]))
         );
         assert_eq!(
@@ -1352,9 +1320,8 @@ mod tests {
             all.extend(argv(rest));
             all
         };
-        let run = |rest: &[&str], named: Option<&str>| {
-            session_argv(wrap(rest), "/w", &archive, None, named)
-        };
+        let run =
+            |rest: &[&str], named: Option<&str>| start_argv(&archive, wrap(rest), None, named);
 
         let launch = ["--mode", "rpc", "--session-id", "x"];
         assert_eq!(run(&launch, None), Ok(wrap(&launch)));

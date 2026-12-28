@@ -35,6 +35,10 @@ pub const E_VERSION: &str = "E_VERSION";
 pub const E_SESSION_REQUIRED: &str = "E_SESSION_REQUIRED";
 pub const E_FORBIDDEN: &str = "E_FORBIDDEN";
 pub const E_INTERNAL: &str = "E_INTERNAL";
+/// A prompt that needs the child's conversation, and there is none to resume.
+pub const E_NO_SESSION: &str = "E_NO_SESSION";
+/// A prompt for a child without a conversation, and it has one.
+pub const E_SESSION_EXISTS: &str = "E_SESSION_EXISTS";
 /// `E_INTERNAL` message for requests (hello included) during graceful
 /// shutdown. Clients wait for that manager to exit, then spawn a successor.
 pub const SHUTTING_DOWN: &str = "manager is shutting down";
@@ -486,6 +490,10 @@ pub enum RequestKind {
         /// record's file still comes first.
         #[serde(default)]
         session_file: Option<String>,
+        /// `required` | `fresh`: what the prompt assumes of the child's
+        /// conversation. Absent from an older extension.
+        #[serde(default)]
+        conversation: Option<String>,
     },
     /// Write one RPC command to a hosted subagent. Respawns a parked one.
     AgentInput {
@@ -499,6 +507,9 @@ pub enum RequestKind {
         source: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<String>,
+        /// As for `agent_spawn`; refused without delivering anything.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
     },
     AgentWatch {
         child_id: String,
