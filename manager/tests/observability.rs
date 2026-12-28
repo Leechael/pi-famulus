@@ -3041,6 +3041,8 @@ fn a_daemon_that_idles_out_before_its_first_sweep_sweeps_on_the_way() {
     c.hello_cli();
     drop(c);
     home.advance("idle", 5_000);
+    // The sweep waits for the reconnect grace, the first tick's wait.
+    home.advance("sweep-grace", 5_000);
     let status = poll_until(S(10), || daemon.try_wait().unwrap());
     assert!(status.is_some_and(|s| s.success()), "daemon did not exit");
     assert!(!stale.exists(), "left for a daemon that never gets there");

@@ -302,6 +302,11 @@ impl Migration {
         }
     }
 
+    /// Whether there is any directory to move files from.
+    pub(crate) fn has_directories(&self) -> bool {
+        !self.dirs.is_empty()
+    }
+
     /// Child session files under the known directories. A directory with pi's
     /// per-cwd name stands for the per-cwd directories of its sessions root.
     /// The second value: a directory that is there but could not be read, so

@@ -1772,12 +1772,13 @@ fn spawn_session_gc(state: &Shared) {
     ));
     let first_wait = every.min(FIRST_SWEEP_MAX);
     let sweeper = Arc::new(SessionSweeper {
-        archive_from_ms: clock.now_ms() + first_wait.as_millis() as u64,
+        sweep_from_ms: clock.now_ms() + first_wait.as_millis() as u64,
         retention_ms: retention,
         empty_retention_ms: empty_retention,
         archive_retention_ms: subagent_session_retention,
         migration: Default::default(),
         swept: Default::default(),
+        idle_sweep: Default::default(),
     });
     state.lock().unwrap().sweeper = Some(sweeper.clone());
     // Discovered by the load, before this daemon accepted anyone.
@@ -1828,10 +1829,12 @@ struct SessionSweeper {
     empty_retention_ms: u64,
     archive_retention_ms: u64,
     migration: Arc<tokio::sync::Mutex<Option<crate::hosted::session_migration::Migration>>>,
-    /// Before this, on the daemon clock, no session archive is removed: the
-    /// pis of a daemon just started have not said what they have open. It is
-    /// when the periodic loop first sweeps.
-    archive_from_ms: u64,
+    /// Before this, on the daemon clock, the idle-exit sweep removes and moves
+    /// no session directory or file: the pis of a daemon just started have not
+    /// said what they have open. It is when the periodic loop first sweeps.
+    sweep_from_ms: u64,
+    /// Held by the idle-exit sweep under way.
+    idle_sweep: tokio::sync::Mutex<()>,
     /// A session sweep has completed in this daemon lifetime.
     swept: std::sync::atomic::AtomicBool,
 }
@@ -1842,8 +1845,25 @@ async fn sweep_before_idle_exit(state: Shared) {
     let Some(sweeper) = state.lock().unwrap().sweeper.clone() else {
         return;
     };
+    // One at a time: a later idle period waits for the sweep of an earlier
+    // one, which may be waiting below, and does not exit past it.
+    let _one = sweeper.idle_sweep.lock().await;
     if sweeper.swept.load(std::sync::atomic::Ordering::Acquire) {
         return;
+    }
+    let (home, clock) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), st.clock.clone())
+    };
+    let early = sweeper.sweep_from_ms.saturating_sub(clock.now_ms());
+    if early > 0 {
+        // The exit waits for the grace only if there is something to do.
+        if !anything_to_sweep(&state, &sweeper).await {
+            return;
+        }
+        clock
+            .sleep("sweep-grace", Duration::from_millis(early))
+            .await;
     }
     run_session_gc(
         &state,
@@ -1859,25 +1879,6 @@ async fn sweep_before_idle_exit(state: Shared) {
     )
     .await;
     let retention_ms = sweeper.archive_retention_ms;
-    let (home, clock) = {
-        let st = state.lock().unwrap();
-        (st.home.clone(), st.clock.clone())
-    };
-    let early = sweeper.archive_from_ms.saturating_sub(clock.now_ms());
-    if early > 0 {
-        // The exit waits for the grace only if there is something to remove.
-        let home = home.clone();
-        let expired = tokio::task::spawn_blocking(move || {
-            !crate::gc::scan_subagent_sessions(&home, retention_ms).is_empty()
-        })
-        .await;
-        if !expired.unwrap_or_default() {
-            return;
-        }
-        clock
-            .sleep("archive-grace", Duration::from_millis(early))
-            .await;
-    }
     let (hosted, held) = {
         let st = state.lock().unwrap();
         (st.hosted.clone(), st.sweeps_held())
@@ -1895,6 +1896,32 @@ async fn sweep_before_idle_exit(state: Shared) {
     // Not under the state lock, which a temporary guard would keep.
     let home = state.lock().unwrap().home.clone();
     log_removed_archives(&home, removed);
+}
+
+/// Whether a sweep now would find a session to remove, a directory to migrate
+/// from, or an expired session archive. Reads and changes nothing on disk.
+async fn anything_to_sweep(state: &Shared, sweeper: &SessionSweeper) -> bool {
+    let migrating = sweeper.migration.lock().await;
+    if migrating.as_ref().is_some_and(|m| m.has_directories()) {
+        return true;
+    }
+    drop(migrating);
+    let (home, keep) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), active_session_ids_locked(&st))
+    };
+    let (retention, empty, archive) = (
+        sweeper.retention_ms,
+        sweeper.empty_retention_ms,
+        sweeper.archive_retention_ms,
+    );
+    tokio::task::spawn_blocking(move || {
+        !crate::gc::scan_subagent_sessions(&home, archive).is_empty()
+            || !crate::gc::scan_tiered(&home, &keep, retention, empty, &mut Default::default())
+                .is_empty()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Move up to `limit` expired subagent session archives that nothing uses to
@@ -7432,9 +7459,10 @@ mod tests {
             retention_ms: 86_400_000,
             empty_retention_ms: 86_400_000,
             archive_retention_ms: 86_400_000,
-            archive_from_ms: 0,
+            sweep_from_ms: 0,
             migration: Default::default(),
             swept: Default::default(),
+            idle_sweep: Default::default(),
         });
         let held = sweeper.migration.clone().lock_owned().await;
         {
@@ -7488,9 +7516,10 @@ mod tests {
             retention_ms: 86_400_000,
             empty_retention_ms: 86_400_000,
             archive_retention_ms: 1_000,
-            archive_from_ms: 0,
+            sweep_from_ms: 0,
             migration: Default::default(),
             swept: Default::default(),
+            idle_sweep: Default::default(),
         }));
     }
 
@@ -7621,20 +7650,30 @@ mod tests {
         let file = archived_session(&home, "2026_ch_0000000a.jsonl");
         let state = manual_daemon(&home);
         spawn_session_gc(&state);
-        let sweeper = state.lock().unwrap().sweeper.clone().unwrap();
-        let clock = state.lock().unwrap().clock.clone();
         maybe_arm_idle_timer(&state);
 
         // The idle grace runs out, short of the reconnect grace.
         step_idle(&state).await;
-        until("the session sweep", || {
-            sweeper.swept.load(std::sync::atomic::Ordering::Acquire)
-        })
-        .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(file.exists(), "swept before the reconnect grace");
         assert!(!state.lock().unwrap().shutdown);
 
+        idle_exit(&state).await;
+        assert!(!file.exists(), "left in the archive");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A sweeper whose reconnect grace ends at 60 s on the daemon clock.
+    fn sweeper_in_grace(state: &Shared, sweep: impl FnOnce(&mut SessionSweeper)) {
+        sweeper_over(state);
+        let mut st = state.lock().unwrap();
+        let sweeper = Arc::get_mut(st.sweeper.as_mut().unwrap()).unwrap();
+        sweeper.sweep_from_ms = 60_000;
+        sweep(sweeper);
+    }
+
+    async fn idle_exit(state: &Shared) {
+        let clock = state.lock().unwrap().clock.clone();
         until("the idle exit", || {
             clock
                 .manual()
@@ -7643,6 +7682,67 @@ mod tests {
             state.lock().unwrap().shutdown
         })
         .await;
+    }
+
+    /// Run the idle grace out, and give what it starts the time to be done.
+    async fn idle_period_in_grace(state: &Shared) {
+        maybe_arm_idle_timer(state);
+        step_idle(state).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_exit_waits_for_the_reconnect_grace_to_sweep_sessions() {
+        let home = gc_home("idle-early-session");
+        let session = home.join("sessions/s");
+        std::fs::create_dir_all(&session).unwrap();
+        let state = manual_daemon(&home);
+        sweeper_in_grace(&state, |sweeper| sweeper.empty_retention_ms = 0);
+
+        idle_period_in_grace(&state).await;
+        assert!(session.is_dir(), "swept before the reconnect grace");
+        assert!(!state.lock().unwrap().shutdown);
+
+        idle_exit(&state).await;
+        assert!(!session.exists(), "left behind");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn an_idle_exit_waits_for_the_reconnect_grace_to_migrate() {
+        let legacy = LegacyHome::new("idle-early-migration");
+        let file = legacy.child("ch_0000000a", false, 2);
+        let state = manual_daemon(&legacy.home);
+        let migration = crate::hosted::session_migration::Migration::discover(&legacy.home);
+        sweeper_in_grace(&state, |sweeper| {
+            sweeper.archive_retention_ms = 60 * 86_400_000;
+            sweeper.migration = Arc::new(tokio::sync::Mutex::new(Some(migration)));
+        });
+
+        idle_period_in_grace(&state).await;
+        legacy.assert_kept(&file, "ch_0000000a");
+        assert!(!state.lock().unwrap().shutdown);
+
+        idle_exit(&state).await;
+        assert!(legacy.archived(&file).is_file(), "never migrated");
+    }
+
+    /// The second idle period finds the first one's sweep still waiting.
+    #[tokio::test]
+    async fn a_second_idle_period_does_not_exit_past_a_waiting_sweep() {
+        let home = gc_home("idle-twice");
+        let file = archived_session(&home, "2026_ch_0000000a.jsonl");
+        let state = manual_daemon(&home);
+        sweeper_in_grace(&state, |_| {});
+
+        idle_period_in_grace(&state).await;
+        // A connection comes, which aborts the timer, and goes.
+        state.lock().unwrap().idle_timer.take().unwrap().abort();
+        idle_period_in_grace(&state).await;
+        assert!(!state.lock().unwrap().shutdown, "exited past the sweep");
+        assert!(file.exists());
+
+        idle_exit(&state).await;
         assert!(!file.exists(), "left in the archive");
         let _ = std::fs::remove_dir_all(&home);
     }

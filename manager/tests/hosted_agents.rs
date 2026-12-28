@@ -887,7 +887,7 @@ fn a_child_spawned_from_its_record_keeps_its_file_when_pi_dies_at_once() {
 /// the sweep waits for the reconnect grace, the first tick's wait.
 fn idle_exit_with_sweep(home: &Home) {
     home.advance("idle", 5_000);
-    home.advance("archive-grace", 5_000);
+    home.advance("sweep-grace", 5_000);
 }
 
 /// Where every pi run is shorter than the daemon's first tick, the way out
