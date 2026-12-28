@@ -49,6 +49,9 @@ import {
   withAbort,
 } from "./shell-exec";
 
+/** After a timeout or abort kill, how long to still read output. */
+const LOCAL_KILL_GRACE_MS = 500;
+
 /** Same limits as the built-in bash tool. */
 const MAX_LINES = SHELL_MAX_LINES;
 const MAX_BYTES = SHELL_MAX_BYTES;
@@ -216,6 +219,8 @@ async function executeLocal(
         env: process.env,
         stdio: [viaStdin ? "pipe" : "ignore", "pipe", "pipe"],
         windowsHide: true,
+        // Its own process group, so a timeout or abort reaches what it started.
+        detached: process.platform !== "win32",
       });
       if (viaStdin) {
         // Swallow EPIPE if the shell exits before consuming stdin (pi's runner does the same).
@@ -226,19 +231,28 @@ async function executeLocal(
       let timedOut = false;
       let aborted = false;
       let timer: ClockTimer | null = null;
+      let graceTimer: ClockTimer | null = null;
       const finish = (exitCode: number | null, killSignal: string | null) => {
         if (settled) return;
         settled = true;
         if (timer !== null) clock.clearTimeout(timer);
+        if (graceTimer !== null) clock.clearTimeout(graceTimer);
         signal?.removeEventListener("abort", onAbort);
         resolve({ exitCode, signal: killSignal, timedOut, aborted });
       };
       const kill = () => {
         try {
-          child.kill("SIGTERM");
+          if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
         } catch {
           // already dead
         }
+        // A descendant that left the group can hold the pipes open for good.
+        graceTimer ??= clock.setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode, child.signalCode);
+        }, LOCAL_KILL_GRACE_MS);
       };
       const onAbort = () => {
         aborted = true;
@@ -253,6 +267,7 @@ async function executeLocal(
           : null;
       if (timer !== null) clock.unref?.(timer);
       signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
       collector.attach(child.stdout, child.stderr);
       child.on("error", (err) => {
         if (timer !== null) clock.clearTimeout(timer);
