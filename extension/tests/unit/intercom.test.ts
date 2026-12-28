@@ -1122,3 +1122,74 @@ describe("intercom behaviour", () => {
     expect(notices.filter((m) => /Remove the legacy messaging plugin/.test(m)).length).toBe(1);
   });
 });
+
+describe("a truncated session list", () => {
+  const sessions = [
+    { id: "pi/target-session", name: "self" },
+    { id: "pi/aaa", name: "review", harness: "pi", status: "idle" },
+  ];
+
+  async function start(truncated: boolean) {
+    const h = harness({ reply: (req) => (req.op === "list" ? { sessions, ...(truncated ? { truncated } : {}) } : undefined) });
+    let provider: any;
+    const ctx = { ...h.ctx, ui: { ...h.ctx.ui, addAutocompleteProvider(factory: any) {
+      provider = factory({ getSuggestions: async () => null, applyCompletion: vi.fn() });
+    } } };
+    await h.emit("session_start", {}, ctx);
+    const send = (args: Record<string, unknown>) => h.pi.tools.get("SendMessage").execute("1", args);
+    const sent = () => h.fake.requests.filter((r) => r.op === "send" || r.op === "subscribe_idle").map((r) => r.to);
+    const complete = async (line: string) =>
+      (await provider.getSuggestions([line], 0, line.length, { signal: new AbortController().signal })).items[0];
+    const note = async (text: string): Promise<string> =>
+      (await h.emit("input", { source: "interactive", text }, ctx)).text;
+    return { h, send, sent, complete, note };
+  }
+
+  // "pi/aa" is not listed and is a prefix of a row that is.
+  it.each(["pi/aaa", "pi/aa", "claude/gone", "pi/gone@u@bbox"])("sends the session id %s on as written", async (id) => {
+    const { send, sent } = await start(true);
+    const result = await send({ to: id, message: "hi", notify_when_idle: true });
+    expect(result.isError).toBeUndefined();
+    expect(sent()).toEqual([id, id]);
+  });
+
+  it.each(["review", "rev", "cut-away", "feature/review"])("asks for the id instead of resolving the name %s", async (name) => {
+    const { send, sent } = await start(true);
+    const result = await send({ to: name, message: "hi", notify_when_idle: true });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("session list is incomplete");
+    expect(result.content[0].text).toContain("exact session id");
+    expect(sent()).toEqual([]);
+  });
+
+  it("resolves a name from a complete list", async () => {
+    const { send, sent } = await start(false);
+    expect((await send({ to: "rev", message: "hi" })).isError).toBeUndefined();
+    expect(sent()).toEqual(["pi/aaa"]);
+  });
+
+  it.each([true, false])("says in ListSessions when rows are missing (truncated: %s)", async (truncated) => {
+    const { h } = await start(truncated);
+    const tool = h.pi.tools.get("ListSessions");
+    for (const query of [undefined, "nothing-like-this"]) {
+      const reply = (await tool.execute("1", { query })).content[0].text;
+      expect(reply.includes("incomplete")).toBe(truncated);
+    }
+  });
+
+  it.each([true, false])("completes to the id when the name cannot be resolved (truncated: %s)", async (truncated) => {
+    const { complete } = await start(truncated);
+    const item = await complete("@rev");
+    expect(item.label).toBe("@review");
+    expect(item.value).toBe(truncated ? '@"pi/aaa"' : "@review");
+  });
+
+  it.each([true, false])("notes no id for a name mention from a cut list (truncated: %s)", async (truncated) => {
+    const { note } = await start(truncated);
+    const byName = await note("ask @review");
+    expect(byName.includes("pi/aaa")).toBe(!truncated);
+    expect(byName.includes('"unresolved":true')).toBe(truncated);
+    expect(byName.includes("incomplete")).toBe(truncated);
+    expect(await note('ask @"pi/aaa"')).toContain('"id":"pi/aaa"');
+  });
+});
