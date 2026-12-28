@@ -79,7 +79,7 @@ import { HerdrStatusReporter } from "./herdr-status";
 import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
 import { openAttachView, registerAttachCommand } from "./tui/attach-command";
-import { SubagentRegistry } from "./subagent/registry";
+import { SubagentRegistry, type RunRecord } from "./subagent/registry";
 import { InProcessRunner } from "./subagent/runner";
 import { createSubagentTool } from "./subagent/tool";
 import { createTaskListTool, createTaskOutputTool, createTaskStopTool } from "./task-tools";
@@ -1010,24 +1010,14 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     return { ...plan, task: wholePrompt(rec.prompt_head) };
   };
   const recordSources = {
-    recordedChildrenNamed: (name: string) => {
+    recordedRuns: (): RunRecord[] => {
       const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
       if (!sid) return [];
-      const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true });
-      if (records.some((rec) => rec.child_id === name)) return [];
-      return records.filter((rec) => rec.name === name).map((rec) => rec.child_id);
-    },
-    readChildRecord: (childId: string) => {
-      const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
-      if (!rec) return undefined;
-      const run = loadAgentChildRecords(home, { sessionId: rec.session_id, includeTerminal: true });
-      return runRecordOf(rec.run_id, run.filter((other) => other.run_id === rec.run_id));
-    },
-    readRunRecord: (runId: string) => {
-      const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
-      if (!sid) return undefined;
-      const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true }).filter((rec) => rec.run_id === runId);
-      return records.length ? runRecordOf(runId, records) : undefined;
+      const runs = new Map<string, AgentChildRecord[]>();
+      for (const rec of loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true })) {
+        runs.set(rec.run_id, [...(runs.get(rec.run_id) ?? []), rec]);
+      }
+      return [...runs].map(([runId, records]) => runRecordOf(runId, records));
     },
   };
   const recoverChild = async (childId: string, plan?: RevivalPlan) => {
@@ -1073,7 +1063,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     revive: async (childId, message) => {
       const registry = subagentRegistry;
       if (!registry) return message;
-      const found = resolveTarget({ held: () => registry.list(), ...recordSources }, { childId });
+      const found = resolveTarget({ held: () => registry.list(), recorded: recordSources.recordedRuns }, { childId });
       if (!found) return message;
       const revived = await reviveChild(
         { registry, recoverChild, planRevival: planRecordedRevival, resolveAgent: resolveChildAgent },

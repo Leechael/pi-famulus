@@ -11,11 +11,8 @@ import { runStatusOf } from "./stored-run";
 
 export interface ResolveSources {
   held: () => readonly RunRecord[];
-  /** Ids of this session's recorded children called `name`; none for a child id. */
-  recordedChildrenNamed?: (name: string) => string[];
-  /** The recorded run that holds the child with this id. */
-  readChildRecord?: (childId: string) => RunRecord | undefined;
-  readRunRecord?: (runId: string) => RunRecord | undefined;
+  /** This session's recorded runs. Reading them scans the records directory. */
+  recorded?: () => readonly RunRecord[];
 }
 
 export interface Resolved {
@@ -33,8 +30,11 @@ export function resolveTarget(
   sources: ResolveSources,
   { runId, childId: value }: { runId?: string; childId?: string },
 ): Resolved | undefined {
+  // One scan per lookup, and only when the lookup needs the records.
+  let records: readonly RunRecord[] | undefined;
+  const recorded = () => (records ??= sources.recorded?.() ?? []);
   if (runId) {
-    const run = mergedRun(sources, runId);
+    const run = mergedRun(sources, recorded(), runId);
     if (!run) return undefined;
     if (!value) return { run };
     const childId = pickChild(value, run.children.map((c) => c.childId), () =>
@@ -49,13 +49,15 @@ export function resolveTarget(
   const held = sources.held();
   const children = held.flatMap((run) => run.children);
   // Matching no held child and no name, the value can only be a recorded id.
-  const childId = pickChild(value, children.map((c) => c.childId), () => [
-    ...children.filter((c) => c.name === value).map((c) => c.childId),
-    ...(sources.recordedChildrenNamed?.(value) ?? []),
-  ]) ?? value;
-  const owner = held.find((run) => run.children.some((c) => c.childId === childId))?.runId ??
-    sources.readChildRecord?.(childId)?.runId;
-  const run = owner === undefined ? undefined : mergedRun(sources, owner);
+  const childId = pickChild(value, children.map((c) => c.childId), () => {
+    const stored = recorded().flatMap((run) => run.children);
+    // A recorded id, like a held one, is never taken for a name.
+    if (stored.some((c) => c.childId === value)) return [];
+    return [...children, ...stored].filter((c) => c.name === value).map((c) => c.childId);
+  }) ?? value;
+  const holds = (run: RunRecord) => run.children.some((c) => c.childId === childId);
+  const owner = (held.find(holds) ?? recorded().find(holds))?.runId;
+  const run = owner === undefined ? undefined : mergedRun(sources, recorded(), owner);
   if (!run?.children.some((c) => c.childId === childId)) {
     throw new Error(`unknown child "${value}" (no run in this session holds it)`);
   }
@@ -76,9 +78,9 @@ export function pickChild(value: string, ids: readonly string[], named: () => st
   return matches[0];
 }
 
-function mergedRun(sources: ResolveSources, runId: string): RunRecord | undefined {
+function mergedRun(sources: ResolveSources, records: readonly RunRecord[], runId: string): RunRecord | undefined {
   const held = sources.held().find((run) => run.runId === runId);
-  const stored = sources.readRunRecord?.(runId);
+  const stored = records.find((run) => run.runId === runId);
   if (!held) return stored;
   if (!stored) return held;
   const live = new Map(held.children.map((c) => [c.childId, c]));

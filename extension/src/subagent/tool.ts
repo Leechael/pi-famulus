@@ -140,14 +140,10 @@ export interface SubagentToolDeps {
   registerResumeWatch?: (watch: (childId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string, plan?: RevivalPlan) => Promise<RunRecord | undefined>;
-  /** Ids of this session's recorded children called `name`; none for a child id. */
-  recordedChildrenNamed?: (name: string) => string[];
   /** Set for a child that never had a conversation; no side effects. */
   planRevival?: (childId: string) => Promise<RevivalPlan | undefined>;
-  /** The disk record's view of a child this session no longer holds; no side effects. */
-  readChildRecord?: (childId: string) => RunRecord | undefined;
-  /** The same for a run id. */
-  readRunRecord?: (runId: string) => RunRecord | undefined;
+  /** The disk records' view of this session's runs; no side effects. */
+  recordedRuns?: () => RunRecord[];
   /** Persist that a subagent-done wake still needs to reach the session file. */
   onTerminalWake?: (run: RunRecord) => void;
   /** Operator path when in-process inject retries are exhausted. */
@@ -629,9 +625,7 @@ export function createSubagentTool(
 
     const sources = {
       held: () => registry.list(),
-      recordedChildrenNamed: deps.recordedChildrenNamed,
-      readChildRecord: deps.readChildRecord,
-      readRunRecord: deps.readRunRecord,
+      recorded: deps.recordedRuns,
     };
     const ids = { runId: params.run_id, childId: params.child_id };
     const found = resolveTarget(sources, ids);
