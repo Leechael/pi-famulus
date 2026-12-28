@@ -216,11 +216,12 @@ pub(super) struct SessionTarget<'a> {
 }
 impl<'a> SessionTarget<'a> {
     pub(super) fn parse(token: &'a str) -> Self {
-        // Split only a qualified session ID; names may contain '@', and a
-        // machine label can itself be a full machine ID (name@host).
+        // Split only a qualified session ID, what a send takes for one; names
+        // may contain '@', and a machine label can itself be a full machine
+        // ID (name@host).
         let (id, label) = token
             .split_once('@')
-            .filter(|(id, _)| valid_intercom_id(id))
+            .filter(|(id, _)| full_session_id(id))
             .map_or((token, None), |(id, label)| (id, Some(label)));
         Self { token, id, label }
     }
@@ -1370,6 +1371,28 @@ mod tests {
             target_row(&rows, "project@team", false).unwrap()["id"],
             "pi/actual"
         );
+    }
+    /// What is an id is `full_session_id`'s to say, as for a send.
+    #[test]
+    fn only_a_full_session_id_qualifies_a_target() {
+        let rows = vec![
+            json!({"id":"webhook/my:hook","machine_id":"host","name":"hook"}),
+            json!({"id":"pi/decoy","name":"webhook/my:hook@host"}),
+            json!({"id":"pi/branch","name":"feat/auth@v2"}),
+            json!({"id":"pi/plain","name":"release+notes"}),
+            json!({"id":"pi/at","name":"notes@home"}),
+        ];
+        for (target, id) in [
+            ("webhook/my:hook@host", "webhook/my:hook"),
+            ("webhook/my:hook", "webhook/my:hook"),
+            ("feat/auth@v2", "pi/branch"),
+            ("pi/plain", "pi/plain"),
+            ("notes@home", "pi/at"),
+        ] {
+            let row = target_row(&rows, target, false).map(|row| row["id"].clone());
+            assert_eq!(row, Ok(json!(id)), "{target}");
+        }
+        assert!(target_row(&rows, "webhook/my:hook@elsewhere", false).is_err());
     }
     #[test]
     fn qualified_target_requires_an_exact_session_id_and_machine_label() {
