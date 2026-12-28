@@ -32,6 +32,8 @@ interface FakeManager {
   holdNextAcquire(): void;
   releaseHeldAcquire(): void;
   refuseFor(ms: number): Promise<void>;
+  /** The next hello reply is followed, in the same write, by `session_rebound`. */
+  reboundAfterNextHello(): void;
   close(): Promise<void>;
 }
 
@@ -41,6 +43,8 @@ function encodeFrame(message: Record<string, unknown>): Buffer {
   header.writeUInt32BE(payload.length, 0);
   return Buffer.concat([header, payload]);
 }
+
+const REBOUND = { v: 1, type: "event", event: "session_rebound" };
 
 /** Start a fake manager that answers hello/start/wait/output/stop/list/watch. */
 async function startFakeManager(home: string): Promise<FakeManager> {
@@ -54,6 +58,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
   let protocol: number | undefined = 4;
   let helloWithoutId = false;
   let holdAcquire = false;
+  let reboundNext = false;
   let heldAcquire: { message: Record<string, unknown>; socket: net.Socket } | null = null;
 
   const server = net.createServer((socket) => {
@@ -77,7 +82,10 @@ async function startFakeManager(home: string): Promise<FakeManager> {
           return;
         }
         const reply = handleRequest(msg, socket);
-        if (reply) socket.write(encodeFrame(reply));
+        if (reply && msg.type === "hello" && reboundNext) {
+          reboundNext = false;
+          socket.write(Buffer.concat([encodeFrame(reply), encodeFrame(REBOUND)]));
+        } else if (reply) socket.write(encodeFrame(reply));
       }
     });
     socket.on("close", () => sockets.delete(socket));
@@ -202,6 +210,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
       await new Promise((resolve) => setTimeout(resolve, ms));
       await new Promise<void>((resolve) => server.listen(socketPath, resolve));
     },
+    reboundAfterNextHello: () => { reboundNext = true; },
     close: () =>
       new Promise<void>((resolve) => {
         for (const s of sockets) s.destroy();
@@ -596,6 +605,7 @@ describe("ManagerClient (integration, fake manager)", () => {
     ]);
   const startOf = (command: string) => client.start({ kind: "shell", command, cwd: "/tmp", env: {} });
   const written = (command: string) => fake.received.filter((m) => m.command === command).length;
+  const writtenTypes = () => fake.received.map((m) => m.type);
 
   it("sends a request made while the first connect is under way, once", async () => {
     const connected = client.connect();
@@ -611,6 +621,52 @@ describe("ManagerClient (integration, fake manager)", () => {
     const start = outcomeOf(startOf("echo never"));
     await expect(connected).resolves.toBe(false);
     await expect(start).resolves.toEqual({ error: "pi-famulus not connected" });
+  }, 10000);
+
+  it.each([
+    ["ensureAvailable", () => client.ensureAvailable()],
+    ["connect", () => client.connect()],
+  ])("does not take a taken-over session back through %s", async (_case, again) => {
+    await client.connect();
+    for (const socket of fake.sockets) socket.end(encodeFrame(REBOUND));
+    await vi.waitFor(() => expect(client.isAvailable()).toBe(false));
+    await expect(again()).resolves.toBe(false);
+    await expect(outcomeOf(startOf("echo after"))).resolves.toEqual({ error: "pi-famulus not connected" });
+    expect(writtenTypes()).toEqual(["hello"]);
+    expect(client.lastError()).toContain("taken over");
+  });
+
+  it("writes nothing queued by a first connect that is taken over at once", async () => {
+    let registered = 0;
+    client = new ManagerClient({ home, sessionId: "sess-1", managerPath: null, onRegistered: () => { registered++; } });
+    fake.reboundAfterNextHello();
+    const connected = client.connect();
+    const outcomes = ["echo one", "echo two"].map((command) => outcomeOf(startOf(command)));
+    await expect(connected).resolves.toBe(false);
+    for (const outcome of outcomes) await expect(outcome).resolves.toEqual({ error: "pi-famulus connection lost" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(writtenTypes()).toEqual(["hello"]);
+    expect(registered).toBe(0);
+    expect(client.isRebound()).toBe(true);
+    expect(client.isAvailable()).toBe(false);
+  }, 10000);
+
+  /** Starts made while the connection is away, so that one resend carries them. */
+  const queueStarts = async (...commands: string[]) => {
+    await client.connect();
+    const restored = fake.refuseFor(300);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const outcomes = commands.map((command) => outcomeOf(startOf(command), 5000));
+    return { restored, outcomes };
+  };
+
+  it("rejects the queued requests when the session is taken over as it reconnects", async () => {
+    const { restored, outcomes } = await queueStarts("echo one", "echo two");
+    fake.reboundAfterNextHello();
+    await restored;
+    for (const outcome of outcomes) await expect(outcome).resolves.toEqual({ error: "pi-famulus connection lost" });
+    expect(written("echo one") + written("echo two")).toBe(0);
+    expect(writtenTypes()).toEqual(["hello", "hello"]);
   }, 10000);
 
   it("marks itself unavailable when the manager is unreachable", async () => {
