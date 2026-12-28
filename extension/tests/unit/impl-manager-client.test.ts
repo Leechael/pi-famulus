@@ -588,6 +588,31 @@ describe("ManagerClient (integration, fake manager)", () => {
     await expect(client.list()).resolves.toEqual([]);
   }, 10000);
 
+  /** What the caller of a request got, or `pending` if it got nothing in time. */
+  const outcomeOf = (request: Promise<unknown>, ms = 3000) =>
+    Promise.race([
+      request.then((value) => ({ value }), (error: Error) => ({ error: error.message })),
+      new Promise((resolve) => setTimeout(() => resolve("pending"), ms)),
+    ]);
+  const startOf = (command: string) => client.start({ kind: "shell", command, cwd: "/tmp", env: {} });
+  const written = (command: string) => fake.received.filter((m) => m.command === command).length;
+
+  it("sends a request made while the first connect is under way, once", async () => {
+    const connected = client.connect();
+    const start = outcomeOf(startOf("echo early"));
+    await expect(connected).resolves.toBe(true);
+    await expect(start).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+    expect(written("echo early")).toBe(1);
+  }, 10000);
+
+  it("rejects a request made while a connect that fails is under way", async () => {
+    await fake.close();
+    const connected = client.connect();
+    const start = outcomeOf(startOf("echo never"));
+    await expect(connected).resolves.toBe(false);
+    await expect(start).resolves.toEqual({ error: "pi-famulus not connected" });
+  }, 10000);
+
   it("marks itself unavailable when the manager is unreachable", async () => {
     await fake.close();
     const lone = new ManagerClient({ home, sessionId: "sess-2", managerPath: null });

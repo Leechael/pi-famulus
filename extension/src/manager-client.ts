@@ -525,6 +525,8 @@ export class ManagerClient {
         this.checkStartupOpen();
         this.state = "connected";
         this.lastFailureMessage = "";
+        // Requests made while this connect was under way.
+        this.resendPending();
         this.notifyRegistered();
         return true;
       } catch (err) {
@@ -532,6 +534,8 @@ export class ManagerClient {
         this.lastFailureAt = this.now();
         this.lastFailureMessage = this.startupFailureDetails((err as Error).message);
         this.log(`connect failed: ${this.lastFailureMessage}`);
+        // A running reconnect still owns what is queued.
+        if (!this.reconnecting) this.failAllPending(new Error("pi-famulus not connected"));
         return false;
       } finally {
         if (this.connecting === run) this.connecting = null;
