@@ -830,12 +830,6 @@ impl Hosted {
                 .agents
                 .get_mut(child_id)
                 .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?;
-            if source == "user" {
-                agent.driver = "user".into();
-                agent.last_user_ms = Some(now_ms());
-                agent.user_spoke = true;
-                agent.idle_since = None;
-            }
             let stdin = agent
                 .stdin
                 .clone()
@@ -847,6 +841,14 @@ impl Hosted {
                     crate::proto::E_INTERNAL,
                     "child stdin closed",
                 ));
+            }
+            // Only once it is on its way: a claimed child has no stdin, and
+            // stays `external`.
+            if source == "user" {
+                agent.driver = "user".into();
+                agent.last_user_ms = Some(now_ms());
+                agent.user_spoke = true;
+                agent.idle_since = None;
             }
         }
         if source == "user" {
@@ -1309,13 +1311,9 @@ impl Hosted {
                 return;
             }
             let spoke = agent.user_spoke;
-            // `user` over a claim is input that lost a race with it.
-            if agent.claimers.is_empty() {
-                agent.hand_back_to_parent();
-            } else {
-                agent.driver = "external".into();
-                agent.user_spoke = false;
-            }
+            // No claim to spare here: input reaches no claimed child.
+            agent.hand_back_to_parent();
+            agent.user_spoke = false;
             spoke.then(|| {
                 (
                     agent.parent_session.clone(),
@@ -2704,6 +2702,32 @@ mod tests {
         assert!(record["idle_since"].as_u64().unwrap() >= before);
         assert!(hosted.evict_parked_for_gc(day, 10, 10, before).is_empty());
         assert_eq!(hosted.evict_parked_for_gc(day, 10, 10, later), ["ch_a"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Input from a user that reaches a claimed child too late to be sent,
+    /// as when it was parked and claimed on the way, attaches nobody.
+    #[tokio::test]
+    async fn user_input_that_cannot_be_sent_leaves_a_claimed_child_external() {
+        let (dir, hosted) = trim_home("claim-input");
+        park_at(&hosted, "ch_a", "parent", 100);
+        {
+            let mut g = hosted.inner.lock().unwrap();
+            g.agents.get_mut("ch_a").unwrap().session_file = Some("/s/a.jsonl".into());
+            g.by_file.insert("/s/a.jsonl".into(), "ch_a".into());
+        }
+        hosted.claim_owner(7, "owner", Some("/s/a.jsonl")).unwrap();
+
+        let sent = hosted.rpc_ready("ch_a", "prompt", "hi", "user", None).await;
+
+        assert!(sent.is_err(), "there is no process to take it");
+        assert_eq!(
+            hosted.lookup(Some("ch_a"), None).unwrap().driver,
+            "external"
+        );
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("agents/ch_a.json")).unwrap()).unwrap();
+        assert_eq!(record["driver"], "external");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
