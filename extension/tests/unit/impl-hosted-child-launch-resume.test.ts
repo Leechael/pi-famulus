@@ -5,9 +5,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { ManagerError } from "../../src/manager-client";
+import { sandboxAgentDir } from "../setup/require-hermetic";
 import { agentRecordPath, writeAgentChildRecord } from "../../src/subagent/agent-records";
 import { FakeHostedManager, hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
 import "../../src/index";
@@ -50,7 +50,7 @@ describe("child ids", () => {
     };
     put(join(home, "agents", "sessions"), "aaaaaaaa");
     const { realpathSync } = await import("node:fs");
-    put(join(getAgentDir(), "sessions", `--${realpathSync(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`), "bbbbbbbb");
+    put(join(sandboxAgentDir(), "sessions", `--${realpathSync(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`), "bbbbbbbb");
     seed(sid, "ch_cccccccc");
     const ext = await startHostedExtension({ sessionId: sid, cwd });
     try {

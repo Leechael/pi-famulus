@@ -13,6 +13,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { famulusPaths } from "../../src/config";
+import { requireHermetic } from "../setup/require-hermetic";
+
+// Loading this file without the sandbox must fail before any test runs.
+requireHermetic();
 
 export const MANAGER_BIN =
   process.env.PI_FAMULUS_MANAGER_PATH ??

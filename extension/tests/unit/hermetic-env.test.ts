@@ -11,6 +11,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { getFamulusHome } from "../../src/config";
 import { nativeCacheDir } from "../../src/native-manager.js";
+import { HERMETIC_MARKER, sandboxAgentDir } from "../setup/require-hermetic";
 
 const realHome = userInfo().homedir;
 const sandboxHome = process.env.HOME ?? "";
@@ -59,5 +60,30 @@ describe("hermetic test environment", () => {
     const result = spawnSync(process.execPath, ["-e", probe], { encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ home: sandboxHome, proxy: null, found: [] });
+  });
+
+  it("refuses to give out an agent directory when the setup has not run", () => {
+    const scope = globalThis as { [HERMETIC_MARKER]?: boolean };
+    expect(inside(sandboxHome, sandboxAgentDir())).toBe(true);
+    delete scope[HERMETIC_MARKER];
+    try {
+      expect(() => sandboxAgentDir()).toThrow("run vitest from extension/");
+    } finally {
+      scope[HERMETIC_MARKER] = true;
+    }
+  });
+
+  it("refuses a run started from the repository root before any test", () => {
+    const extension = join(import.meta.dirname, "..", "..");
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(VITEST|TINYPOOL_)/.test(key)));
+    // A test file that touches nothing, in case the refusal is ever lost.
+    const result = spawnSync(
+      process.execPath,
+      [join(extension, "node_modules", "vitest", "vitest.mjs"), "run", "tests/unit/clock.test.ts"],
+      { cwd: join(extension, ".."), env, encoding: "utf8" },
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("run the tests from extension/");
+    expect(result.stdout).not.toContain("passed");
   });
 });

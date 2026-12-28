@@ -11,6 +11,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { requireHermetic } from "../setup/require-hermetic";
+
+// Loading this file without the sandbox must fail before any test runs.
+requireHermetic();
 
 /**
  * A recorded spawn environment. The values sit in a private field, which

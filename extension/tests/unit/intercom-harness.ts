@@ -22,6 +22,10 @@ import os from "node:os";
 import path from "node:path";
 import type { ManagerClient } from "../../src/manager-client";
 import { IntercomError, type IntercomTransport } from "../../src/intercom/transport";
+import { requireHermetic } from "../setup/require-hermetic";
+
+// Loading this file without the sandbox must fail before any test runs.
+requireHermetic();
 
 export interface FakeWaiter {
   req: Record<string, any>;

@@ -24,6 +24,7 @@ import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, isAbsolute, resolve } from "node:path";
 import { afterEach, expect, inject } from "vitest";
+import { HERMETIC_MARKER } from "./require-hermetic";
 
 // Everything else the host has is dropped, so that no credential in the
 // developer's or CI's environment can end up in a failure message or a log:
@@ -67,6 +68,7 @@ for (const key of Object.keys(process.env)) {
 Object.assign(process.env, host.keep, isolated);
 const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
 process.env[pathKey] = host.path;
+(globalThis as { [HERMETIC_MARKER]?: boolean })[HERMETIC_MARKER] = true;
 
 afterEach(() => {
   const leaked: string[] = [];
