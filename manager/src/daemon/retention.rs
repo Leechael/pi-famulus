@@ -508,6 +508,8 @@ mod tests {
     struct Fixture {
         home: PathBuf,
         state: Shared,
+        /// Task ages count from here, so that making many does not reorder them.
+        now: u64,
     }
 
     impl Fixture {
@@ -521,14 +523,18 @@ mod tests {
                 Registry::new(home.clone()),
                 false,
             )));
-            Fixture { home, state }
+            Fixture {
+                home,
+                state,
+                now: now_ms(),
+            }
         }
 
         /// A finished task with its three files, ended `age_ms` ago.
         fn task(&self, sid: &str, task_id: &str, age_ms: u64) {
             let output = registry::task_output_path(&self.home, sid, task_id);
             std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-            let ended = now_ms() - age_ms;
+            let ended = self.now - age_ms;
             let record: TaskRecord = serde_json::from_value(serde_json::json!({
                 "task_id": task_id, "session_id": sid, "kind": "shell",
                 "command": "true", "cwd": "/", "pid": 0, "status": "completed",
@@ -728,7 +734,7 @@ mod tests {
         // Within their retention but over the caps; the higher the number the
         // older.
         for i in 0..300u64 {
-            fx.empty_session(&format!("empty-{i:04}"), MINUTE + i * 100);
+            fx.empty_session(&format!("empty-{i:04}"), MINUTE + i * 500);
         }
         for i in 0..2_050u64 {
             fx.session(&format!("full-{i:04}"), HOUR + i * 1_000);
