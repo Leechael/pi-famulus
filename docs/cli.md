@@ -742,6 +742,10 @@ A hosted subagent's conversation is a pi session file, `<home>/agents/sessions/<
 
 **Linked directories.** If you make `agents/sessions/` a link, new conversations are written through it, but the daemon deletes nothing there and moves no file into it. The same holds for removals in `agents/prompts/` and `trash/`.
 
+## Storage page (`/famulus` in pi)
+
+`/famulus` has a **Storage** page that shows what each store under the home holds: session directories (with the empty ones and those with content, and within the latter their tasks and agent records), control records, prompts, the conversation archive, the trash, and the total, each with its number of entries, disk use and the ages of the oldest and newest entry. The page is read-only. It scans when opened and again on `r`; Esc stops the scan and goes back. A scan looks at no more than 200,000 entries and takes no more than 5 seconds; numbers it could not complete, because of those bounds or an unreadable directory, are marked `≥`. A store directory that is a link is read through it; no other link is followed. The number of session directories is counted outside the bounds.
+
 ## Typical workflows
 
 ```bash

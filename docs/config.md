@@ -130,6 +130,8 @@ Hosted enrollment is gone, and `server` / `token` / `tlsInsecure` are leftover k
 
 For the complete `mesh init` → `mesh invite` → `mesh join` → `mesh status` setup, see the [two-step LAN walkthrough](cli.md#two-step-lan-walkthrough).
 
+The settings pages of `/famulus` list every retention setting (`goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `finishedAgentRetention`, `subagentSessionRetention`), and its [Storage page](cli.md#storage-page-famulus-in-pi) shows what each store under the home holds and how much disk it uses.
+
 `/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes the mesh dialers and the relay connection instead of waiting for their backoff.
 
 Machines of one mesh connect to each other directly where they can. On the same LAN they find each other (`mesh.lanDiscovery`). Elsewhere one of them dials an address of the other, taken from `mesh.peers`, `pi-famulus mesh peers add` or the invite, and has to reach that machine's `mesh.listen` port: there is no NAT traversal. Machines that cannot connect directly exchange messages through a relay that both can reach, named in the `relay` section (`pi-famulus mesh relay set <url> --pin <hex>`, or carried by the invite). A relay is a separate process, `pi-famulus relay serve`, and none is configured by default: starting the manager never starts one. See [External relay](cli.md#external-relay) and [Standalone relay and hosted policy](relay-policy.md).
