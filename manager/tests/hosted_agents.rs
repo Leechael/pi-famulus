@@ -87,6 +87,118 @@ fn hosted_prompt_is_relayed_and_lookup_sees_the_session() {
     assert_eq!(found["hosted"]["residency"], "warm");
 }
 
+/// Stands in for pi where it keeps conversations: `--session-id` opens the
+/// file of that id in `--session-dir`, else in its own directory, or starts
+/// one there.
+const KEEPING_PI: &str = r#"
+import json, sys, os, glob
+args = sys.argv[1:]
+child = args[args.index("--session-id") + 1]
+where = args[args.index("--session-dir") + 1] if "--session-dir" in args else os.environ["OWN_DIR"]
+os.makedirs(where, exist_ok=True)
+found = glob.glob(os.path.join(where, "*_" + child + ".jsonl"))
+session = found[0] if found else os.path.join(where, "2026-02-02_" + child + ".jsonl")
+if not found:
+    open(session, "w").write("new")
+open(os.environ["ARGS_FILE"], "w").write(json.dumps(args))
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    data = {"sessionFile": session, "sessionId": child, "isStreaming": False}
+    sys.stdout.write(json.dumps({"type": "response", "id": msg.get("id"), "success": True, "data": data}) + "\n")
+    sys.stdout.flush()
+"#;
+
+/// Start `child` with the arguments the extension sends; what its pi was
+/// given, and the daemon's answer.
+fn spawn_keeping(home: &Home, conn: &mut Conn, child: &str) -> (Vec<String>, Value) {
+    let script = home.path.join("keeping-pi.py");
+    fs::write(&script, KEEPING_PI).unwrap();
+    let args_file = home.path.join(format!("{child}.args"));
+    let mut env = task_env();
+    env["OWN_DIR"] = json!(home.path.join("pi/sessions/--tmp--"));
+    env["ARGS_FILE"] = json!(args_file);
+    let spawned = conn.request_ok(json!({
+        "type": "agent_spawn",
+        "child_id": child,
+        "run_id": "run_hosted",
+        "name": "worker",
+        "argv": ["python3", script, "--mode", "rpc", "--session-id", child],
+        "cwd": "/tmp",
+        "env": env,
+    }));
+    let args = serde_json::from_slice(&fs::read(args_file).unwrap()).unwrap();
+    (args, spawned)
+}
+
+fn session_dir_of(args: &[String]) -> Option<&str> {
+    let at = args.iter().position(|a| a == "--session-dir")?;
+    args.get(at + 1).map(String::as_str)
+}
+
+#[test]
+fn a_new_child_writes_in_the_archive_and_is_resumed_there() {
+    let home = Home::new("hosted-archive");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-archive");
+    let archive = home.path.join("agents/sessions");
+
+    let (args, spawned) = spawn_keeping(&home, &mut conn, "ch_0000000b");
+    assert_eq!(session_dir_of(&args), archive.to_str(), "{args:?}");
+    let file = archive.join("2026-02-02_ch_0000000b.jsonl");
+    assert_eq!(spawned["session_file"], json!(file), "{spawned}");
+
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_0000000b"}));
+    let (args, spawned) = spawn_keeping(&home, &mut conn, "ch_0000000b");
+    assert_eq!(session_dir_of(&args), archive.to_str(), "{args:?}");
+    assert_eq!(spawned["session_file"], json!(file), "{spawned}");
+}
+
+#[test]
+fn a_migrated_childs_conversation_is_found_again() {
+    let home = Home::new("hosted-migrated");
+    let child = "ch_0000000a";
+    let own = home.path.join("pi/sessions/--tmp--");
+    fs::create_dir_all(&own).unwrap();
+    let old = own.join(format!("2026-01-01_{child}.jsonl"));
+    fs::write(&old, "the conversation").unwrap();
+    let written = std::time::SystemTime::now() - Duration::from_secs(2 * 3_600);
+    let times = fs::File::options().write(true).open(&old).unwrap();
+    times.set_modified(written).unwrap();
+    fs::create_dir_all(home.path.join("agents")).unwrap();
+    let record = json!({
+        "child_id": child, "parent_session": "sess-migrated", "run_id": "run_hosted",
+        "name": "worker", "token": "t", "argv": ["pi"], "cwd": "/tmp",
+        "residency": "parked", "activity": "idle", "driver": "parent",
+        "session_file": old, "pi_session_id": child, "cache_expires_at": null,
+        "last_text": "",
+    });
+    fs::write(
+        home.path.join(format!("agents/{child}.json")),
+        record.to_string(),
+    )
+    .unwrap();
+
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-migrated");
+    // The first tick.
+    home.advance("gc", 10_000);
+    let archive = home.path.join("agents/sessions");
+    let new = archive.join(old.file_name().unwrap());
+    poll_until(Duration::from_secs(10), || {
+        (new.exists() && !old.exists()).then_some(())
+    })
+    .expect("the file moves to the archive");
+
+    let (args, spawned) = spawn_keeping(&home, &mut conn, child);
+
+    assert_eq!(session_dir_of(&args), archive.to_str(), "{args:?}");
+    assert_eq!(spawned["session_file"], json!(new), "{spawned}");
+    assert_eq!(fs::read_to_string(&new).unwrap(), "the conversation");
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 1);
+}
+
 #[test]
 fn a_users_pi_that_opens_a_parked_childs_file_has_it_until_it_leaves() {
     let home = Home::new("hosted-claim");

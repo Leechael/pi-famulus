@@ -2,8 +2,8 @@
 //! a user's pi has claimed, and which parked child is in a user's pi.
 
 use super::claims::{self, canonical};
-use super::{Hosted, Inner};
-use std::collections::{HashMap, HashSet};
+use super::{session_migration, Hosted, Inner};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// What one connection said, in its Hello, it has open.
@@ -91,7 +91,7 @@ pub(super) fn in_use(g: &mut Inner) -> Result<InUse, String> {
         used.open.insert(real(&o.file)?);
     }
     for agent in g.agents.values() {
-        if let Some(file) = &agent.session_file {
+        for file in [&agent.session_file, &agent.pinned].into_iter().flatten() {
             let file = real(&Path::new(&agent.cwd).join(file))?;
             used.referenced
                 .entry(file)
@@ -100,6 +100,86 @@ pub(super) fn in_use(g: &mut Inner) -> Result<InUse, String> {
         }
     }
     Ok(used)
+}
+
+/// Where pi's own arguments are: from its first `--mode`, which the extension
+/// puts directly after the pi command (what comes before may be a wrapper's),
+/// to a `--`.
+fn pi_args(argv: &[String]) -> std::ops::Range<usize> {
+    let start = argv
+        .iter()
+        .position(|a| a == "--mode" || a.starts_with("--mode="))
+        .unwrap_or(0);
+    let end = argv[start..]
+        .iter()
+        .position(|a| a == "--")
+        .map_or(argv.len(), |at| start + at);
+    start..end
+}
+
+/// Where `name` is among pi's arguments, as `name value` or `name=value`.
+fn flag_at(argv: &[String], name: &str) -> Option<usize> {
+    pi_args(argv).find(|&at| {
+        argv[at]
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
+/// The file `argv` tells pi to open with `--session`.
+pub(super) fn session_flag(argv: &[String]) -> Option<&str> {
+    let at = flag_at(argv, "--session")?;
+    match argv[at].split_once('=') {
+        Some((_, value)) => Some(value),
+        None => argv.get(at + 1).map(String::as_str),
+    }
+}
+
+/// `argv` with pi looking for and writing the conversation in `archive`: a
+/// `--session-dir` before its `--session-id`. As sent without a
+/// `--session-id`, or when it says itself where the conversation is.
+pub(super) fn with_session_dir(mut argv: Vec<String>, archive: &Path) -> Vec<String> {
+    let placed = ["--session", "--session-dir"]
+        .iter()
+        .any(|name| flag_at(&argv, name).is_some());
+    if let Some(at) = flag_at(&argv, "--session-id").filter(|_| !placed) {
+        let dir = archive.to_string_lossy().into_owned();
+        argv.splice(at..at, ["--session-dir".to_string(), dir]);
+    }
+    argv
+}
+
+/// Whether the pi started for `child_id` belongs in the archive: its
+/// conversation is there, or it has none anywhere. `recorded` is what the
+/// control record names; `known`, that there is a record.
+// deferred: a child whose record is gone and whose file was never moved nor claimed (a link, a duplicate), once the migration has finished and forgotten its directory | impact: it is started on a new, empty conversation | trigger: the `conversation` contract and resume by path, where the caller names the file and states that it is required
+pub(super) fn keeps_in_archive(
+    home: &Path,
+    claimed: &BTreeSet<PathBuf>,
+    child_id: &str,
+    cwd: &str,
+    recorded: Option<&str>,
+    known: bool,
+) -> bool {
+    if let Some(file) = recorded {
+        let file = Path::new(cwd).join(file);
+        if in_archive(home, &file) {
+            return true;
+        }
+        // One that cannot be looked at may well be there.
+        if file.try_exists().unwrap_or(true) {
+            return false;
+        }
+    }
+    let archived = std::fs::read_dir(archive_dir(home)).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| child_id_of(&e.path()) == Some(child_id))
+    });
+    archived
+        || (!known
+            && !claimed.iter().any(|f| child_id_of(f) == Some(child_id))
+            && !session_migration::may_hold(home, child_id))
 }
 
 /// Give a parked child to the pi that opened its file: its parent cannot drive
@@ -496,5 +576,91 @@ mod tests {
             last = next;
         }
         assert_eq!(claims::resolve(&last), None);
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::fixtures::*;
+    use super::*;
+    use std::fs;
+
+    const A: &str = "ch_0000000a";
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_session_dir_goes_before_pis_session_id_and_nowhere_else() {
+        let archive = Path::new("/a");
+        let placed = |parts: &[&str]| with_session_dir(argv(parts), archive);
+        assert_eq!(
+            placed(&["pi", "--mode", "rpc", "--session-id", "x", "-a"]),
+            argv(&[
+                "pi",
+                "--mode",
+                "rpc",
+                "--session-dir",
+                "/a",
+                "--session-id",
+                "x",
+                "-a"
+            ])
+        );
+        let wrapped = [
+            "w",
+            "--session-dir",
+            "d",
+            "--",
+            "pi",
+            "--mode=rpc",
+            "--session-id=x",
+        ];
+        let mut expected = argv(&wrapped);
+        expected.splice(6..6, argv(&["--session-dir", "/a"]));
+        assert_eq!(placed(&wrapped), expected, "a wrapper's flags are not pi's");
+        for as_sent in [
+            &["pi", "--mode", "rpc"][..],
+            &["pi", "--session-dir=/d", "--session-id", "x"],
+            &["pi", "--session", "f", "--session-id", "x"],
+            &["pi", "--", "--session-id", "x"],
+        ] {
+            assert_eq!(placed(as_sent), argv(as_sent), "{as_sent:?}");
+        }
+    }
+
+    #[test]
+    fn the_record_then_the_files_decide_where_a_start_looks() {
+        let fx = Home::new("start-dir");
+        let archive = archive_dir(&fx.home);
+        fs::create_dir_all(&archive).unwrap();
+        let none = BTreeSet::new();
+        let keeps = |claimed: &BTreeSet<PathBuf>, recorded: Option<&Path>, known| {
+            let recorded = recorded.map(text);
+            keeps_in_archive(&fx.home, claimed, A, "/", recorded.as_deref(), known)
+        };
+        // A first launch: no record, no file.
+        assert!(keeps(&none, None, false));
+        // A record that names none, and no file in the archive: as sent.
+        assert!(!keeps(&none, None, true));
+
+        let old = fx.file("--w-a--", &format!("2026-01-01_{A}.jsonl"));
+        let new = archive.join(format!("2026-01-01_{A}.jsonl"));
+        // No record, a claimed file or one still to be migrated.
+        assert!(!keeps(&BTreeSet::from([old.clone()]), None, false));
+        super::super::session_migration::note_directories(&fx.home, [old.clone()].into_iter());
+        assert!(!keeps(&none, None, false));
+
+        // The record comes first, whatever else there is.
+        fs::write(&new, "x").unwrap();
+        assert!(!keeps(&none, Some(&old), true), "still in the old place");
+        assert!(keeps(&none, Some(&new), true));
+        fs::remove_file(&old).unwrap();
+        assert!(
+            keeps(&none, Some(&old), true),
+            "gone, and the archive has it"
+        );
+        assert!(keeps(&none, None, false));
     }
 }

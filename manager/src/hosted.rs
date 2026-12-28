@@ -68,6 +68,10 @@ struct Agent {
     claimed_from: Option<String>,
     pid: u32,
     session_file: Option<String>,
+    /// A process is being started and has not said which file it has open.
+    starting: bool,
+    /// The file that start was told to open with `--session`.
+    pinned: Option<String>,
     pi_session_id: Option<String>,
     cache_expires_at: Option<u64>,
     cache_lifetime_ms: Option<u64>,
@@ -478,8 +482,13 @@ impl Hosted {
             self.inner.lock().unwrap().home.display().to_string(),
         );
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
-        let generation = {
+        let (generation, known, recorded, home, claimed) = {
             let mut g = self.inner.lock().unwrap();
+            let home = g.home.clone();
+            let record = home.join("agents").join(format!("{child_id}.json"));
+            let known = g.agents.contains_key(child_id) || record.exists();
+            let recorded = g.agents.get(child_id).and_then(|a| a.session_file.clone());
+            let claimed = g.claims.files.clone();
             let generation = g
                 .agents
                 .get(child_id)
@@ -509,8 +518,22 @@ impl Hosted {
             agent.stdin = Some(stdin_tx);
             agent.park_scheduled = false;
             agent.idle_since = None;
-            generation
+            agent.starting = true;
+            agent.pinned = session_files::session_flag(&argv).map(str::to_string);
+            (generation, known, recorded, home, claimed)
         };
+        // Looked up now that the child is marked as starting, so that nothing
+        // moves its file away between the look and the start.
+        let recorded = recorded.as_deref();
+        let argv =
+            if session_files::keeps_in_archive(&home, &claimed, child_id, &cwd, recorded, known) {
+                session_files::with_session_dir(argv, &session_files::archive_dir(&home))
+            } else {
+                argv
+            };
+        if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+            agent.argv = argv.clone();
+        }
         let proc = spawn_rpc(&argv, &cwd, &env).await.map_err(|e| {
             self.mark_failed(child_id, &e.to_string());
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
@@ -585,6 +608,8 @@ impl Hosted {
                         agent.idle_since = Some(now_ms());
                     }
                 }
+                agent.starting = false;
+                agent.pinned = None;
             }
         }
         self.emit_state(child_id);
@@ -1103,6 +1128,8 @@ impl Hosted {
             agent.idle_since = Some(now_ms());
             agent.stderr = error.to_string();
             agent.stdin.take();
+            agent.starting = false;
+            agent.pinned = None;
         }
     }
 
@@ -1553,6 +1580,8 @@ impl Agent {
             claimed_from: None,
             pid: 0,
             session_file: None,
+            starting: false,
+            pinned: None,
             pi_session_id: None,
             cache_expires_at: None,
             cache_lifetime_ms: None,
@@ -1582,6 +1611,7 @@ impl Agent {
     /// Alive, starting or in a user's hands.
     fn may_be_using_its_file(&self) -> bool {
         self.is_live()
+            || self.starting
             || matches!(self.activity.as_str(), "running" | "starting")
             || self.driver != "parent"
     }

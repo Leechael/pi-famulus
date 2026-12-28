@@ -136,6 +136,13 @@ fn scan(home: &Path) -> (Vec<PathBuf>, Option<(PathBuf, io::Error)>) {
     (files, unread)
 }
 
+/// Whether a directory still to be migrated from has a file of `child_id`, or
+/// cannot be read to tell.
+pub(super) fn may_hold(home: &Path, child_id: &str) -> bool {
+    let (files, unread) = scan(home);
+    unread.is_some() || files.iter().any(|f| child_id_of(f) == Some(child_id))
+}
+
 /// Run `f` with the state lock held, given the connected pi sessions; `false`,
 /// without running it, when nothing may be moved or deleted now.
 pub type Hold<'a> = dyn FnMut(&mut dyn FnMut(&Hosted, &HashSet<String>)) -> bool + 'a;
@@ -789,6 +796,18 @@ mod tests {
     fn the_file_of_a_starting_child_is_not_moved() {
         kept_when("not-starting", |_, hosted, _| {
             set(hosted, |a| a.activity = "starting".into());
+        });
+    }
+
+    #[test]
+    fn a_file_another_child_is_being_started_on_is_not_moved() {
+        kept_when("not-pinned", |_, hosted, file| {
+            hosted.insert_warm_for_test(B, "p");
+            let mut g = hosted.inner.lock().unwrap();
+            let other = g.agents.get_mut(B).unwrap();
+            other.residency = "parked".into();
+            other.starting = true;
+            other.pinned = Some(text(file));
         });
     }
 
