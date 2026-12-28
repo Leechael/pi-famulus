@@ -204,6 +204,9 @@ pub struct DaemonState {
     pub upgrade_notify: Arc<Notify>,
     /// Asked for and being preflighted, or preflighted and ready.
     pub upgrade_pending: bool,
+    /// The accept loop has taken a ready upgrade: until it is over, no idle
+    /// shutdown.
+    pub upgrade_claimed: bool,
     pub upgrade_ready: Option<crate::handover::Ready>,
     /// Recent `start` request keys ("<session>\0<key>", task id), oldest
     /// first: a retried start returns the task it already started.
@@ -315,6 +318,7 @@ impl DaemonState {
             last_upgrade: None,
             upgrade_notify: Arc::new(Notify::new()),
             upgrade_pending: false,
+            upgrade_claimed: false,
             upgrade_ready: None,
             start_keys: std::collections::VecDeque::new(),
             revoked_leases: HashSet::new(),
@@ -616,6 +620,17 @@ async fn start_bridge(
     }
 }
 
+/// Resolves when `signal` arrives; never, without a listener.
+#[cfg(unix)]
+async fn received(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// The accept loop, shared by a fresh daemon and one restored after an
 /// in-place upgrade. Also runs the upgrade itself when asked.
 async fn serve(
@@ -700,14 +715,21 @@ async fn serve(
             _ = upgrade_notify.notified(), if shutdown_task.is_none() => {
                 #[cfg(unix)]
                 {
-                    let ready = state.lock().unwrap().upgrade_ready.take();
-                    if let Some(ready) = ready {
-                        // Returns only if the upgrade did not happen.
+                    // Claimed before the first await.
+                    if let Some(ready) = crate::handover::claim(&state) {
                         if let Some(runtime) = intercom.take() {
                             crate::intercom::carry_dedup(runtime.shutdown_for_handover().await);
                         }
-                        let _ = crate::handover::perform(&state, listener.as_raw_fd(), daemon_lock.raw_fd(), ready).await;
-                        if intercom.is_none() {
+                        // Returns only if the upgrade did not happen.
+                        let performing = crate::handover::perform(&state, listener.as_raw_fd(), daemon_lock.raw_fd(), ready);
+                        let signalled = async {
+                            tokio::select! {
+                                () = received(&mut sigterm) => {}
+                                () = received(&mut sigint) => {}
+                            }
+                        };
+                        let _ = crate::handover::unless_signalled(&state, signalled, performing).await;
+                        if intercom.is_none() && !state.lock().unwrap().shutdown {
                             (intercom, bridge_error) = start_bridge(&home, intercom_clock.clone()).await;
                             apply_supervision(&state, &mut intercom, &mut bridge_error).await;
                             bridge_changed(&state, &intercom, &bridge_error).await;
@@ -1696,6 +1718,7 @@ fn start_agent_loops(state: &Shared) {
 /// Whether something keeps the daemon from shutting down for idleness.
 fn idle_exit_blocked(st: &DaemonState) -> bool {
     st.shutdown
+        || st.upgrade_claimed
         || st.upgrading
         || st.hold_idle
         || st.conns.values().any(|c| c.role != ConnRole::Child)
@@ -7894,6 +7917,198 @@ for raw in sys.stdin:
 
         assert!(hosted.process_of(id).unwrap() > first);
         hosted.park(id, "test").unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A daemon over a home of its own, on the manual clock.
+    #[cfg(unix)]
+    fn upgrading_daemon(tag: &str) -> (PathBuf, Shared) {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-upgrade-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut st = DaemonState::new(home.clone(), Registry::new(home.clone()), false);
+        st.clock = crate::clock::Clock::manual_for_test();
+        (home, Arc::new(Mutex::new(st)))
+    }
+
+    /// An upgrade past its preflight that will not be able to exec.
+    #[cfg(unix)]
+    fn ready_upgrade(state: &Shared) {
+        let mut st = state.lock().unwrap();
+        st.upgrade_pending = true;
+        st.upgrade_ready = Some(crate::handover::Ready {
+            exe: st.home.join("no-such-binary"),
+            to_version: "next".into(),
+            trigger: "test".into(),
+        });
+    }
+
+    /// Step the manual clock until `ready`.
+    #[cfg(unix)]
+    async fn step_until(state: &Shared, what: &str, mut ready: impl FnMut() -> bool) {
+        let clock = state.lock().unwrap().clock.clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            clock
+                .manual()
+                .unwrap()
+                .advance(IDLE_SHUTDOWN.as_millis() as u64);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Nothing of an upgrade that is over keeps the daemon from idling out.
+    /// The shutdown that ended it, if any, is withdrawn to see that.
+    #[cfg(unix)]
+    async fn idle_exit_arms_again(state: &Shared) {
+        {
+            let mut st = state.lock().unwrap();
+            assert!(!st.upgrade_pending && !st.upgrade_claimed && !st.upgrading);
+            st.shutdown = false;
+        }
+        maybe_arm_idle_timer(state);
+        step_until(state, "the idle exit", || state.lock().unwrap().shutdown).await;
+    }
+
+    /// A descriptor to stand for the listener and the lock.
+    #[cfg(unix)]
+    fn some_fd(home: &Path) -> std::fs::File {
+        std::fs::File::create(home.join("fd")).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shutdown_decided_at_preflight_leaves_the_upgrade_not_ready() {
+        let (home, state) = upgrading_daemon("preflight");
+        state.lock().unwrap().upgrade_pending = true;
+        // The idle exit is allowed while the new program is checked.
+        maybe_arm_idle_timer(&state);
+        step_until(&state, "the idle exit", || state.lock().unwrap().shutdown).await;
+
+        let found = Ok((home.join("no-such-binary"), "next".into()));
+        crate::handover::preflight_done(&state, "test".into(), found);
+
+        assert!(state.lock().unwrap().upgrade_ready.is_none());
+        assert!(!crate::handover::request(&state, "test"));
+        idle_exit_arms_again(&state).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_preflight_leaves_the_idle_exit_to_arm_again() {
+        let (home, state) = upgrading_daemon("unfit");
+        state.lock().unwrap().upgrade_pending = true;
+
+        crate::handover::preflight_done(&state, "test".into(), Err("unfit".into()));
+
+        idle_exit_arms_again(&state).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_shutting_down_does_not_claim_a_ready_upgrade() {
+        let (home, state) = upgrading_daemon("claim");
+        ready_upgrade(&state);
+        state.lock().unwrap().shutdown = true;
+
+        assert!(crate::handover::claim(&state).is_none());
+
+        idle_exit_arms_again(&state).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_timer_that_fires_under_a_claimed_upgrade_does_not_shut_down() {
+        let (home, state) = upgrading_daemon("idle-claimed");
+        maybe_arm_idle_timer(&state);
+        ready_upgrade(&state);
+        assert!(crate::handover::claim(&state).is_some());
+
+        step_until(&state, "the idle timer", || {
+            state.lock().unwrap().idle_timer.is_none()
+        })
+        .await;
+
+        assert!(!state.lock().unwrap().shutdown);
+        // Nor does an idle period that starts now.
+        maybe_arm_idle_timer(&state);
+        assert!(state.lock().unwrap().idle_timer.is_none());
+        // A second upgrade is not taken up beside it.
+        assert!(!crate::handover::request(&state, "test"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shutdown_decided_before_the_switch_abandons_the_upgrade() {
+        let (home, state) = upgrading_daemon("entry");
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        state.lock().unwrap().shutdown = true;
+        let file = some_fd(&home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+
+        let error = crate::handover::perform(&state, fd, fd, ready).await;
+
+        assert!(error.starts_with("abandoned"), "{error}");
+        assert!(!state.lock().unwrap().hold_idle, "connections were closed");
+        idle_exit_arms_again(&state).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Decided while the quiesce waits for a request in flight.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shutdown_decided_during_the_quiesce_stops_the_exec() {
+        let (home, state) = upgrading_daemon("quiesce");
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        let inflight = state.lock().unwrap().inflight.clone();
+        inflight.store(1, std::sync::atomic::Ordering::SeqCst);
+        let file = some_fd(&home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let performing = crate::handover::perform(&state, fd, fd, ready);
+        let decide = async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while !state.lock().unwrap().upgrading {
+                assert!(std::time::Instant::now() < deadline, "never paused");
+                tokio::task::yield_now().await;
+            }
+            state.lock().unwrap().shutdown = true;
+            inflight.store(0, std::sync::atomic::Ordering::SeqCst);
+        };
+
+        let (error, ()) = tokio::join!(performing, decide);
+
+        assert!(error.starts_with("abandoned"), "{error}");
+        assert!(!crate::handover::file_path(&home).exists());
+        state.lock().unwrap().hold_idle = false;
+        idle_exit_arms_again(&state).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_signal_during_an_upgrade_stops_the_exec() {
+        let (home, state) = upgrading_daemon("signal");
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        let file = some_fd(&home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let performing = crate::handover::perform(&state, fd, fd, ready);
+
+        let error =
+            crate::handover::unless_signalled(&state, std::future::ready(()), performing).await;
+
+        assert!(error.starts_with("abandoned"), "{error}");
+        assert!(state.lock().unwrap().shutdown);
         let _ = std::fs::remove_dir_all(&home);
     }
 }
