@@ -249,7 +249,7 @@ struct IntercomOp {
 
 mod retention;
 
-use retention::{run_session_gc, run_task_gc};
+use retention::spawn_sweeps;
 
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
@@ -605,7 +605,7 @@ async fn serve(
     publish_bridge(&state, &intercom, &bridge_error);
 
     // §3.2: forget gone sessions past their retention, now and periodically.
-    spawn_session_gc(&state);
+    spawn_sweeps(&state);
     spawn_load_scheduler(&state);
     let live_cpu_sampler = spawn_live_cpu_sampler(&state);
     // In-place upgrade when the binary on disk changes (Unix only).
@@ -1591,50 +1591,6 @@ fn resume_carried_watches(state: &Shared, conn_id: u64, tx: &OutTx) {
         let path = e.record.output_path.clone();
         queue_output_replay(tx, tid, &path, from, to, e.monitor.as_ref());
     }
-}
-
-/// §3.2: sweep gone sessions and finished tasks at startup and then every
-/// `gc::interval_ms` of the shorter retention. Retentions are read once per
-/// daemon.
-fn spawn_session_gc(state: &Shared) {
-    let (home, clock) = {
-        let st = state.lock().unwrap();
-        (st.home.clone(), st.clock.clone())
-    };
-    let read = |r: Result<u64, String>, default: u64| match r {
-        Ok(ms) => ms,
-        Err(e) => {
-            lifecycle::log_line(&home, &format!("config: {e}; using the default"));
-            default
-        }
-    };
-    let retention = read(
-        crate::gc::retention_ms(&home),
-        crate::gc::DEFAULT_RETENTION_MS,
-    );
-    let empty_retention = read(
-        crate::gc::empty_retention_ms(&home),
-        crate::gc::DEFAULT_EMPTY_RETENTION_MS,
-    );
-    let task_retention = read(
-        crate::gc::task_retention_ms(&home),
-        crate::gc::DEFAULT_TASK_RETENTION_MS,
-    );
-    run_session_gc(state, retention, empty_retention);
-    run_task_gc(state, task_retention);
-    let state2 = state.clone();
-    tokio::spawn(async move {
-        let shortest = retention.min(empty_retention).min(task_retention);
-        let every = Duration::from_millis(crate::gc::interval_ms(shortest));
-        loop {
-            clock.sleep("gc", every).await;
-            if state2.lock().unwrap().shutdown {
-                break;
-            }
-            run_session_gc(&state2, retention, empty_retention);
-            run_task_gc(&state2, task_retention);
-        }
-    });
 }
 
 fn release_settled_sibling_permit(st: &mut DaemonState, notice: &crate::hosted::Notice) {
@@ -6393,7 +6349,7 @@ mod tests {
                     .insert(format!("s{i:04}"), memory_session(None, i as u64));
             }
         }
-        run_session_gc(&state, u64::MAX, u64::MAX);
+        retention::run_session_gc(&state, u64::MAX, u64::MAX);
         let st = state.lock().unwrap();
         assert_eq!(st.sessions.len(), cap);
         assert!(!st.sessions.contains_key("s0009"));

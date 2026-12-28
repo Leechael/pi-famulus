@@ -36,10 +36,12 @@ pub const MAX_RETAINED_SESSIONS: usize = 2_000;
 /// `agents/` written this recently may be written again without its mtime
 /// moving, as file times are coarse.
 const MTIME_SLACK_MS: u64 = 2_000;
-/// Sweep cadence bounds: short retentions are honoured within a second,
-/// long ones are checked at least hourly.
+/// Sweep cadence bounds: every minute, more often for a shorter retention, at
+/// most once a second.
 const MIN_INTERVAL_MS: u64 = 1_000;
-const MAX_INTERVAL_MS: u64 = 3_600_000;
+const MAX_INTERVAL_MS: u64 = 60_000;
+/// The first tick comes within this long of a start.
+pub const FIRST_SWEEP_MAX_MS: u64 = 10_000;
 
 /// `goneSessionRetention` from `<home>/config.json` ("24h", "30m", "0s"…).
 /// Absent or unreadable config means the default; an invalid value is an
@@ -465,7 +467,7 @@ mod tests {
         fs::write(h.join("config.json"), r#"{"goneSessionRetention":5}"#).unwrap();
         assert!(retention_ms(&h).is_err());
         assert_eq!(interval_ms(0), 1_000);
-        assert_eq!(interval_ms(DEFAULT_RETENTION_MS), 3_600_000);
+        assert_eq!(interval_ms(DEFAULT_RETENTION_MS), 60_000);
         fs::remove_dir_all(&h).ok();
     }
 }

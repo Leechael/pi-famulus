@@ -2463,6 +2463,57 @@ fn g15_finished_tasks_expire_in_a_connected_session() {
     kill_group(leftover_pid, 9);
 }
 
+/// The sweep schedule: tasks are swept as soon as the daemon starts, session
+/// directories only at the first tick, ten seconds in, as their pis have not
+/// reconnected yet, and then every minute.
+#[cfg(unix)]
+#[test]
+fn g16_a_backlog_is_reclaimed_on_the_sweep_schedule() {
+    let home = Home::new("g16");
+    // A gone session, last written 25 hours ago.
+    let session = |sid: &str| {
+        let dir = home.path.join("sessions").join(sid);
+        std::fs::create_dir_all(dir.join("tasks")).unwrap();
+        std::fs::write(dir.join("tasks/sh_0.output"), "x").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+        for path in ["tasks/sh_0.output", "tasks", ""] {
+            std::fs::File::open(dir.join(path))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        dir
+    };
+    let before = session("sess-g16-before");
+    let tasks = home.path.join("sessions/sess-g16-task/tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    let record = json!({
+        "task_id": "sh_old", "session_id": "sess-g16-task", "kind": "shell",
+        "command": "true", "cwd": "/", "pid": 0, "status": "completed",
+        "started_at": 1, "ended_at": 2,
+        "output_path": tasks.join("sh_old.output"), "output_size": 0,
+    });
+    std::fs::write(tasks.join("sh_old.json"), record.to_string()).unwrap();
+
+    let _d = home.start_daemon();
+    // Keeps the daemon from idling out while the clock is stepped.
+    let mut pi = home.connect();
+    hello_v2(&mut pi, "sess-g16-live", "/tmp");
+    assert!(
+        poll_true(S(10), || !tasks.join("sh_old.json").exists()),
+        "expired task not swept at start"
+    );
+    home.wait_timer("gc", 1);
+    assert!(before.exists(), "session swept before the first tick");
+
+    home.advance("gc", 10_000);
+    assert!(poll_true(S(10), || !before.exists()), "first tick");
+
+    let later = session("sess-g16-later");
+    home.advance("gc", 60_000);
+    assert!(poll_true(S(10), || !later.exists()), "a minute later");
+}
+
 /// A sweep that cannot delete a finished task's files must not forget the
 /// task either: the record is the only thing that says the files still need
 /// deleting, so losing it while the files stay behind orphans them until a

@@ -10,6 +10,86 @@ pub(super) fn removals_allowed(st: &DaemonState) -> bool {
     !(st.shutdown || st.upgrading || st.hold_idle)
 }
 
+/// How long each kind of data is kept; read once per daemon.
+#[derive(Clone, Copy)]
+struct Retentions {
+    gone: u64,
+    empty: u64,
+    task: u64,
+}
+
+impl Retentions {
+    fn read(home: &Path) -> Retentions {
+        let read = |r: Result<u64, String>, default: u64| {
+            r.unwrap_or_else(|e| {
+                lifecycle::log_line(home, &format!("config: {e}; using the default"));
+                default
+            })
+        };
+        Retentions {
+            gone: read(
+                crate::gc::retention_ms(home),
+                crate::gc::DEFAULT_RETENTION_MS,
+            ),
+            empty: read(
+                crate::gc::empty_retention_ms(home),
+                crate::gc::DEFAULT_EMPTY_RETENTION_MS,
+            ),
+            task: read(
+                crate::gc::task_retention_ms(home),
+                crate::gc::DEFAULT_TASK_RETENTION_MS,
+            ),
+        }
+    }
+
+    fn shortest(&self) -> u64 {
+        self.gone.min(self.empty).min(self.task)
+    }
+}
+
+/// Run the sweeps: at once the trash and tasks; every tick session
+/// directories, then tasks. Session directories wait for the first tick
+/// because the pis of a daemon just started have not reconnected.
+pub(super) fn spawn_sweeps(state: &Shared) {
+    let (home, clock) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), st.clock.clone())
+    };
+    let keep = Retentions::read(&home);
+    let every = crate::gc::interval_ms(keep.shortest());
+    let first = every.min(crate::gc::FIRST_SWEEP_MAX_MS);
+    let state = state.clone();
+    tokio::spawn(async move {
+        sweeping(&state, move |state| {
+            let home = state.lock().unwrap().home.clone();
+            crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
+            run_task_gc(state, keep.task);
+        })
+        .await;
+        let mut wait = first;
+        loop {
+            clock.sleep("gc", Duration::from_millis(wait)).await;
+            wait = every;
+            if state.lock().unwrap().shutdown {
+                break;
+            }
+            sweeping(&state, move |state| {
+                run_session_gc(state, keep.gone, keep.empty);
+                run_task_gc(state, keep.task);
+            })
+            .await;
+        }
+    });
+}
+
+/// Run a sweep off the async workers: it walks and deletes files.
+async fn sweeping(state: &Shared, sweep: impl FnOnce(&Shared) + Send + 'static) {
+    let state = state.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || sweep(&state)).await {
+        eprintln!("pi-famulus: sweep failed: {e}");
+    }
+}
+
 /// Most tasks forgotten per hold of the state lock.
 const TASK_FORGET_BATCH: usize = 256;
 
@@ -71,7 +151,7 @@ fn expired_finished_tasks<'a>(
 
 /// Delete the files of the tasks past their retention or cap, in every
 /// session, and forget them.
-pub(super) fn run_task_gc(state: &Shared, retention_ms: u64) {
+fn run_task_gc(state: &Shared, retention_ms: u64) {
     let (home, candidates) = {
         let st = state.lock().unwrap();
         if !removals_allowed(&st) {
