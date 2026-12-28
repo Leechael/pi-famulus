@@ -1564,3 +1564,33 @@ fn a_request_without_the_field_is_started_as_before_it() {
     assert_eq!(code(&reply), "accepted", "{reply}");
     assert_eq!(started(&home, id)[1], resume_args(&lost));
 }
+
+/// What `pi-famulus top` sends when a user types, or looks.
+fn from_top(conn: &mut Conn, child: &str, op: &str) -> Value {
+    let request = pi_famulus::top::live::input_request(String::new(), child, op, "typed");
+    conn.request(serde_json::to_value(request).unwrap())
+}
+
+#[test]
+fn typing_in_top_into_a_child_whose_conversation_is_lost_starts_no_empty_one() {
+    let (home, _daemon, mut conn) = talking("conv-top");
+    let id = "ch_0c000015";
+    let file = parked_with_conversation(&home, &mut conn, id);
+    fs::remove_file(file).unwrap();
+    let mut top = home.connect();
+    top.hello_cli();
+
+    let reply = from_top(&mut top, id, "prompt");
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    assert_eq!(started(&home, id).len(), 1);
+
+    // As the view opens: its reads start the child, stating nothing, and what
+    // is typed then still has no conversation to reach.
+    let reply = from_top(&mut top, id, "get_state");
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    for op in ["prompt", "prompt_steer", "prompt_follow"] {
+        let reply = from_top(&mut top, id, op);
+        assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    }
+    assert_eq!(got(&home, id), ["task"]);
+}

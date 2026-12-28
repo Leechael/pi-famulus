@@ -162,6 +162,25 @@ async fn session(
     }
 }
 
+/// The `agent_input` this view sends for a user. A prompt typed into a child
+/// goes on from the conversation the user sees there; a read or an abort
+/// assumes nothing.
+pub fn input_request(id: String, child_id: &str, op: &str, text: &str) -> Request {
+    let adds = matches!(op, "prompt" | "prompt_steer" | "prompt_follow");
+    Request {
+        v: Some(PROTO_VERSION),
+        id,
+        kind: RequestKind::AgentInput {
+            conversation: adds.then(|| "required".to_string()),
+            child_id: child_id.to_string(),
+            op: op.to_string(),
+            text: text.to_string(),
+            source: "user".into(),
+            since: None,
+        },
+    }
+}
+
 async fn send_input(
     wr: &mut tokio::io::WriteHalf<interprocess::local_socket::tokio::Stream>,
     child_id: &str,
@@ -169,19 +188,7 @@ async fn send_input(
     text: &str,
 ) -> Result<(String, String), String> {
     let id = proto::new_request_id();
-    let req = Request {
-        v: Some(PROTO_VERSION),
-        id: id.clone(),
-        kind: RequestKind::AgentInput {
-            // A user's own typing says nothing of what it assumes.
-            conversation: None,
-            child_id: child_id.to_string(),
-            op: op.to_string(),
-            text: text.to_string(),
-            source: "user".into(),
-            since: None,
-        },
-    };
+    let req = input_request(id.clone(), child_id, op, text);
     write_frame(wr, &proto::encode(&req))
         .await
         .map_err(|e| format!("send: {e}"))?;
@@ -422,6 +429,23 @@ fn cache_label(expires_at: Option<u64>) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_typed_prompt_states_that_it_needs_the_conversation() {
+        let sent = |op| serde_json::to_value(input_request("i".into(), "ch_a", op, "x")).unwrap();
+        for op in ["prompt", "prompt_steer", "prompt_follow"] {
+            assert_eq!(sent(op)["conversation"], "required", "{op}");
+        }
+        for op in [
+            "abort",
+            "clear_queue",
+            "get_state",
+            "get_entries",
+            "get_session_stats",
+        ] {
+            assert_eq!(sent(op).get("conversation"), None, "{op}");
+        }
+    }
 
     #[test]
     fn entries_become_user_and_assistant_turns() {
