@@ -463,6 +463,63 @@ fn parking_a_claimed_child_leaves_it_the_claimers() {
     assert_eq!(recorded_holder(&home, "ch_c1a1ed02"), returned);
 }
 
+/// The child's parent is always a claimer that is still there, while one is.
+#[test]
+fn a_claimed_child_follows_whichever_claimer_is_left() {
+    let home = Home::new("hosted-two-claimers");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-parent");
+    let mut cli = home.connect();
+    cli.hello_cli();
+    let held = |session: &str, driver: &str| (session.to_string(), driver.to_string());
+
+    // A claims, then B. Either may be the first to leave.
+    for (child_id, [a, b], b_leaves_first) in [
+        ("ch_c1a1ed03", ["sess-a1", "sess-b1"], true),
+        ("ch_c1a1ed04", ["sess-a2", "sess-b2"], false),
+    ] {
+        let (first_to_leave, left) = if b_leaves_first { (b, a) } else { (a, b) };
+        let spawned = spawn_fake(&home, &mut parent, child_id);
+        let session = std::path::PathBuf::from(spawned["session_file"].as_str().unwrap());
+        fs::write(&session, "{}\n").unwrap();
+        parent.request_ok(json!({"type": "agent_park", "child_id": child_id}));
+        let mut claimers = [a, b].map(|id| Some((id, open_as_parent(&home, id, &session))));
+        assert_eq!(reported(&mut cli, child_id), held(b, "external"));
+
+        for claimer in &mut claimers {
+            claimer.take_if(|(id, _)| *id == first_to_leave);
+        }
+        wait_disconnected(&home, first_to_leave);
+
+        assert_eq!(reported(&mut cli, child_id), held(left, "external"));
+        assert_eq!(recorded_holder(&home, child_id), held(left, "external"));
+        let (_, mut last) = claimers.into_iter().flatten().next().unwrap();
+        last.request_ok(json!({"type": "agent_park", "child_id": child_id}));
+
+        drop(last);
+        wait_disconnected(&home, left);
+        assert_eq!(reported(&mut cli, child_id), held("sess-parent", "parent"));
+        assert_eq!(
+            recorded_holder(&home, child_id),
+            held("sess-parent", "parent")
+        );
+    }
+}
+
+/// Wait until the daemon has let go of `session`'s connection: it records the
+/// disconnect in the same hold of its lock.
+fn wait_disconnected(home: &Home, session: &str) {
+    let events = home.path.join(format!("sessions/{session}/events.jsonl"));
+    let gone = poll_until(Duration::from_secs(5), || {
+        fs::read_to_string(&events)
+            .ok()?
+            .contains("session.disconnect")
+            .then_some(())
+    });
+    assert!(gone.is_some(), "{session} was never disconnected");
+}
+
 /// The parent session and driver the daemon reports for `child_id`.
 fn reported(conn: &mut Conn, child_id: &str) -> (String, String) {
     let reply = conn.request_ok(json!({"type": "hosted_lookup", "session_id": child_id}));

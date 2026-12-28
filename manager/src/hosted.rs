@@ -92,9 +92,10 @@ struct Agent {
     /// A turn got a reply, so pi has written the session file: its absence
     /// now is a loss. Never cleared (`last_settle` is, at every new turn).
     had_turn: bool,
-    /// The connections of the interactive pis that hold it now. `driver` is
-    /// `external` while there is one.
-    claimers: HashSet<u64>,
+    /// The interactive pis that hold it now, as `(connection, session id)`
+    /// in the order they claimed it. `driver` is `external` while there is
+    /// one.
+    claimers: Vec<(u64, String)>,
     /// The parent a claim took the child from, to give it back to.
     claimed_from: Option<String>,
     last_user_ms: Option<u64>,
@@ -897,9 +898,19 @@ impl Hosted {
                 if agent.child_conn == Some(conn_id) {
                     agent.child_conn = None;
                 }
-                // The claim on the file stays; the hold on the child ends, and
-                // it is its parent's again.
-                if agent.claimers.remove(&conn_id) && agent.claimers.is_empty() {
+                let claimers = agent.claimers.len();
+                agent.claimers.retain(|(conn, _)| *conn != conn_id);
+                if agent.claimers.len() == claimers {
+                    continue;
+                }
+                // The claim on the file stays. The child is the latest
+                // remaining claimer's, or else its parent's again.
+                if let Some((_, session)) = agent.claimers.last() {
+                    if agent.parent_session == *session {
+                        continue;
+                    }
+                    agent.parent_session = session.clone();
+                } else {
                     if let Some(parent) = agent.claimed_from.take() {
                         agent.parent_session = parent;
                     }
@@ -907,9 +918,9 @@ impl Hosted {
                         agent.driver = "parent".into();
                         agent.idle_since = Some(now_ms());
                     }
-                    agent.persist(&home);
-                    released.push(agent.child_id.clone());
                 }
+                agent.persist(&home);
+                released.push(agent.child_id.clone());
             }
         }
         for id in released {
@@ -1936,7 +1947,8 @@ fn claim_locked(g: &mut Inner, conn_id: u64, session_id: &str, file: &str) -> Op
     agent.parent_session = session_id.to_string();
     agent.driver = "external".into();
     agent.claimed = true;
-    agent.claimers.insert(conn_id);
+    agent.claimers.retain(|(conn, _)| *conn != conn_id);
+    agent.claimers.push((conn_id, session_id.to_string()));
     agent.persist(&home);
     g.claims.add(Path::new(file));
     if let Err(e) = sync_claims(g) {
@@ -2028,7 +2040,7 @@ impl Agent {
             idle_since: None,
             claimed: false,
             had_turn: false,
-            claimers: HashSet::new(),
+            claimers: Vec::new(),
             claimed_from: None,
             last_user_ms: None,
             user_spoke: false,
