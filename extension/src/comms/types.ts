@@ -46,6 +46,8 @@ export interface CommsHost {
   notifySupervisor(wake: { content: string; details: FamulusWake }): void;
   /** Continue an idle child. Absent on test hosts that still reject send-to-finished. `queuedBehind` is null when a slot was free. */
   resumeChild?(childId: string, message: string): Promise<{ queuedBehind: number | null }>;
+  /** Take up a child that is only on disk, so that it can be sent to. */
+  recoverChild?(childId: string): Promise<void>;
   /** Fired after resumeChild accepts a turn, so the parent can be woken when it settles. */
   onResumeAccepted?(childId: string): void;
 }

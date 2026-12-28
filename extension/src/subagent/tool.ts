@@ -28,7 +28,7 @@ import { fill, PROMPTS } from "../prompts.generated";
 import { runChain, runTasks, validateChainSteps } from "./pool";
 import { launchPrompt } from "./revival";
 import type { RunRecord, SubagentRegistry } from "./registry";
-import type { AgentDefinition, ChildHandle, ChildResult, ChildRunRequest } from "./types";
+import type { AgentDefinition, ChildHandle, ChildResult, ChildRunRequest, ComposedPrompt } from "./types";
 
 
 /** Overall result text cap (§4.6: truncateTail 512 lines / 48KB). */
@@ -141,6 +141,11 @@ export interface SubagentToolDeps {
   /** Selectable models for action:"models" (§4.6); absent → action errors. */
   /** Receives the watcher for turns started by agent_message send. */
   registerResumeWatch?: (watch: (childId: string) => void) => void;
+  /**
+   * What an ended child must receive for `message`. Throws, with nothing sent,
+   * for a child that must not take another turn. Absent: the message alone.
+   */
+  composeTurn?: (childId: string, message: string) => Promise<ComposedPrompt>;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
   /** Receives the sender of a run's completion notice, for a run taken over after a restart. */
@@ -741,7 +746,8 @@ export function createSubagentTool(
         ? record.children.find((c) => c.childId === params.child_id || c.name === params.child_id)
         : record.children.length === 1 ? record.children[0] : undefined;
       if (named && named.status !== "running" && named.status !== "pending") {
-        const { queuedBehind } = await registry.resumeChild(named.childId, params.message);
+        const prompt = await deps.composeTurn?.(named.childId, params.message) ?? params.message;
+        const { queuedBehind } = await registry.resumeChild(named.childId, prompt);
         armResumeWake(named.childId);
         return {
           content: [{
@@ -797,9 +803,10 @@ export function createSubagentTool(
     // A resume is a new turn with its own soft budget: timeout_ms when given,
     // else the child's spawn budget (the runner's default). Returns once the
     // request is accepted; it never waits for an admission slot.
+    const prompt = await deps.composeTurn?.(child.childId, params.message) ?? params.message;
     const { queuedBehind } = await registry.resumeChild(
       child.childId,
-      params.message,
+      prompt,
       params.timeout_ms === undefined ? {} : { timeoutMs: clampTimeout(params.timeout_ms, deps.defaultTimeoutMs) },
     );
     // Resume is asynchronous. If siblings are still running, hand this child

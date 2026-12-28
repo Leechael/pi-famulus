@@ -259,6 +259,10 @@ export function createAgentMessageTool(
       let target: ChildRef | undefined;
       try {
         target = resolveChildRef(host, params.to);
+        if (!target && !isChild && action === "send" && host.recoverChild) {
+          await host.recoverChild(params.to);
+          target = resolveChildRef(host, params.to);
+        }
       } catch (err) {
         return errorResult(action, err instanceof Error ? err.message : String(err));
       }

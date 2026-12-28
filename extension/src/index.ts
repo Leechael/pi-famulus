@@ -63,7 +63,8 @@ import { FleetWidget } from "./subagent/fleet-widget";
 import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operator-warn";
 import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "./work-index";
 import { fileURLToPath } from "node:url";
-import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
+import { AGENT_WORK_KINDS, composed, type AgentWorkKind, type ComposedPrompt } from "./subagent/types";
+import { planRevival, resumePrompt, type Revival } from "./subagent/revival";
 import { createPiSessionFn, isFamulusChildSession, modelCandidates, type PiRuntimeDeps } from "./subagent/pi-runtime";
 import { createHostedSessionFn } from "./subagent/hosted-session";
 import { HerdrStatusReporter } from "./herdr-status";
@@ -71,7 +72,7 @@ import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
 import { openAttachView, registerAttachCommand } from "./tui/attach-command";
 import { createAdopter, type Adopter } from "./subagent/adopt";
-import { SubagentRegistry } from "./subagent/registry";
+import { SubagentRegistry, type RunRecord } from "./subagent/registry";
 import { priorChildOf, storedRunOf } from "./subagent/stored-run";
 import { createRecordTrimmer } from "./subagent/record-trim";
 import { removeSessionOwner, writeSessionOwner } from "./subagent/session-owner";
@@ -976,6 +977,14 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     getRegistry: () => subagentRegistry,
     getNotifyCenter: () => notifyCenter,
     onResumeAccepted: (childId) => watchResume(childId),
+    composeTurn: (childId, message) => composeTurn(childId, message),
+    recoverChild: async (childIdOrName) => {
+      // By name, the newest; only this session's children.
+      const record = sessionRecords()
+        .filter((rec) => rec.child_id === childIdOrName || rec.name === childIdOrName)
+        .sort((a, b) => b.started_at - a.started_at)[0];
+      if (record) await recoverChild(record.child_id);
+    },
   });
   const comms: CommsWithOrigin = createComms(commsHost, {
     decisionTimeoutMs: subagentConfig.decisionTimeoutMs,
@@ -990,6 +999,69 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   };
   const resolveChildAgent = (name: string | undefined) =>
     resolveAgentDef(agentLoader ? agentLoader.reload().definitions : [], name); // builtins-only fallback
+  /** How an ended child would take another turn; throws when it must not. */
+  const planTurn = async (childId: string): Promise<{ record: AgentChildRecord; revival: Revival } | undefined> => {
+    // A one-shot child lives in this process and has no record.
+    const record = oneShot ? undefined : findAgentChildRecord(home, childId);
+    if (!record) return undefined;
+    const revival = await planRevival({
+      client,
+      home,
+      cwd: ctx?.cwd ?? process.cwd(),
+      record,
+      task: subagentRegistry?.taskOf(record.child_id),
+    });
+    return { record, revival };
+  };
+  const recoverChild = async (childId: string): Promise<RunRecord | undefined> => {
+    const registry = subagentRegistry;
+    // A recorded child is a hosted one; only the daemon can run it again.
+    if (!registry || oneShot) return undefined;
+    const rec = findAgentChildRecord(home, childId);
+    if (!rec) return undefined;
+    if (registry.handle(rec.child_id)) {
+      return registry.get(rec.run_id);
+    }
+    const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
+      ? rec.work_kind as AgentWorkKind
+      : undefined;
+    const agent = resolveChildAgent(rec.agent);
+    // Planned first: a child that must not be started is left as it is.
+    const turn = await planTurn(rec.child_id);
+    if (!turn) return undefined;
+    const { revival } = turn;
+    registry.adoptExisting({
+      runId: rec.run_id,
+      childId: rec.child_id,
+      name: rec.name,
+      agent: rec.agent,
+      workKind,
+      startedAt: rec.started_at,
+      prompt: rec.prompt_head,
+      prior: priorChildOf(rec),
+    });
+    await registry.attachChild({
+      childId: rec.child_id,
+      runId: rec.run_id,
+      name: rec.name,
+      prompt: rec.prompt_head ?? "",
+      agent,
+      timeoutMs: subagentConfig.timeoutMs,
+      depth: 1,
+      ...(workKind ? { workKind } : {}),
+      conversation: revival.conversation,
+      ...(revival.conversation === "required" && revival.sessionFile ? { sessionFile: revival.sessionFile } : {}),
+    });
+    // Nothing to deliver until a new turn.
+    registry.markDelivered(rec.run_id);
+    return registry.get(rec.run_id);
+  };
+  /** The text of an ended child's next turn and what it assumes. */
+  const composeTurn = async (childId: string, message: string): Promise<ComposedPrompt> => {
+    const turn = await planTurn(childId);
+    if (!turn) return composed(message);
+    return resumePrompt(() => resolveChildAgent(turn.record.agent), turn.revival, message);
+  };
   const subagentTool = createSubagentTool({
     blocking: () => oneShot,
     getRegistry: () => subagentRegistry,
@@ -1038,44 +1110,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     },
     recordedRun: (ids) => storedRunOf(sessionRecords(), ids),
     resolveAgent: resolveChildAgent,
-    recoverChild: async (childId) => {
-      const registry = subagentRegistry;
-      // A recorded child is a hosted one; only the daemon can run it again.
-      if (!registry || oneShot) return undefined;
-      const rec = findAgentChildRecord(home, childId);
-      if (!rec) return undefined;
-      if (registry.handle(rec.child_id)) {
-        return registry.get(rec.run_id);
-      }
-      const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
-        ? rec.work_kind as AgentWorkKind
-        : undefined;
-      const loader = agentLoader;
-      const agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
-      registry.adoptExisting({
-        runId: rec.run_id,
-        childId: rec.child_id,
-        name: rec.name,
-        agent: rec.agent,
-        workKind,
-        startedAt: rec.started_at,
-        prompt: rec.prompt_head,
-        prior: priorChildOf(rec),
-      });
-      await registry.attachChild({
-        childId: rec.child_id,
-        runId: rec.run_id,
-        name: rec.name,
-        prompt: rec.prompt_head ?? "",
-        agent,
-        timeoutMs: subagentConfig.timeoutMs,
-        depth: 1,
-        ...(workKind ? { workKind } : {}),
-      });
-      // Nothing to deliver until a new turn.
-      registry.markDelivered(rec.run_id);
-      return registry.get(rec.run_id);
-    },
+    composeTurn: (childId, message) => composeTurn(childId, message),
+    recoverChild: (childId) => recoverChild(childId),
     listModels: () => {
       const current = ctx?.model;
       return modelCandidates({

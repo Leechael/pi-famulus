@@ -56,6 +56,8 @@ export interface AgentChildRecord {
   wall_approximate?: boolean;
   /** Absolute path of the live `<child_id>.jsonl` transcript. */
   transcript?: string;
+  /** The child has had a conversation; never cleared. Absent from older records. */
+  had_conversation?: boolean;
   /** Process that last wrote this record; absent from older extensions. */
   writer_pid?: number;
   /** A subagent-done wake still needs to land in the session file. */
@@ -112,14 +114,28 @@ export function agentRecordPath(home: string, sessionId: string, childId: string
   return join(agentRecordsDir(home, sessionId), `${childId}.json`);
 }
 
+/** Signs in a record that the child answered at least once. */
+function showsConversation(record: AgentChildRecord): boolean {
+  return record.had_conversation === true || record.status === "completed" || (record.tokens_output ?? 0) > 0;
+}
+
+/**
+ * Whether there is a conversation that starting the child anew would lose. An
+ * older record does not say, so a later turn is taken to follow one.
+ */
+export function hadConversation(record: AgentChildRecord): boolean {
+  return showsConversation(record) || (record.had_conversation === undefined && (record.turn ?? 1) > 1);
+}
+
 /** Write one child record atomically (mkdir + same-directory temp file + rename). */
 export function writeAgentChildRecord(home: string, record: AgentChildRecord): void {
   const dir = agentRecordsDir(home, record.session_id);
   mkdirSync(dir, { recursive: true });
   const path = agentRecordPath(home, record.session_id, record.child_id);
-  let next: AgentChildRecord = { ...record, writer_pid: process.pid };
+  let next: AgentChildRecord = { ...record, writer_pid: process.pid, had_conversation: showsConversation(record) };
   try {
     const prev = parseRecord(readFileSync(path, "utf8"));
+    if (prev && hadConversation(prev)) next.had_conversation = true;
     if (record.wake_due !== false && prev?.wake_due === true) next = { ...next, wake_due: true };
     if (record.reconcile_error === undefined && prev?.reconcile_error) {
       next = {
