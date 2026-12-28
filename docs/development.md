@@ -34,6 +34,8 @@ An installed native npm manager takes precedence over home/bin and PATH. To test
 (cd extension && PI_FAMULUS_INTEG=1 npx vitest run tests/integration/real-manager.test.ts)  # TS ↔ real daemon
 ```
 
+Run the extension tests from `extension/`. Vitest started from the repository root refuses to run, because the run would skip the hermetic setup and write to your home directory.
+
 Manual acceptance checklist: [testing-guide.md](testing-guide.md). Model-facing prompt evals: [eval/README.md](../eval/README.md).
 
 ## Releasing
