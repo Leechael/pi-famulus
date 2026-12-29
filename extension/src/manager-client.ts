@@ -1268,6 +1268,13 @@ export class ManagerClient {
         reject(new Error("subagent admission cancelled"));
         return;
       }
+      // The daemon closes the connection on a larger frame, and a retryable
+      // request would do that again after every reconnect.
+      const size = encodeFrame({ v: 1, id: randomUUID(), ...msg }).length - 4;
+      if (size > MAX_FRAME_BYTES) {
+        reject(new Error(`pi-famulus request too large: ${type} is ${size} bytes, the limit is ${MAX_FRAME_BYTES}`));
+        return;
+      }
       const entry: PendingRequest = {
         resolve,
         reject,

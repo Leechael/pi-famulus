@@ -730,6 +730,16 @@ describe("ManagerClient (integration, fake manager)", () => {
     }
   }, 10000);
 
+  it("refuses a request over the frame limit and keeps the connection", async () => {
+    await client.connect();
+    const written = fake.received.length;
+    await expect(client.start({ kind: "shell", command: "x".repeat(4 * 1024 * 1024), cwd: "/", env: {} }))
+      .rejects.toThrow(/^pi-famulus request too large: start is \d{7} bytes, the limit is 4194304$/);
+    await expect(client.wait("sh_a1b2c3d4", 0)).resolves.toMatchObject({ done: true });
+    expect(fake.received.slice(written).map((message) => message.type)).toEqual(["wait"]);
+    expect(fake.received.filter((message) => message.type === "hello")).toHaveLength(1);
+  });
+
   it("fails an agent_input at once when the connection drops and never resends it", async () => {
     fake.setProtocol(6);
     await client.connect();
