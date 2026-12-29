@@ -229,7 +229,7 @@ describe("/famulus settings", () => {
     });
     const at = (text: string) => shown.indexOf(text);
     expect(at("Messaging:  active · 1 peer · castle")).toBeGreaterThan(0);
-    for (const row of ["Extension", "Subagents", "Manager daemon", "Network (Mesh & Relay)", "Advanced messaging", "Hot-reload mesh & relay", "Reload extension"]) {
+    for (const row of ["Extension", "Subagents", "Manager daemon", "Network (Mesh & Relay)", "Advanced messaging", "Storage", "Hot-reload mesh & relay", "Reload extension"]) {
       expect(shown).toContain(row);
     }
     expect(at("Messaging:")).toBeLessThan(at("Reload extension"));
@@ -431,7 +431,7 @@ describe("/famulus messaging status and reconnect", () => {
     const screens: string[] = [];
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
       screens.push(screen.render(120).join("\n"));
-      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // Reconnect
       else press(screen, KEY.esc);
     }, { messaging: () => active(peers), messagingReconnect: reconnect });
     expect(reconnect).toHaveBeenCalledOnce();
@@ -446,7 +446,7 @@ describe("/famulus messaging status and reconnect", () => {
     [new ManagerError("E_BAD_REQUEST", "messaging is disabled"), "messaging is disabled"],
   ])("reports a failed reconnect as an error (%#)", async (error, text) => {
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
-      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // Reconnect
       else press(screen, KEY.esc);
     }, { messaging: active(), messagingReconnect: async () => { throw error; } });
     expect(notify).toHaveBeenCalledWith(expect.stringContaining(text), "error");

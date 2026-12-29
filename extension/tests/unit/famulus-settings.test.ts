@@ -37,3 +37,19 @@ it("exposes peerApproval as a boolean toggle defaulting to false under extension
     default: "false",
   });
 });
+
+it("lists every retention setting with its default and when a change applies", () => {
+  const retention = SETTINGS_SECTIONS.flatMap((section) =>
+    section.specs
+      .filter((spec) => spec.path.at(-1)!.endsWith("Retention"))
+      .map((spec) => [spec.path.join("."), spec.default, spec.applies ?? section.applies]));
+  const restart = "restart the manager daemon to apply";
+  expect(retention.sort()).toEqual([
+    ["emptySessionRetention", "5m", restart],
+    ["finishedAgentRetention", "24h", "applies immediately"],
+    ["finishedTaskRetention", "24h", restart],
+    ["goneSessionRetention", "24h", restart],
+    ["parkedAgentRetention", "24h", restart],
+    ["subagentSessionRetention", "60d", restart],
+  ]);
+});

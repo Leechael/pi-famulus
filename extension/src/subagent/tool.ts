@@ -142,6 +142,10 @@ export interface SubagentToolDeps {
   registerResumeWatch?: (watch: (childId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
+  /** Receives the sender of a run's completion notice, for a run taken over after a restart. */
+  registerRunReport?: (report: (runId: string) => void) => void;
+  /** A run as its disk records have it, for one no longer in memory. Starts nothing. */
+  recordedRun?: (ids: { runId?: string; childId?: string }) => RunRecord | undefined;
   /** Persist that a subagent-done wake still needs to reach the session file. */
   onTerminalWake?: (run: RunRecord) => void;
   /** Operator path when in-process inject retries are exhausted. */
@@ -299,8 +303,11 @@ export function createSubagentTool(
     return registry;
   };
 
-  /** Last terminal state a subagent-done was successfully injected for, per run. */
-  const runDoneSent = new Map<string, string>();
+  /**
+   * Last terminal state a subagent-done was successfully injected for, per run.
+   * Per registry: a session taken up again is owed what it never received.
+   */
+  const sentBy = new WeakMap<SubagentRegistry, Map<string, string>>();
   const wakeAttempts = new Map<string, number>();
   const wakeRetryTimers = new Map<string, ClockTimer>();
   const TERMINAL_WAKE_RETRY_LIMIT = 5;
@@ -312,6 +319,8 @@ export function createSubagentTool(
     wakeRetryTimers.delete(key);
   };
   const notifyRunCompleted = (registry: SubagentRegistry, runId: string): void => {
+    const runDoneSent = sentBy.get(registry) ?? new Map<string, string>();
+    sentBy.set(registry, runDoneSent);
     const record = registry.get(runId);
     if (!record) {
       runDoneSent.delete(runId);
@@ -332,8 +341,11 @@ export function createSubagentTool(
       // Persist is best-effort; inject still has to be attempted.
     }
     try {
-      deps.getNotifyCenter()?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
+      const center = deps.getNotifyCenter();
+      center?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
       runDoneSent.set(runId, terminalKey);
+      if (center) registry.markDelivered(runId);
+      for (const id of runDoneSent.keys()) if (!registry.get(id)) runDoneSent.delete(id);
       clearWakeRetry(attemptKey);
       wakeAttempts.delete(attemptKey);
     } catch (err) {
@@ -341,6 +353,7 @@ export function createSubagentTool(
       wakeAttempts.set(attemptKey, attempts);
       if (attempts >= TERMINAL_WAKE_RETRY_LIMIT) {
         clearWakeRetry(attemptKey);
+        wakeAttempts.delete(attemptKey);
         const error = err instanceof Error ? err.message : String(err);
         deps.onWakeUndelivered?.({ runId, error, attempts });
         return;
@@ -408,6 +421,10 @@ export function createSubagentTool(
     void registry.getResult(childId)?.then(onResumeSettled, onResumeSettled);
   };
   deps.registerResumeWatch?.(armResumeWake);
+  deps.registerRunReport?.((runId) => {
+    const registry = deps.getRegistry();
+    if (registry) notifyRunCompleted(registry, runId);
+  });
 
   const startRun = async (
     params: SubagentParams,
@@ -525,6 +542,7 @@ export function createSubagentTool(
       deliveredSync = true;
       settleSync();
       const record = registry.get(run.runId);
+      registry.markDelivered(run.runId);
       const text = record
         ? formatRunResults(record)
         : `Run ${run.runId} finished but its record is gone.`;
@@ -643,15 +661,20 @@ export function createSubagentTool(
     }
 
     let record = params.run_id
-      ? requireRun(registry, params.run_id)
+      ? registry.get(params.run_id)
       : params.child_id
         ? resolveRunByChild(registry, params.child_id)
         : undefined;
-    if (params.child_id && !params.run_id && deps.recoverChild &&
-      (action === "resume" || action === "steer" || action === "status" || action === "get") &&
-      (!record || !registry.findChild(record.runId, params.child_id))) {
-      record =
-        await deps.recoverChild(params.child_id);
+    const ids = { runId: params.run_id, childId: params.child_id };
+    // A run that left memory is read from disk; a query starts no process.
+    if (!record && (action === "get" || action === "status")) record = deps.recordedRun?.(ids);
+    if (params.child_id && deps.recoverChild && (action === "resume" || action === "steer")) {
+      // With a run_id, recover only a child that the run's records name.
+      const childId = params.run_id
+        ? record ? undefined : deps.recordedRun?.(ids)?.children
+          .find((c) => c.childId === params.child_id || c.name === params.child_id)?.childId
+        : !record || !registry.findChild(record.runId, params.child_id) ? params.child_id : undefined;
+      if (childId !== undefined) record = await deps.recoverChild(childId);
     }
     if (!record) {
       if (params.child_id && !params.run_id) {

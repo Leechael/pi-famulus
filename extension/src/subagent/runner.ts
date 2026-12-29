@@ -434,8 +434,18 @@ class InProcessChildHandle implements DisposableChildHandle {
     const join = this.session.joinLiveRun?.bind(this.session);
     if (!join) return;
     join().then(
-      () => {
-        void this.finishGeneration(1);
+      (outcome) => {
+        if (!outcome) {
+          void this.finishGeneration(1);
+          return;
+        }
+        if (!this.isCurrent(1)) return;
+        this.settle(1, {
+          status: "interrupted",
+          text: this.partialText(),
+          error: outcome.interrupted,
+          durationMs: this.now() - this.startedAt,
+        });
       },
       (err) => {
         if (!this.isCurrent(1)) return;

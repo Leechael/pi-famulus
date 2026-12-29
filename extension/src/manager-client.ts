@@ -397,6 +397,8 @@ function delay(clock: Clock, ms: number): Promise<void> {
   return clock.sleep(ms);
 }
 
+const TAKEN_OVER = "the session was taken over by another connection";
+
 export class ManagerClient {
   private readonly home: string;
   private readonly sessionId: string;
@@ -510,21 +512,36 @@ export class ManagerClient {
 
   /**
    * Connect to the manager, spawning it if necessary (§3.1 flow).
-   * Returns true when connected and hello completed.
+   * Returns true when connected and hello completed. A client whose session was
+   * taken over does not connect again: its hello would take the session back.
    */
   async connect(): Promise<boolean> {
     // The only way to the daemon: no socket, so no request leaves this process.
     if (this.disabled) return false;
     if (this.state === "connected") return true;
     if (this.connecting) return this.connecting;
+    if (this.rebound) {
+      this.lastFailureMessage = TAKEN_OVER;
+      return false;
+    }
     this.intentionalClose = false;
     let run!: Promise<boolean>;
     run = (async (): Promise<boolean> => {
       try {
         await this.connectFlow();
         this.checkStartupOpen();
+        // Taken over as it connected: as after a reconnect, nothing queued goes out.
+        if (this.rebound) {
+          this.detachSocket();
+          this.state = "disconnected";
+          this.lastFailureMessage = TAKEN_OVER;
+          this.failAllPending(new Error("pi-famulus connection lost"));
+          return false;
+        }
         this.state = "connected";
         this.lastFailureMessage = "";
+        // Requests made while this connect was under way.
+        this.resendPending();
         this.notifyRegistered();
         return true;
       } catch (err) {
@@ -532,6 +549,8 @@ export class ManagerClient {
         this.lastFailureAt = this.now();
         this.lastFailureMessage = this.startupFailureDetails((err as Error).message);
         this.log(`connect failed: ${this.lastFailureMessage}`);
+        // A running reconnect still owns what is queued.
+        if (!this.reconnecting) this.failAllPending(new Error("pi-famulus not connected"));
         return false;
       } finally {
         if (this.connecting === run) this.connecting = null;
@@ -1289,8 +1308,24 @@ export class ManagerClient {
   private resendPending(): void {
     const entries = [...new Set([...this.pending.values(), ...this.queuedRequests])].filter((entry) => entry.retryable);
     this.pending.clear();
-    this.queuedRequests.clear();
-    for (const entry of entries) this.sendPending(entry);
+    // Until written, each stays where close() and a lost connection look for it.
+    this.queuedRequests = new Set(entries);
+    for (const entry of entries) {
+      // What is left goes out after the next reconnect.
+      if (this.state !== "connected" || !this.socket) return;
+      // Rejected since the loop began.
+      if (!this.queuedRequests.delete(entry)) continue;
+      try {
+        this.sendPending(entry);
+      } catch (err) {
+        // Told as failed, so it must not be there to send on a later reconnect.
+        if (entry.requestId) this.pending.delete(entry.requestId);
+        if (entry.timer !== undefined) this.clock.clearTimeout(entry.timer);
+        if (entry.retryTimer !== undefined) this.clock.clearInterval(entry.retryTimer);
+        entry.removeAbortListener?.();
+        entry.reject(err as Error);
+      }
+    }
   }
 
   private onClose(): void {
@@ -1310,6 +1345,8 @@ export class ManagerClient {
     }
     if (this.intentionalClose || this.rebound) {
       this.state = "disconnected";
+      // No reconnect is coming for what was queued.
+      this.failAllPending(new Error("pi-famulus connection lost"));
       return;
     }
     this.state = "disconnected";
@@ -1327,12 +1364,14 @@ export class ManagerClient {
     let nextDelayMs = 0;
     while (this.now() < deadline) {
       if (nextDelayMs > 0) await delay(this.clock, Math.min(nextDelayMs, deadline - this.now()));
-      if (this.intentionalClose || this.rebound) return;
+      if (this.intentionalClose || this.rebound) break;
       try {
         await this.connectFlow(RECONNECT_HELLO_TIMEOUT_MS, deadline);
-        if (this.intentionalClose || this.rebound) return;
+        if (this.intentionalClose || this.rebound) break;
         this.state = "connected";
         this.resendPending();
+        // Lost again during the resend: the next reconnect announces itself.
+        if (!this.isAvailable()) return;
         this.log("reconnected to pi-famulus");
         this.notifyRegistered();
         for (const handler of this.reconnectHandlers) {
@@ -1347,6 +1386,10 @@ export class ManagerClient {
         this.log(`reconnect attempt failed: ${(err as Error).message}`);
         nextDelayMs = nextDelayMs === 0 ? 100 : Math.min(nextDelayMs * 2, 2000);
       }
+    }
+    if (this.intentionalClose || this.rebound) {
+      this.failAllPending(new Error("pi-famulus connection lost"));
+      return;
     }
     this.state = "unavailable";
     this.lastFailureAt = this.now();

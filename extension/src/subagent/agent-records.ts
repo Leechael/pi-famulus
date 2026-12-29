@@ -179,6 +179,19 @@ export function updateAgentChildTokens(
   });
 }
 
+/** The completion notice of this turn is in the session: the child owes none. */
+export function acknowledgeWake(home: string, sessionId: string, runId: string, childId: string, turn: number): void {
+  let record: AgentChildRecord | null;
+  try {
+    record = parseRecord(readFileSync(agentRecordPath(home, sessionId, childId), "utf8"));
+  } catch {
+    return;
+  }
+  if (!record || record.run_id !== runId || record.wake_due !== true || (record.turn ?? 1) !== turn) return;
+  if (isAgentStatusActive(record.status)) return;
+  writeAgentChildRecord(home, { ...record, wake_due: false });
+}
+
 export function removeAgentChildRecord(home: string, sessionId: string, childId: string): void {
   try {
     unlinkSync(agentRecordPath(home, sessionId, childId));

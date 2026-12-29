@@ -61,6 +61,8 @@ export interface RunRecord {
     endedAt?: number;
     /** User turns so far: 1 for the launch, +1 per accepted resume. */
     turn?: number;
+    /** Known only from its disk record, which must not be rewritten from here. */
+    fromRecord?: boolean;
     tokenUsage?: ChildTokenUsage;
     wallUsage?: ChildWallUsage;
   }[];
@@ -86,6 +88,23 @@ export interface RunRegistry {
 export interface SubagentRegistryOptions {
   /** Shared time source. */
   clock?: Clock;
+  /** Complete, delivered runs kept in memory; the oldest beyond it leave. */
+  maxDeliveredRuns?: number;
+  /** A child left memory with its run. */
+  onEvict?: (childId: string) => void;
+}
+
+const MAX_DELIVERED_RUNS = 64;
+
+/** What a disk record says about a child this process did not run. */
+export interface PriorChild {
+  turn?: number;
+  model?: string;
+  /** Terminal records only. */
+  status?: ChildStatus;
+  endedAt?: number;
+  result?: ChildResult;
+  tokenUsage?: ChildTokenUsage;
 }
 
 export interface StartChildOptions {
@@ -131,6 +150,9 @@ interface InternalChild {
   /** Initial admission wait while runner.start() has not returned its handle. */
   queueStartedAt?: number;
   queueMs: number;
+  /** Taken from a disk record, which stays the truth until there is a handle. */
+  fromRecord?: boolean;
+  priorUsage?: ChildTokenUsage;
 }
 
 interface InternalRun {
@@ -217,9 +239,15 @@ export class SubagentRegistry implements RunRegistry {
   private readonly runs = new Map<string, InternalRun>();
   private readonly children = new Map<string, InternalChild>();
   private readonly transitionCbs = new Set<(run: RunRecord) => void>();
+  /** Complete runs whose result the parent has, oldest delivery first. */
+  private readonly delivered = new Set<string>();
+  private readonly maxDeliveredRuns: number;
+  private readonly onEvict?: (childId: string) => void;
 
   constructor(opts: SubagentRegistryOptions = {}) {
     this.clock = opts.clock ?? realClock;
+    this.maxDeliveredRuns = opts.maxDeliveredRuns ?? MAX_DELIVERED_RUNS;
+    this.onEvict = opts.onEvict;
   }
 
   private now(): number {
@@ -305,6 +333,7 @@ export class SubagentRegistry implements RunRegistry {
     this.recomputeRunStatus(run);
     this.emit(run);
     this.runs.delete(runId);
+    this.delivered.delete(runId);
     const disposals: Array<void | Promise<void>> = [];
     for (const child of run.children) {
       this.children.delete(child.childId);
@@ -344,6 +373,7 @@ export class SubagentRegistry implements RunRegistry {
     startedAt?: number;
     prompt?: string;
     live?: boolean;
+    prior?: PriorChild;
   }): void {
     if (this.children.has(info.childId)) return;
     let run = this.runs.get(info.runId);
@@ -363,15 +393,20 @@ export class SubagentRegistry implements RunRegistry {
       name: info.name,
       agent: info.agent,
       workKind: info.workKind ?? "other",
-      status: info.live ? "running" : "interrupted",
+      status: info.live ? "running" : info.prior?.status ?? "interrupted",
       startedAt: info.startedAt ?? this.now(),
-      endedAt: info.live ? undefined : this.now(),
-      turn: 1,
+      endedAt: info.live ? undefined : info.prior?.endedAt ?? this.now(),
+      turn: info.prior?.turn ?? 1,
       queueMs: 0,
       prompt: info.prompt,
+      model: info.prior?.model,
+      result: info.live ? undefined : info.prior?.result,
+      priorUsage: info.live ? undefined : info.prior?.tokenUsage,
+      fromRecord: !info.live,
     };
     run.children.push(child);
     this.children.set(child.childId, child);
+    this.recomputeRunStatus(run);
     this.emit(run);
   }
 
@@ -625,6 +660,8 @@ export class SubagentRegistry implements RunRegistry {
     child.queueMs = 0;
     child.queueStartedAt = child.startedAt;
     child.turn += 1;
+    // The new turn has a result to deliver.
+    const wasDelivered = this.delivered.delete(child.runId);
     try {
       await accepted;
     } catch (err) {
@@ -639,6 +676,7 @@ export class SubagentRegistry implements RunRegistry {
         child.queueMs = previous.queueMs;
         child.queueStartedAt = previous.queueStartedAt;
       }
+      if (wasDelivered) this.markDelivered(child.runId);
       throw err;
     }
     // Wired at request time, not admission: a turn that never gets a slot
@@ -652,6 +690,38 @@ export class SubagentRegistry implements RunRegistry {
       }
     }
     return { queuedBehind };
+  }
+
+  /**
+   * The run's result reached the parent, as the tool result or as its notice.
+   * Ignored while a child is unfinished.
+   */
+  markDelivered(runId: string): void {
+    const run = this.runs.get(runId);
+    if (!run || run.children.some((c) => c.status === "pending" || c.status === "running")) return;
+    this.delivered.delete(runId);
+    this.delivered.add(runId);
+    for (const oldest of this.delivered) {
+      if (this.delivered.size <= this.maxDeliveredRuns) break;
+      this.evict(oldest);
+    }
+  }
+
+  /** Forget a finished run. Its hosted processes are left to the daemon. */
+  private evict(runId: string): void {
+    const run = this.runs.get(runId);
+    this.delivered.delete(runId);
+    this.runs.delete(runId);
+    for (const child of run?.children ?? []) {
+      this.children.delete(child.childId);
+      const handle = child.handle as DisposableChildHandle | undefined;
+      try {
+        void Promise.resolve(handle?.dispose?.()).catch(() => {});
+      } catch {
+        // Releasing a finished session must not disturb the delivery.
+      }
+      this.onEvict?.(child.childId);
+    }
   }
 
   /** Current generation's result promise for a child (post-resume aware). */
@@ -833,7 +903,8 @@ function snapshot(run: InternalRun, now: number): RunRecord {
       startedAt: c.startedAt,
       endedAt: c.endedAt,
       turn: c.turn,
-      tokenUsage: c.handle?.tokenUsage() ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      ...(c.fromRecord && !c.handle ? { fromRecord: true } : {}),
+      tokenUsage: c.handle?.tokenUsage() ?? c.priorUsage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       wallUsage: c.handle?.wallUsage() ?? {
         llmMs: 0,
         toolMs: 0,

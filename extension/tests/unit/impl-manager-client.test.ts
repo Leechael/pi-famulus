@@ -32,6 +32,8 @@ interface FakeManager {
   holdNextAcquire(): void;
   releaseHeldAcquire(): void;
   refuseFor(ms: number): Promise<void>;
+  /** The next hello reply is followed, in the same write, by `session_rebound`. */
+  reboundAfterNextHello(): void;
   close(): Promise<void>;
 }
 
@@ -41,6 +43,8 @@ function encodeFrame(message: Record<string, unknown>): Buffer {
   header.writeUInt32BE(payload.length, 0);
   return Buffer.concat([header, payload]);
 }
+
+const REBOUND = { v: 1, type: "event", event: "session_rebound" };
 
 /** Start a fake manager that answers hello/start/wait/output/stop/list/watch. */
 async function startFakeManager(home: string): Promise<FakeManager> {
@@ -54,6 +58,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
   let protocol: number | undefined = 4;
   let helloWithoutId = false;
   let holdAcquire = false;
+  let reboundNext = false;
   let heldAcquire: { message: Record<string, unknown>; socket: net.Socket } | null = null;
 
   const server = net.createServer((socket) => {
@@ -77,7 +82,10 @@ async function startFakeManager(home: string): Promise<FakeManager> {
           return;
         }
         const reply = handleRequest(msg, socket);
-        if (reply) socket.write(encodeFrame(reply));
+        if (reply && msg.type === "hello" && reboundNext) {
+          reboundNext = false;
+          socket.write(Buffer.concat([encodeFrame(reply), encodeFrame(REBOUND)]));
+        } else if (reply) socket.write(encodeFrame(reply));
       }
     });
     socket.on("close", () => sockets.delete(socket));
@@ -202,6 +210,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
       await new Promise((resolve) => setTimeout(resolve, ms));
       await new Promise<void>((resolve) => server.listen(socketPath, resolve));
     },
+    reboundAfterNextHello: () => { reboundNext = true; },
     close: () =>
       new Promise<void>((resolve) => {
         for (const s of sockets) s.destroy();
@@ -586,6 +595,143 @@ describe("ManagerClient (integration, fake manager)", () => {
     expect(fake.received.filter((m) => m.type === "hello").length).toBe(2);
     // Requests work again after reconnect.
     await expect(client.list()).resolves.toEqual([]);
+  }, 10000);
+
+  /** What the caller of a request got, or `pending` if it got nothing in time. */
+  const outcomeOf = (request: Promise<unknown>, ms = 3000) =>
+    Promise.race([
+      request.then((value) => ({ value }), (error: Error) => ({ error: error.message })),
+      new Promise((resolve) => setTimeout(() => resolve("pending"), ms)),
+    ]);
+  const startOf = (command: string) => client.start({ kind: "shell", command, cwd: "/tmp", env: {} });
+  const written = (command: string) => fake.received.filter((m) => m.command === command).length;
+  const writtenTypes = () => fake.received.map((m) => m.type);
+
+  it("sends a request made while the first connect is under way, once", async () => {
+    const connected = client.connect();
+    const start = outcomeOf(startOf("echo early"));
+    await expect(connected).resolves.toBe(true);
+    await expect(start).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+    expect(written("echo early")).toBe(1);
+  }, 10000);
+
+  it("rejects a request made while a connect that fails is under way", async () => {
+    await fake.close();
+    const connected = client.connect();
+    const start = outcomeOf(startOf("echo never"));
+    await expect(connected).resolves.toBe(false);
+    await expect(start).resolves.toEqual({ error: "pi-famulus not connected" });
+  }, 10000);
+
+  it.each([
+    ["ensureAvailable", () => client.ensureAvailable()],
+    ["connect", () => client.connect()],
+  ])("does not take a taken-over session back through %s", async (_case, again) => {
+    await client.connect();
+    for (const socket of fake.sockets) socket.end(encodeFrame(REBOUND));
+    await vi.waitFor(() => expect(client.isAvailable()).toBe(false));
+    await expect(again()).resolves.toBe(false);
+    await expect(outcomeOf(startOf("echo after"))).resolves.toEqual({ error: "pi-famulus not connected" });
+    expect(writtenTypes()).toEqual(["hello"]);
+    expect(client.lastError()).toContain("taken over");
+  });
+
+  it("writes nothing queued by a first connect that is taken over at once", async () => {
+    let registered = 0;
+    client = new ManagerClient({ home, sessionId: "sess-1", managerPath: null, onRegistered: () => { registered++; } });
+    fake.reboundAfterNextHello();
+    const connected = client.connect();
+    const outcomes = ["echo one", "echo two"].map((command) => outcomeOf(startOf(command)));
+    await expect(connected).resolves.toBe(false);
+    for (const outcome of outcomes) await expect(outcome).resolves.toEqual({ error: "pi-famulus connection lost" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(writtenTypes()).toEqual(["hello"]);
+    expect(registered).toBe(0);
+    expect(client.isRebound()).toBe(true);
+    expect(client.isAvailable()).toBe(false);
+  }, 10000);
+
+  /** Starts made while the connection is away, so that one resend carries them. */
+  const queueStarts = async (...commands: string[]) => {
+    await client.connect();
+    const restored = fake.refuseFor(300);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const outcomes = commands.map((command) => outcomeOf(startOf(command), 5000));
+    return { restored, outcomes };
+  };
+
+  it("rejects the queued requests when the session is taken over as it reconnects", async () => {
+    const { restored, outcomes } = await queueStarts("echo one", "echo two");
+    fake.reboundAfterNextHello();
+    await restored;
+    for (const outcome of outcomes) await expect(outcome).resolves.toEqual({ error: "pi-famulus connection lost" });
+    expect(written("echo one") + written("echo two")).toBe(0);
+    expect(writtenTypes()).toEqual(["hello", "hello"]);
+  }, 10000);
+
+  /** Run `fail` in place of the first write of the frame that holds `marker`. */
+  const atWriteOf = (marker: string, fail: (socket: net.Socket) => boolean) => {
+    const write = net.Socket.prototype.write;
+    let done = false;
+    return vi.spyOn(net.Socket.prototype, "write").mockImplementation(function (this: net.Socket, ...args: any[]) {
+      if (!done && Buffer.isBuffer(args[0]) && args[0].includes(marker)) {
+        done = true;
+        return fail(this);
+      }
+      return (write as (...a: any[]) => boolean).apply(this, args);
+    });
+  };
+
+  it("rejects a request whose resend fails, sends the others, and never writes it again", async () => {
+    const { restored, outcomes } = await queueStarts("echo refused", "echo other");
+    const spy = atWriteOf("echo refused", () => { throw new Error("write failed"); });
+    try {
+      await restored;
+      await expect(outcomes[0]).resolves.toEqual({ error: "write failed" });
+      await expect(outcomes[1]).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+      const reconnected = new Promise<void>((resolve) => client.onReconnect(resolve));
+      for (const socket of fake.sockets) socket.destroy();
+      await reconnected;
+      // A later request has been answered, so anything resent has arrived too.
+      await client.list(true);
+      expect(written("echo refused")).toBe(0);
+      expect(written("echo other")).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10000);
+
+  it("sends what a resend had not written after the next reconnect", async () => {
+    const { restored, outcomes } = await queueStarts("echo one", "echo two", "echo three");
+    const spy = atWriteOf("echo two", (socket) => {
+      socket.destroy();
+      socket.emit("close");
+      return false;
+    });
+    let announced = 0;
+    client.onReconnect(() => { announced++; });
+    try {
+      await restored;
+      for (const outcome of outcomes) await expect(outcome).resolves.toMatchObject({ value: { task_id: "sh_a1b2c3d4" } });
+      expect(written("echo two")).toBe(1);
+      expect(written("echo three")).toBe(1);
+      // Only the reconnect that held is announced.
+      expect(announced).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 10000);
+
+  it("fails an agent_input at once when the connection drops and never resends it", async () => {
+    fake.setProtocol(6);
+    await client.connect();
+    const reconnected = new Promise<void>((resolve) => client.onReconnect(resolve));
+    fake.dropNext("agent_input");
+    await expect(outcomeOf(client.agentInput("ch_00000001", "prompt", "go on"))).resolves
+      .toEqual({ error: "pi-famulus connection lost" });
+    await reconnected;
+    await client.list(true);
+    expect(writtenTypes().filter((type) => type === "agent_input")).toHaveLength(1);
   }, 10000);
 
   it("marks itself unavailable when the manager is unreachable", async () => {

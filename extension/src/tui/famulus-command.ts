@@ -1,13 +1,15 @@
 /**
  * /famulus — which pi-famulus binary this session uses, which versions run,
- * whether messaging reaches its mesh, and the settings pages.
+ * whether messaging reaches its mesh, the settings pages and the storage page.
  */
 import { execFile } from "node:child_process";
+import { dirname } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { ManagerError, type ManagerClient, type MessagingStatus, type NetworkStatusOk } from "../manager-client";
 import { SETTINGS_SECTIONS, listTheme, sectionPage } from "./famulus-settings";
 import { loadPiTui, truncateToWidth, wrapTextWithAnsi } from "./pi-tui-load";
+import { storagePage } from "./storage-page";
 
 export interface FamulusCommandDeps {
   extensionVersion: string;
@@ -189,6 +191,14 @@ function showOverview(
         currentValue: "›",
         submenu: (_current: string, close: (value?: string) => void) => sectionPage(deps, section, () => close()),
       })),
+      {
+        id: "storage",
+        label: "Storage",
+        description: "Entries and disk use of each store under the famulus home",
+        currentValue: "›",
+        // The famulus home is the config file's directory.
+        submenu: (_current: string, close: (value?: string) => void) => storagePage(deps, dirname(configPath), () => close()),
+      },
       ...(canReconnect(info.messaging) ? [{
         id: "reconnect",
         label: "Reconnect messaging now",
