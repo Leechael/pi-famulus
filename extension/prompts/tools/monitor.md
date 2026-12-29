@@ -50,4 +50,4 @@ Default exact. ignore-timestamps ignores only leading/trailing ISO timestamps wh
 
 # result: started
 
-<!--seg:result.monitor-started-instruction-->Matching events and termination will be reported. Readiness has not been observed yet.<!--/seg-->
+<!--seg:result.monitor-started-instruction-->It is now watching; readiness has not occurred yet. Matching lines, errors, and process exit are delivered automatically in a wake after your turn ends. If the user explicitly asked for another unrelated task, complete that first; otherwise, end your turn right now with one brief plain-text status sentence (zero tool calls) so the wake can deliver the event.<!--/seg-->

@@ -75,11 +75,11 @@ describe("monitor start result", () => {
     );
     const text = (res.content[0] as { text: string }).text;
     expect(text).toMatch(/^Monitor mon_1 started \(timeout 60s\)/);
-    expect(text).toMatch(/Matching events and termination will be reported/);
-    expect(text).toMatch(/Readiness has not been observed yet/);
+    expect(text).toMatch(/Matching lines, errors, and process exit are delivered automatically in a wake after your turn ends/);
+    expect(text).toMatch(/readiness has not occurred yet/);
   });
 
-  it("says what will arrive without repeating system rules", async () => {
+  it("gives positive wake-delivery and turn-ending instructions", async () => {
     const registry = {
       start: async () => ({ taskId: "mon_1", timeoutMs: 60_000 }),
     } as unknown as MonitorRegistry;
@@ -91,8 +91,9 @@ describe("monitor start result", () => {
       {} as never,
     );
     const text = (res.content[0] as { text: string }).text;
-    expect(text).toMatch(/Matching events and termination will be reported/);
-    expect(text).toMatch(/Readiness has not been observed yet/);
+    expect(text).toMatch(/Matching lines, errors, and process exit are delivered automatically in a wake after your turn ends/);
+    expect(text).toMatch(/readiness has not occurred yet/);
+    expect(text).toMatch(/end your turn right now with one brief plain-text status sentence \(zero tool calls\) so the wake can deliver the event/);
   });
 
   it("keeps the transcript row to the first line", () => {

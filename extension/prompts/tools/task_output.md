@@ -2,7 +2,7 @@
 
 # description
 
-Read missing details from captured output after a wake or event—do not call to check progress while waiting for a running task to finish. Returns immediately. Omit cursor for the tail; pass next_cursor to read forward.
+Inspect a byte range of a task's captured log after a wake or event delivers a truncated preview. Omit cursor for the tail; pass next_cursor to read forward.
 
 # snippet
 

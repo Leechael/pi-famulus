@@ -41,11 +41,11 @@ Legacy compatibility flag. Prefer task_start for explicit background execution.
 # result: backgrounded
 
 Task {{taskId}} continues in the background after {{elapsed}}. {{outputSoFar}}
-<!--seg:result.bash-bg-instruction-->Do not start another copy or call task_output/task_list to check progress; if no independent work remains, end this turn now with no tool call and wait for the exit wake.<!--/seg--><!--seg:result.bash-bg-exit-only--> That wake comes only when the command exits.<!--/seg-->
+<!--seg:result.bash-bg-instruction-->The command is running normally and its full output is captured automatically for the completion wake. If the user explicitly asked for another unrelated task, complete that first; otherwise, end your turn right now with one brief plain-text status sentence (zero tool calls) so the wake can deliver the result.<!--/seg--><!--seg:result.bash-bg-exit-only--> The completion wake arrives when the command exits.<!--/seg-->
 
 # result: backgrounded-queued
 
-Task {{taskId}} is still queued after {{elapsed}}. It will start when capacity is available. Do not resubmit or call task_output/task_list to wait; notification arrives on termination. If no independent work remains, end this turn with no tool call.
+Task {{taskId}} is queued after {{elapsed}} and will start automatically when capacity is available; its full output is captured automatically for the completion wake. If the user explicitly asked for another unrelated task, complete that first; otherwise, end your turn right now with one brief plain-text status sentence (zero tool calls) so the wake can deliver the result.
 
 # result: timed-out
 

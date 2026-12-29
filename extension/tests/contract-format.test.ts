@@ -191,7 +191,7 @@ describe("formatBackgroundNotice (contract: §1.4 C1)", () => {
     expect(msg).toContain("sh_a1b2c3d4");
     expect(msg).not.toContain("/tmp/x.output");
     expect(msg).toMatch(/continues in the background/i);
-    expect(msg).toMatch(/wait for the exit wake/i);
+    expect(msg).toMatch(/completion wake arrives when the command exits/i);
   });
 });
 

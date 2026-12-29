@@ -79,7 +79,8 @@ describe("session policy resolver (§1.1)", () => {
     expect(p.exposeMonitor).toBe(true);
     expect(p.codemodeActive).toBe(false);
     expect(p.promptBody).toContain("Use task_start by default");
-    expect(p.promptBody).toContain("Continue independent work");
+    expect(p.promptBody).toContain("Complete any separate task the user explicitly asked for");
+    expect(p.promptBody).toContain("Wakes are delivered only after your turn ends");
     expect(p.promptBody).not.toContain("never moves to the background automatically");
     expect(p.promptBody).not.toContain("await every shell call");
   });
@@ -257,21 +258,21 @@ describe("Candidate B (task_start) & deferred .output path exposure (§1.3–§1
     const runRes = await tool.execute("c2", { command: "cargo build" }, undefined, undefined, makeFakeCtx());
     const runText = (runRes.content[0] as { text: string }).text;
     expect(runText).toContain("sh_run1");
-    expect(runText).toContain("started in the background");
+    expect(runText).toContain("started and is now running in the background");
     expect(runText).not.toContain(".output");
   });
 
   it("omits .output path in bash auto-background notice and distinguishes queued vs running", () => {
     const queuedText = formatBackgroundNotice("sh_q1", "cargo test", "/secret/path/sh_q1.output", { queued: true, elapsedMs: 20_000 });
-    expect(queuedText).toContain("still queued after 20s");
-    expect(queuedText).toContain("task_output/task_list");
+    expect(queuedText).toContain("is queued after 20s");
+    expect(queuedText).toContain("end your turn right now with one brief plain-text status sentence (zero tool calls)");
     expect(queuedText).not.toContain(".output");
     expect(queuedText).not.toContain("/secret/path");
 
     const runText = formatBackgroundNotice("sh_r1", "cargo test", "/secret/path/sh_r1.output", { queued: false, elapsedMs: 20_000 });
     expect(runText).toContain("continues in the background after 20s");
     expect(runText).toContain("No output captured yet.");
-    expect(runText).toContain("end this turn now with no tool call");
+    expect(runText).toContain("end your turn right now with one brief plain-text status sentence (zero tool calls)");
     expect(runText).not.toContain(".output");
     expect(runText).not.toContain("/secret/path");
 
@@ -815,11 +816,11 @@ describe("shell dialect resolution (§1.1 & §3)", () => {
         outputSoFar: "Output captured so far:\nstep 1",
       });
       expect(notice).toContain("after 12s.");
-      expect(notice).toContain("step 1\nDo not start another copy");
+      expect(notice).toContain("step 1\nThe command is running normally");
 
       const queued = formatBackgroundNotice("sh_q", "cmd", "/x.output", { queued: true, elapsedMs: 7_000 });
-      expect(queued).toContain("after 7s.");
-      expect(queued).toContain("end this turn with no tool call");
+      expect(queued).toContain("is queued after 7s ");
+      expect(queued).toContain("end your turn right now with one brief plain-text status sentence (zero tool calls)");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

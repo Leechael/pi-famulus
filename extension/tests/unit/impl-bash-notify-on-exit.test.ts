@@ -113,7 +113,7 @@ describe("parent bash markNotifyOnExit", () => {
       }),
     );
     expect(result.content[0]).toMatchObject({
-      text: expect.stringContaining("still queued"),
+      text: expect.stringContaining("is queued after"),
     });
     expect(deps.trackTask).toHaveBeenLastCalledWith(
       "sh_parent01",
