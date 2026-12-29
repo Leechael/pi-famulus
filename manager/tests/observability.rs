@@ -2786,3 +2786,30 @@ fn c9_inspection_works_past_one_frame_of_records() {
     }
     assert_eq!(ext_total, 50, "extension paged list returns all 50 records");
 }
+
+/// A bare number is seconds and `m` is minutes: taken at its word, a value
+/// meant as days or months would delete the archive within minutes.
+#[test]
+fn g2e_doctor_flags_a_conversation_retention_below_a_day() {
+    for (tag, value, flagged) in [
+        ("g2e-bare", "60", true),
+        ("g2e-minutes", "2m", true),
+        ("g2e-hours", "23h", true),
+        ("g2e-day", "1d", false),
+        ("g2e-day-hours", "24h", false),
+        ("g2e-days", "60d", false),
+    ] {
+        let home = Home::new(tag);
+        std::fs::create_dir_all(&home.path).unwrap();
+        let config = format!(r#"{{"subagentSessionRetention":"{value}"}}"#);
+        std::fs::write(home.path.join("config.json"), config).unwrap();
+        let out = home.cli(&["doctor"], S(30));
+        assert_eq!(
+            out.stdout.contains("below the minimum of 1d")
+                && out.stdout.contains("the default 60d"),
+            flagged,
+            "{value}: {}",
+            out.stdout
+        );
+    }
+}

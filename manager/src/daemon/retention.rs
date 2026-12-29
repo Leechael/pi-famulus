@@ -706,6 +706,27 @@ mod tests {
     const HOUR: u64 = 3_600_000;
 
     #[test]
+    fn a_conversation_retention_below_a_day_is_not_taken() {
+        let fx = Fixture::new("short-archive");
+        let read = |value: &str| {
+            let config = format!(r#"{{"subagentSessionRetention":"{value}"}}"#);
+            std::fs::write(fx.home.join("config.json"), config).unwrap();
+            Retentions::read(&fx.home).archive
+        };
+        for value in ["60", "2m", "23h"] {
+            let default = crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS;
+            assert_eq!(read(value), default, "{value}");
+        }
+        for (value, ms) in [
+            ("1d", 24 * HOUR),
+            ("24h", 24 * HOUR),
+            ("60d", 60 * 24 * HOUR),
+        ] {
+            assert_eq!(read(value), ms, "{value}");
+        }
+    }
+
+    #[test]
     fn finished_tasks_beyond_the_caps_go_oldest_first() {
         let fx = Fixture::new("task-caps");
         // 520 in one session, which its own cap brings to 500; with the four
