@@ -159,6 +159,7 @@ fn run_session_migration(state: &Shared, limit: usize) {
 
 /// One step of the migration ([`session_migration::Hold`]), under the state
 /// lock and a pass.
+// deferred: listing the archive once per pass outside the lock and re-checking the destination before each move | impact: with a very large archive and a few old files still waiting, each sweep holds the state lock for the time one listing takes | trigger: a report of requests stalling once a minute on a home with a large archive
 fn migration_hold(
     state: &Shared,
     step: &mut dyn FnMut(&crate::hosted::Hosted, &HashSet<String>),
