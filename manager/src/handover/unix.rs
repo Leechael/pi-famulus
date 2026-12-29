@@ -462,6 +462,12 @@ async fn park_all(state: &Shared) {
     while inflight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    // The new image would know nothing of the hosted children's processes,
+    // and a shell's stop by its child is not served while requests are paused.
+    let hosted = state.lock().unwrap().hosted.clone();
+    for child in hosted.end_all().await {
+        daemon::stop_child_bash_of(state, &child, None);
+    }
     let jobs: Vec<ParkedJob> = {
         let mut st = state.lock().unwrap();
         st.registry

@@ -34,6 +34,9 @@ const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 const PARK_EXIT_MS: u64 = 30_000;
 /// Most of a child's stderr that is kept.
 const STDERR_KEPT: usize = 4000;
+/// How long a child's process has to exit on its closed stdin before an
+/// upgrade ends it: well inside the time the upgrade's quiesce has.
+const UPGRADE_EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Most control records removed per hold of the agents lock.
 const RECLAIM_BATCH: usize = 64;
 /// Numbers the processes started for children. One counter for all of them,
@@ -771,6 +774,11 @@ impl Hosted {
                 agent.end = Some(end);
             }
         }
+        let _handshake = Handshake {
+            hosted: self,
+            child_id,
+            process,
+        };
         let state = match self
             .rpc_ready(
                 child_id,
@@ -858,6 +866,46 @@ impl Hosted {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok(())
+    }
+
+    /// End every child's process, before an in-place upgrade: the new image
+    /// would know nothing of them. Returns the children that had one, once
+    /// every exit has been taken; not while one cannot be ended.
+    pub(crate) async fn end_all(&self) -> Vec<String> {
+        let live: Vec<(String, u64)> = {
+            let g = self.inner.lock().unwrap();
+            g.agents
+                .values()
+                .filter(|a| a.unexited)
+                .map(|a| (a.child_id.clone(), a.process))
+                .collect()
+        };
+        for (id, _) in &live {
+            let _ = self.park_inner(id, "upgrade");
+        }
+        if tokio::time::timeout(UPGRADE_EXIT_GRACE, self.exited(&live))
+            .await
+            .is_err()
+        {
+            for (id, process) in &live {
+                self.end_process(id, *process);
+            }
+            self.exited(&live).await;
+        }
+        live.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Wait until the exit of each of `processes` has been taken.
+    async fn exited(&self, processes: &[(String, u64)]) {
+        let running = |(id, process): &(String, u64)| {
+            let g = self.inner.lock().unwrap();
+            g.agents
+                .get(id)
+                .is_some_and(|a| a.process == *process && a.unexited)
+        };
+        while processes.iter().any(running) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn rpc(
@@ -2185,6 +2233,33 @@ impl Hosted {
     }
 }
 
+/// Held over a started process's handshake. A request dropped in it (an
+/// upgrade pauses requests) leaves nobody to finish the start, so the child is
+/// parked. A start that succeeded or failed is no longer `starting`.
+struct Handshake<'a> {
+    hosted: &'a Hosted,
+    child_id: &'a str,
+    process: u64,
+}
+
+impl Drop for Handshake<'_> {
+    fn drop(&mut self) {
+        {
+            let mut g = self.hosted.inner.lock().unwrap();
+            let Some(agent) = g
+                .agents
+                .get_mut(self.child_id)
+                .filter(|a| a.process == self.process && a.starting)
+            else {
+                return;
+            };
+            agent.starting = false;
+            agent.pinned = None;
+        }
+        let _ = self.hosted.park_inner(self.child_id, "abandoned");
+    }
+}
+
 struct Spawned {
     child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
@@ -2583,6 +2658,39 @@ mod process_tests {
         assert!(kept.ends_with("\u{4e2d}x\nafter\n"));
         hosted.rpc_nowait("ch_a", 5, "abort");
         assert!(sent.try_recv().unwrap().contains("abort"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A request dropped in the handshake, as an upgrade's pause drops it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_start_leaves_no_child_starting() {
+        let (home, hosted, _sent) = warm_child("dropped", 5);
+        let starting = hosted.spawn(
+            "parent",
+            "ch_b",
+            "run",
+            "name",
+            vec!["/bin/sleep".into(), "30".into()],
+            "/".into(),
+            HashMap::new(),
+            None,
+            Conversation::Unsaid,
+        );
+        let waited = tokio::time::timeout(Duration::from_millis(500), starting).await;
+        assert!(waited.is_err(), "the start ended by itself");
+
+        {
+            let g = hosted.inner.lock().unwrap();
+            let agent = &g.agents["ch_b"];
+            assert_eq!(agent.residency, "parked");
+            assert_eq!(agent.activity, "idle");
+            assert!(!agent.starting && agent.pinned.is_none());
+        }
+        // It does not read its stdin, so it is ended.
+        let pid = hosted.inner.lock().unwrap().agents["ch_b"].pid;
+        assert_eq!(hosted.end_all().await, ["ch_b"]);
+        assert!(!task::pid_alive(pid));
         std::fs::remove_dir_all(&home).ok();
     }
 

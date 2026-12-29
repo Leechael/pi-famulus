@@ -908,3 +908,196 @@ fn u15_upgrade_still_grants_acquire_agent() {
     hello_v5(&mut c2, "sess-u15");
     c2.request_ok(json!({"type":"acquire_agent","child_id":"ch-u15b","work_kind":"build"}));
 }
+
+/// Stands in for a hosted child's pi. `MODE`: `turn` begins a turn that does
+/// not end; `starting` answers nothing until the file `answer` exists;
+/// `stubborn` does not exit when its stdin closes. The others take a second
+/// to, as a pi finishing its work does. Every process notes its pid.
+const CHILD_PI: &str = r#"
+import json, os, sys, time
+gates, mode = os.environ["GATE_DIR"], os.environ["MODE"]
+child = os.environ["PI_FAMULUS_CHILD_ID"]
+with open(os.path.join(gates, child + ".pids"), "a") as f:
+    f.write("%d\n" % os.getpid())
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if mode == "starting" and not os.path.exists(os.path.join(gates, "answer")):
+        open(os.path.join(gates, child + ".asked"), "w").close()
+        continue
+    emit({"type": "response", "id": msg.get("id"), "success": True,
+          "data": {"isStreaming": False, "disposition": "started"}})
+    if msg.get("type") == "prompt":
+        emit({"type": "agent_start"})
+time.sleep(60 if mode == "stubborn" else 1)
+"#;
+
+const IN_TURN: &str = "ch_0000001a";
+const STARTING: &str = "ch_0000001b";
+const STUBBORN: &str = "ch_0000001c";
+
+fn child_spawn(home: &Home, child: &str) -> Value {
+    let script = home.path.join("child-pi.py");
+    std::fs::write(&script, CHILD_PI).unwrap();
+    let mode = match child {
+        IN_TURN => "turn",
+        STARTING => "starting",
+        _ => "stubborn",
+    };
+    let mut env = task_env();
+    env["GATE_DIR"] = json!(home.path);
+    env["MODE"] = json!(mode);
+    json!({
+        "type": "agent_spawn", "child_id": child, "run_id": "run_up",
+        "name": "worker", "argv": ["python3", script], "cwd": "/tmp", "env": env,
+    })
+}
+
+/// The processes started for `child`.
+fn child_pids(home: &Home, child: &str) -> Vec<u32> {
+    std::fs::read_to_string(home.path.join(format!("{child}.pids")))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+/// One child in a turn, one in its start handshake and one that ignores its
+/// closed stdin.
+fn three_children(home: &Home, c: &mut Conn) {
+    c.request_ok(child_spawn(home, IN_TURN));
+    c.request_ok(
+        json!({"type":"agent_input","child_id":IN_TURN,"op":"prompt",
+        "text":"go","source":"parent"}),
+    );
+    c.request_ok(child_spawn(home, STUBBORN));
+    let mut spawn = child_spawn(home, STARTING);
+    spawn["v"] = json!(1);
+    spawn["id"] = json!("starting");
+    c.send(&spawn);
+    let asked = home.path.join(format!("{STARTING}.asked"));
+    assert!(
+        poll_true(s(10), || asked.exists()),
+        "never asked for its state"
+    );
+}
+
+/// Children of `pid` that have exited and not been reaped.
+fn defunct_children(pid: u64) -> Vec<String> {
+    let out = common::command("ps")
+        .args(["-axo", "ppid=,pid=,state="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next().and_then(|p| p.parse::<u64>().ok()) == Some(pid)
+                && fields.nth(1).is_some_and(|state| state.starts_with('Z'))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The new image knows nothing of the old one's child processes, so none may
+/// be left when it takes over.
+#[test]
+fn u16_no_hosted_childs_process_outlives_an_upgrade() {
+    let home = Home::new("u16");
+    let bin = home.install_copy();
+    let _d = home.start_daemon_from(&bin, &[]);
+    let mut c = home.connect();
+    hello(&mut c, "sess-u16");
+    three_children(&home, &mut c);
+    let (shell, _) = start(
+        &mut c,
+        "shell",
+        "sleep 300",
+        json!({"origin": {"via":"child-bash","child_id":IN_TURN,"run_id":"run_up"}}),
+    );
+    let old: Vec<u32> = [IN_TURN, STARTING, STUBBORN]
+        .iter()
+        .flat_map(|child| child_pids(&home, child))
+        .collect();
+    assert_eq!(old.len(), 3, "{old:?}");
+
+    let out = upgrade(&home);
+    assert!(
+        out.status.success(),
+        "upgrade failed: {} {}",
+        out.stdout,
+        out.stderr
+    );
+    let st = status(&home);
+    assert_eq!(st["generation"], 1);
+    let running: Vec<u32> = old.iter().copied().filter(|p| pid_running(*p)).collect();
+    assert!(running.is_empty(), "still running: {running:?} of {old:?}");
+    let daemon = st["pid"].as_u64().unwrap();
+    let mut left = Vec::new();
+    assert!(
+        poll_true(s(5), || {
+            left = defunct_children(daemon);
+            left.is_empty()
+        }),
+        "defunct under the daemon: {left:?}"
+    );
+
+    let mut c = home.connect();
+    hello(&mut c, "sess-u16");
+    assert!(
+        poll_true(s(10), || c.task(&shell).unwrap()["status"] != "running"),
+        "the child's shell is still running"
+    );
+    c.request_ok(child_spawn(&home, IN_TURN));
+    c.request_ok(
+        json!({"type":"agent_input","child_id":IN_TURN,"op":"prompt",
+        "text":"go","source":"parent"}),
+    );
+    let pids = child_pids(&home, IN_TURN);
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert!(!pid_running(pids[0]) && pid_running(pids[1]), "{pids:?}");
+}
+
+#[test]
+fn u17_a_failed_upgrade_leaves_no_child_starting_or_running() {
+    let home = Home::new("u17");
+    let bin = home.install_copy();
+    let mut daemon = home.start_daemon_from(
+        &bin,
+        &[("PI_FAMULUS_TEST_EXEC_PATH", "/nonexistent/pi-famulus")],
+    );
+    let mut c = home.connect();
+    hello(&mut c, "sess-u17");
+    three_children(&home, &mut c);
+
+    let out = upgrade(&home);
+    assert!(!out.status.success(), "{}", out.stdout);
+    assert!(out.stderr.contains("exec /nonexistent"), "{}", out.stderr);
+
+    let mut c = home.connect();
+    hello(&mut c, "sess-u17");
+    for child in [IN_TURN, STARTING, STUBBORN] {
+        let found = c.request_ok(json!({"type":"hosted_lookup","session_id":child}));
+        let activity = &found["hosted"]["activity"];
+        assert!(
+            activity != "starting" && activity != "running",
+            "{child}: {found}"
+        );
+        let pid = child_pids(&home, child)[0];
+        assert!(!pid_running(pid), "{child} still has a process");
+    }
+    drop(c);
+    assert!(
+        poll_true(s(60), || {
+            if daemon.try_wait().unwrap().is_some() {
+                return true;
+            }
+            // The last step may find the daemon gone.
+            let _ = std::panic::catch_unwind(|| home.advance_now(1_000));
+            false
+        }),
+        "the daemon did not idle out"
+    );
+}

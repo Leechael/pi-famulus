@@ -3760,7 +3760,7 @@ fn handle_revoke_script_lease(
 /// not keep running with nobody reading their output.
 /// With `before`, only the shells started before then: those of a process of
 /// the child that has since been replaced.
-fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
+pub(crate) fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
     let victims: Vec<(String, u32, String)> = {
         let mut st = state.lock().unwrap();
         let mut victims = Vec::new();
@@ -8091,6 +8091,28 @@ for raw in sys.stdin:
         assert!(!crate::handover::file_path(&home).exists());
         state.lock().unwrap().hold_idle = false;
         idle_exit_arms_again(&state).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The new image would know nothing of a process left running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upgrade_is_abandoned_while_a_childs_process_cannot_be_ended() {
+        let (home, state) = upgrading_daemon("unending");
+        let hosted = state.lock().unwrap().hosted.clone();
+        hosted.insert_warm_for_test("ch_stuck", "p");
+        // Nothing will report its exit, and there is nothing to signal it by.
+        hosted.set_pid_for_test("ch_stuck", std::process::id());
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        let file = some_fd(&home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+
+        let error = crate::handover::perform(&state, fd, fd, ready).await;
+
+        assert!(error.starts_with("quiesce timed out"), "{error}");
+        assert!(!state.lock().unwrap().upgrading, "not serving");
+        assert!(!crate::handover::file_path(&home).exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 
