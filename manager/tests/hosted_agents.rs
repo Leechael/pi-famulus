@@ -744,12 +744,11 @@ fn a_parked_turn_with_no_replacement_still_reports() {
     .expect("the parked turn's result");
     assert_eq!(child["last_text"], "late from 1", "{child}");
     assert_eq!(child["residency"], "parked", "{child}");
-    assert!(
-        conn.events
-            .iter()
-            .any(|e| e.to_string().contains("late from 1")),
-        "the parent was not told"
-    );
+    // The event can follow the answer to the look that saw the result.
+    let told = conn.wait_event(Duration::from_secs(10), |e| {
+        e.to_string().contains("late from 1")
+    });
+    assert!(told.is_some(), "the parent was not told");
 }
 
 #[test]
