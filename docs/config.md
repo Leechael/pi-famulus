@@ -25,12 +25,12 @@ Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to th
 | `emptySessionRetention` | `"5m"` | Daemon | Retention for a disconnected session with no task and no agent record. |
 | `finishedTaskRetention` | `"24h"` | Daemon | Retention for finished task records and output. |
 | `parkedAgentRetention` | `"24h"` | Daemon | Retention for a parked hosted agent's control record. |
-| `subagentSessionRetention` | `"60d"` | Daemon | Retention for a hosted agent's conversation file after its last write. |
+| `subagentSessionRetention` | `"60d"` | Daemon | Retention for a hosted agent's conversation file after its last write. At least `"1d"`. |
 | `finishedAgentRetention` | `"24h"` | Extension | Retention for finished subagent records and transcripts. Read at each trim; no restart is needed. |
 | `maxLoad` | `auto` (CPU count) | Daemon | Host/managed load cap for shell queueing. `0`/unset/`auto` = logical CPUs; `"off"`/`null` disables queueing. |
 | `loadPolicy` | `"hybrid"` | Daemon | Shell load scheduling policy: `"hybrid"` (managed + host with floor), `"managed"` (managed tasks only), or `"host"`. |
 
-Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`. An invalid value falls back to that setting's default. What each rule keeps is described in [cli.md](cli.md#retention-of-gone-sessions).
+Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`, where `m` is minutes; the daemon reads a number with no unit as seconds, so `"60"` is 60 seconds and `"2m"` is two minutes. `subagentSessionRetention` has a minimum of one day: a smaller value is invalid, and the `/famulus` settings page refuses it. An invalid value falls back to that setting's default. What each rule keeps is described in [cli.md](cli.md#retention-of-gone-sessions).
 
 ## Subagent settings
 
@@ -115,7 +115,7 @@ Each webhook endpoint has:
 
 | Key | Default | Description |
 |---|---|---|
-| `name` | Required | Endpoint name. |
+| `name` | Required | Endpoint name: 1 to 128 letters, digits, `-`, `_` or `.`, and not `.` or `..`. |
 | `url` | Required | HTTPS or loopback webhook URL. |
 | `secret` | `""` | Optional webhook secret. |
 | `auth` | `"hmac"` | Authentication method. |
