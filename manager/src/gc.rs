@@ -514,8 +514,9 @@ pub(crate) fn log_linked(home: &Path) {
 }
 
 /// Delete everything in the trash, including what an earlier daemon left, but
-/// for [`HELD_PREFIX`] entries. Stops when `allowed` says no.
-pub fn empty_trash(home: &Path, allowed: impl Fn() -> bool) {
+/// for [`HELD_PREFIX`] entries. Each is deleted under a pass of its own; stops
+/// when `pass` gives none.
+pub fn empty_trash<P>(home: &Path, pass: impl Fn() -> Option<P>) {
     let Ok(entries) = fs::read_dir(trash_dir(home)) else {
         return;
     };
@@ -523,9 +524,9 @@ pub fn empty_trash(home: &Path, allowed: impl Fn() -> bool) {
         if e.file_name().to_string_lossy().starts_with(HELD_PREFIX) {
             continue;
         }
-        if !allowed() || is_link(&trash_dir(home)) {
+        let Some(_pass) = pass().filter(|_| !is_link(&trash_dir(home))) else {
             return;
-        }
+        };
         let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
             fs::remove_dir_all(e.path())
         } else {

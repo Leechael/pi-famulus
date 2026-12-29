@@ -1594,3 +1594,108 @@ fn typing_in_top_into_a_child_whose_conversation_is_lost_starts_no_empty_one() {
     }
     assert_eq!(got(&home, id), ["task"]);
 }
+
+/// A stand-in that does not finish when its stdin closes: it waits for the
+/// file `FAKE_RELEASE`. With `FAKE_SILENT` it never answers, so it stays
+/// starting; otherwise a prompt begins a turn that does not end.
+const LINGERING_PI: &str = r#"
+import json, os, sys, time
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+silent = os.environ.get("FAKE_SILENT") == "1"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if silent:
+        open(os.environ["FAKE_ASKED"], "w").close()
+        continue
+    emit({"type": "response", "id": msg.get("id"), "success": True,
+          "data": {"isStreaming": False, "disposition": "started"}})
+    if msg.get("type") == "prompt":
+        emit({"type": "agent_start"})
+deadline = time.time() + 30
+while not os.path.exists(os.environ["FAKE_RELEASE"]) and time.time() < deadline:
+    time.sleep(0.02)
+"#;
+
+/// The spawn request of a lingering child of `sess-linger`.
+fn lingering_spawn(home: &Home, silent: bool) -> Value {
+    let script = home.path.join("lingering-pi.py");
+    fs::write(&script, LINGERING_PI).unwrap();
+    let mut env = task_env();
+    env["FAKE_RELEASE"] = json!(home.path.join("release"));
+    env["FAKE_ASKED"] = json!(home.path.join("asked"));
+    env["FAKE_SILENT"] = json!(if silent { "1" } else { "0" });
+    json!({
+        "type": "agent_spawn", "child_id": "ch_linger", "run_id": "run_hosted",
+        "name": "worker", "argv": ["python3", script], "cwd": "/tmp", "env": env,
+    })
+}
+
+/// With every connection gone and the parked child's process still there, the
+/// daemon stays past the idle time; once the process is done, it exits.
+fn exits_only_once_the_process_is_done(home: &Home, daemon: &mut DaemonChild, conn: Conn) {
+    drop(conn);
+    let events = home.path.join("sessions/sess-linger/events.jsonl");
+    assert!(
+        poll_true(Duration::from_secs(10), || fs::read_to_string(&events)
+            .is_ok_and(|log| log.contains("session.disconnect"))),
+        "the parent never disconnected"
+    );
+    // No idle countdown at all: a timer armed by the disconnect would be
+    // listed until it is stepped.
+    home.settle();
+    let clock = clock_request(&home.path, json!({"type": "clock_status"}));
+    let pending = clock["pending"].as_array().unwrap();
+    assert!(
+        pending.iter().all(|t| t["label"] != "idle"),
+        "counting down to an exit with a parked child still at work: {clock}"
+    );
+    assert!(daemon.try_wait().unwrap().is_none());
+    fs::write(home.path.join("release"), "").unwrap();
+    assert!(
+        poll_true(Duration::from_secs(10), || {
+            if daemon.try_wait().unwrap().is_some() {
+                return true;
+            }
+            // The last step may find the daemon gone.
+            let _ = std::panic::catch_unwind(|| home.advance_now(1_000));
+            false
+        }),
+        "daemon did not idle out once the child's process was done"
+    );
+}
+
+#[test]
+fn a_child_parked_in_a_turn_holds_off_the_idle_exit_until_its_process_is_done() {
+    let home = Home::new("hosted-parked-turn");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    conn.request_ok(lingering_spawn(&home, false));
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": "ch_linger", "op": "prompt",
+        "text": "hi", "source": "parent",
+    }));
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_linger"}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+#[test]
+fn a_child_parked_while_starting_holds_off_the_idle_exit_until_its_process_is_done() {
+    let home = Home::new("hosted-parked-start");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    let mut spawn = lingering_spawn(&home, true);
+    spawn["v"] = json!(1);
+    spawn["id"] = json!("spawn");
+    conn.send(&spawn);
+    let asked = home.path.join("asked");
+    assert!(
+        poll_true(Duration::from_secs(10), || asked.exists()),
+        "the child was never asked for its state"
+    );
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_linger"}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}

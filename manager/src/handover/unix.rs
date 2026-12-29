@@ -2,6 +2,7 @@
 
 use super::{exe_path, file_path, Ready, CHECK_ARG, CHECK_PREFIX, FORMAT};
 use crate::daemon::{self, Shared};
+use crate::lifecycle;
 use crate::proto::*;
 use crate::registry::{ExitPhase, TaskEntry};
 use crate::task;
@@ -160,28 +161,116 @@ pub fn request(state: &Shared, trigger: &str) -> bool {
     let state = state.clone();
     let trigger = trigger.to_string();
     tokio::spawn(async move {
-        let from = crate::VERSION.to_string();
         let checked = match exe_path() {
             Ok(exe) => preflight(&exe).await.map(|v| (exe, v)),
             Err(e) => Err(format!("current_exe: {e}")),
         };
-        match checked {
-            Ok((exe, to)) => {
-                let mut st = state.lock().unwrap();
+        preflight_done(&state, trigger, checked);
+    });
+    true
+}
+
+const ABANDONED: &str = "abandoned: the manager is shutting down";
+
+/// The preflight's answer. Nothing is declared ready once a shutdown is
+/// decided.
+pub(crate) fn preflight_done(
+    state: &Shared,
+    trigger: String,
+    checked: Result<(PathBuf, String), String>,
+) {
+    let (to, error) = match checked {
+        Ok((exe, to)) => {
+            let mut st = state.lock().unwrap();
+            if !st.shutdown {
                 st.upgrade_ready = Some(Ready {
                     exe,
                     to_version: to,
                     trigger,
                 });
                 st.upgrade_notify.notify_one();
+                return;
             }
-            Err(e) => {
-                state.lock().unwrap().upgrade_pending = false;
-                fail(&state, &from, None, &trigger, e);
-            }
+            (Some(to), ABANDONED.to_string())
         }
-    });
-    true
+        Err(e) => (None, e),
+    };
+    release(state);
+    fail(state, crate::VERSION, to, &trigger, error);
+}
+
+/// Take the ready upgrade, before the first await of performing it. From here
+/// the idle timer does not shut the daemon down, and a daemon already shutting
+/// down takes none.
+pub(crate) fn claim(state: &Shared) -> Option<Ready> {
+    let ready = {
+        let mut st = state.lock().unwrap();
+        let ready = st.upgrade_ready.take()?;
+        if !st.shutdown {
+            st.upgrade_claimed = true;
+            return Some(ready);
+        }
+        ready
+    };
+    release(state);
+    fail(
+        state,
+        crate::VERSION,
+        Some(ready.to_version),
+        &ready.trigger,
+        ABANDONED.to_string(),
+    );
+    None
+}
+
+/// The upgrade is over without an exec: another may be asked for, and the
+/// daemon may idle out again.
+fn release(state: &Shared) {
+    {
+        let mut st = state.lock().unwrap();
+        st.upgrade_pending = false;
+        st.upgrade_claimed = false;
+    }
+    daemon::maybe_arm_idle_timer(state);
+}
+
+/// Run `performing`, deciding a shutdown if `signal` arrives meanwhile: the
+/// accept loop, which otherwise listens for it, is busy here, and an exec
+/// would lose it.
+// deferred: a signal that arrives after the last check before the exec | impact: that one SIGTERM or SIGINT is ignored and the new image keeps running | trigger: a report of a stop ignored during an upgrade
+pub(crate) async fn unless_signalled<T>(
+    state: &Shared,
+    signal: impl std::future::Future<Output = ()>,
+    performing: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(signal, performing);
+    let mut signalled = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut signal, if !signalled => {
+                signalled = true;
+                let mut st = state.lock().unwrap();
+                lifecycle::log_line(&st.home, "received a stop signal during an upgrade");
+                st.shutdown = true;
+                st.shutdown_notify.notify_one();
+            }
+            out = &mut performing => return out,
+        }
+    }
+}
+
+/// Stop serving requests and reading tasks, and remove and move nothing more.
+/// Waits for a removal or move under way.
+pub(crate) async fn pause(state: &Shared) {
+    let gate = {
+        let mut st = state.lock().unwrap();
+        st.upgrading = true;
+        // send_replace: `send` would drop the value when nobody listens.
+        st.park_tx.send_replace(true);
+        st.gate.clone()
+    };
+    drop(gate.write().await);
 }
 
 /// Perform a preflighted upgrade. Returns only when it did not happen (the
@@ -193,24 +282,33 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         trigger,
     } = ready;
     let trigger = trigger.as_str();
-    let (home, from_version) = {
-        let mut st = state.lock().unwrap();
-        st.upgrade_pending = false;
-        (st.home.clone(), crate::VERSION.to_string())
+    let from_version = crate::VERSION.to_string();
+    let (home, shutdown) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), st.shutdown)
     };
+    if shutdown {
+        release(state);
+        return fail(
+            state,
+            &from_version,
+            Some(to_version),
+            trigger,
+            ABANDONED.to_string(),
+        );
+    }
     crate::lifecycle::log_line(
         &home,
         &format!("upgrade: {from_version} -> {to_version} ({trigger}); quiescing"),
     );
 
-    // 1. Park: no request is served and no task is read from now on.
-    {
-        let mut st = state.lock().unwrap();
-        st.upgrading = true;
-        // send_replace: `send` would drop the value when nobody listens.
-        st.park_tx.send_replace(true);
-    }
-    if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, park_all(state)).await {
+    // 1. Park: no request is served, no task read and nothing removed from now
+    //    on.
+    let quiesce = async {
+        pause(state).await;
+        park_all(state).await;
+    };
+    if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, quiesce).await {
         let msg = format!("quiesce timed out ({e}); resumed");
         resume(state);
         return fail(state, &from_version, Some(to_version), trigger, msg);
@@ -252,7 +350,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     ) {
         Ok(s) => s,
         Err(e) => {
-            resume(state);
+            resume_disconnected(state);
             return fail(state, &from_version, Some(to_version), trigger, e);
         }
     };
@@ -270,13 +368,26 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         .map_err(|e| e.to_string())
         .and_then(|b| write_atomic(&path, &b).map_err(|e| e.to_string()));
     if let Err(e) = written {
-        resume(state);
+        resume_disconnected(state);
         return fail(
             state,
             &from_version,
             Some(to_version),
             trigger,
             format!("write {}: {e}", path.display()),
+        );
+    }
+    // A request served before the pause, or a signal, may have decided a
+    // shutdown since. Its client waits for this process to exit.
+    if state.lock().unwrap().shutdown {
+        let _ = std::fs::remove_file(&path);
+        resume_disconnected(state);
+        return fail(
+            state,
+            &from_version,
+            Some(to_version),
+            trigger,
+            ABANDONED.to_string(),
         );
     }
     crate::events::emit(
@@ -311,7 +422,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         let _ = crate::sys::set_cloexec(*fd);
     }
     let _ = std::fs::remove_file(&path);
-    resume(state);
+    resume_disconnected(state);
     fail(
         state,
         &from_version,
@@ -384,6 +495,13 @@ async fn park_all(state: &Shared) {
     }
 }
 
+/// [`resume`] once the connections have been closed.
+fn resume_disconnected(state: &Shared) {
+    // Held for the reconnect before the pause is let go.
+    daemon::hold_for_reconnect(state);
+    resume(state);
+}
+
 /// Undo a quiesce that did not end in exec: tasks are read again, requests
 /// served again.
 fn resume(state: &Shared) {
@@ -396,7 +514,7 @@ fn resume(state: &Shared) {
     for id in ids {
         restart_task(state, &id);
     }
-    daemon::maybe_arm_idle_timer(state);
+    release(state);
 }
 
 /// Start whatever a task still needs: its tee (if it has pipes) and its exit

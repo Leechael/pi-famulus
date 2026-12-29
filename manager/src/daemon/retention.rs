@@ -4,11 +4,23 @@
 use super::*;
 use crate::hosted::session_migration::{self, MIGRATION_BATCH};
 
-/// Whether a sweep may remove or move anything now. Every removal and move
-/// asks here: not while an in-place upgrade is quiescing or in the grace after
-/// one, and not once a shutdown is decided.
-pub(super) fn removals_allowed(st: &DaemonState) -> bool {
-    !(st.shutdown || st.upgrading || st.hold_idle)
+/// Passage through the gate for one step of removing or moving. An upgrade
+/// does not go on to close the connections while one is held.
+pub(crate) type Pass = tokio::sync::OwnedRwLockReadGuard<()>;
+
+/// The one question asked before anything is removed or moved. `None` while an
+/// in-place upgrade has paused requests, in the grace after one, and once a
+/// shutdown is decided. Never waits.
+pub(super) fn removals_allowed(st: &DaemonState) -> Option<Pass> {
+    if st.shutdown || st.upgrading || st.hold_idle {
+        return None;
+    }
+    st.gate.clone().try_read_owned().ok()
+}
+
+/// [`removals_allowed`], for one that does not hold the state lock.
+fn pass(state: &Shared) -> Option<Pass> {
+    removals_allowed(&state.lock().unwrap())
 }
 
 /// How long each kind of data is kept; read once per daemon.
@@ -140,21 +152,28 @@ fn run_session_migration(state: &Shared, limit: usize) {
         &home,
         limit,
         |from, to| std::fs::rename(from, to),
-        &mut |move_them| {
-            let st = state.lock().unwrap();
-            if !removals_allowed(&st) {
-                return false;
-            }
-            let connected = st
-                .sessions
-                .iter()
-                .filter(|(_, s)| s.conn_id.is_some())
-                .map(|(sid, _)| sid.clone())
-                .collect();
-            move_them(&st.hosted, &connected);
-            true
-        },
+        &mut |move_them| migration_hold(state, move_them),
     );
+}
+
+/// One step of the migration ([`session_migration::Hold`]), under the state
+/// lock and a pass.
+fn migration_hold(
+    state: &Shared,
+    step: &mut dyn FnMut(&crate::hosted::Hosted, &HashSet<String>),
+) -> bool {
+    let st = state.lock().unwrap();
+    let Some(_pass) = removals_allowed(&st) else {
+        return false;
+    };
+    let connected = st
+        .sessions
+        .iter()
+        .filter(|(_, s)| s.conn_id.is_some())
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    step(&st.hosted, &connected);
+    true
 }
 
 /// Most archived files looked at per hold of the state lock.
@@ -167,26 +186,31 @@ fn run_archive_gc(state: &Shared, retention_ms: u64, limit: usize) {
     let mut found = crate::gc::scan_archive(&home, retention_ms);
     // deferred: passing over the files that are always kept before the bound is taken | impact: in a daemon that only ever idles out, 256 expired files that stay (claimed ones) keep the ones after them from being looked at | trigger: a report of expired conversations piling up where pi only runs briefly
     found.truncate(limit);
+    remove_conversations(state, &home, &found, retention_ms);
+}
+
+/// Delete those of `found` that nothing keeps, a pass for each batch.
+fn remove_conversations(state: &Shared, home: &Path, found: &[PathBuf], retention_ms: u64) {
     let mut removed = Vec::new();
     for batch in found.chunks(ARCHIVE_BATCH) {
         let done = {
             let st = state.lock().unwrap();
-            if !removals_allowed(&st) {
+            let Some(_pass) = removals_allowed(&st) else {
                 break;
-            }
+            };
             st.hosted.remove_archived(batch, retention_ms)
         };
         match done {
             Ok(names) => removed.extend(names),
             Err(e) => {
-                lifecycle::log_line(&home, &format!("gc: child conversations kept: {e}"));
+                lifecycle::log_line(home, &format!("gc: child conversations kept: {e}"));
                 break;
             }
         }
     }
     if !removed.is_empty() {
         lifecycle::log_line(
-            &home,
+            home,
             &format!(
                 "gc: removed {} child conversation(s): {}",
                 removed.len(),
@@ -214,7 +238,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
         sweeping(&state, move |state| {
             let home = state.lock().unwrap().home.clone();
             crate::gc::log_linked(&home);
-            crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
+            crate::gc::empty_trash(&home, || pass(state));
             run_task_gc(state, keep.task);
             run_record_gc(state, Some(keep.parked));
         })
@@ -242,7 +266,7 @@ pub(super) fn spawn_sweeps(state: &Shared) {
 
 /// Drop the claims that have nothing left to claim.
 fn prune_claims(st: &DaemonState) {
-    if removals_allowed(st) {
+    if let Some(_pass) = removals_allowed(st) {
         st.hosted.prune_claims();
     }
 }
@@ -319,12 +343,17 @@ fn expired_finished_tasks<'a>(
 fn run_task_gc(state: &Shared, retention_ms: u64) {
     let (home, candidates) = {
         let st = state.lock().unwrap();
-        if !removals_allowed(&st) {
+        if removals_allowed(&st).is_none() {
             return;
         }
         let expired = expired_finished_tasks(st.registry.tasks.values(), now_ms(), retention_ms);
         (st.home.clone(), expired)
     };
+    remove_tasks(state, &home, candidates);
+}
+
+/// Delete the files of the tasks chosen, one pass each, and forget them.
+fn remove_tasks(state: &Shared, home: &Path, candidates: Vec<ExpiredTask>) {
     if candidates.is_empty() {
         return;
     }
@@ -333,14 +362,14 @@ fn run_task_gc(state: &Shared, retention_ms: u64) {
     let removed: Vec<String> = candidates
         .into_iter()
         .filter(|r| {
-            if !removals_allowed(&state.lock().unwrap()) {
+            let Some(_pass) = pass(state) else {
                 return false;
-            }
+            };
             let output = PathBuf::from(&r.output_path);
             remove_file_if_present(&crate::task::stderr_path_for(&output))
                 && remove_file_if_present(&output)
                 && remove_file_if_present(&registry::task_json_path(
-                    &home,
+                    home,
                     &r.session_id,
                     &r.task_id,
                 ))
@@ -357,7 +386,7 @@ fn run_task_gc(state: &Shared, retention_ms: u64) {
         }
     }
     lifecycle::log_line(
-        &home,
+        home,
         &format!(
             "gc: removed {} finished task(s): {}",
             removed.len(),
@@ -374,7 +403,7 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
         (st.home.clone(), st.hosted.clone())
     };
     let mut removed = Vec::new();
-    while removals_allowed(&state.lock().unwrap()) {
+    while let Some(_pass) = pass(state) {
         let batch = hosted.reclaim_records(retention_ms);
         if batch.is_empty() {
             break;
@@ -390,7 +419,10 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
             let Some(id) = id.filter(|_| path.extension().is_some_and(|e| e == "md")) else {
                 continue;
             };
-            if crate::gc::prompt_is_old(&path) && removals_allowed(&state.lock().unwrap()) {
+            if !crate::gc::prompt_is_old(&path) {
+                continue;
+            }
+            if let Some(_pass) = pass(state) {
                 hosted.remove_orphan_prompt(id);
             }
         }
@@ -456,9 +488,9 @@ fn commit_session_removals(
     #[cfg(test)]
     st.gc_batches.push(batch.len());
     let trash = crate::gc::trash_dir(&st.home);
-    if !removals_allowed(st) || crate::gc::is_link(&trash) {
+    let Some(_pass) = removals_allowed(st).filter(|_| !crate::gc::is_link(&trash)) else {
         return Vec::new();
-    }
+    };
     let keep = keep_sessions(st);
     let mut removed = Vec::new();
     for c in batch {
@@ -522,7 +554,7 @@ pub(super) fn run_session_gc(
     let (home, keep, since) = {
         let mut st = state.lock().unwrap();
         prune_sessions(&mut st);
-        if !removals_allowed(&st) || crate::gc::is_link(&crate::gc::trash_dir(&st.home)) {
+        if removals_allowed(&st).is_none() || crate::gc::is_link(&crate::gc::trash_dir(&st.home)) {
             return;
         }
         (st.home.clone(), keep_sessions(&st), st.activity_seq)
@@ -551,7 +583,7 @@ pub(super) fn run_session_gc(
             ),
         );
     }
-    crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
+    crate::gc::empty_trash(&home, || pass(state));
     if let Some(sweeper) = &state.lock().unwrap().sweeper {
         sweeper
             .swept
@@ -1304,7 +1336,7 @@ mod tests {
         link_away(&fx.home, "trash", "elsewhere");
         std::fs::write(fx.home.join("elsewhere/mine"), "x").unwrap();
         fx.sweep();
-        crate::gc::empty_trash(&fx.home, || true);
+        crate::gc::empty_trash(&fx.home, || Some(()));
         assert_eq!(fx.sessions(), ["s"]);
         let left: Vec<_> = std::fs::read_dir(fx.home.join("elsewhere"))
             .unwrap()
@@ -1518,5 +1550,424 @@ mod tests {
         }
         run_task_gc(&fx.state, 24 * HOUR);
         assert_eq!(fx.task_files("s"), 0);
+    }
+
+    /// What the sweeps of [`everything_removable`] would take.
+    impl Fixture {
+        /// Sessions, records, prompts, the task's files and the trash left.
+        fn left(&self) -> (Vec<String>, Vec<String>, Vec<String>, usize, usize) {
+            let trash =
+                std::fs::read_dir(crate::gc::trash_dir(&self.home)).map_or(0, |d| d.count());
+            (
+                self.sessions(),
+                self.records(),
+                self.prompts(),
+                self.task_files("s"),
+                trash,
+            )
+        }
+
+        /// Every sweep there is.
+        fn sweep_all(&self) {
+            self.sweep();
+            run_task_gc(&self.state, 24 * HOUR);
+            run_record_gc(&self.state, Some(24 * HOUR));
+            crate::gc::empty_trash(&self.home, || pass(&self.state));
+        }
+    }
+
+    /// One of each thing a sweep removes or moves, on a manual clock.
+    fn everything_removable(tag: &str) -> Fixture {
+        let fx = with_records(tag, |home| {
+            record(home, "ch_old", "p", 25 * HOUR);
+            prompt(home, "ch_orphan", HOUR);
+        });
+        fx.state.lock().unwrap().clock = crate::clock::Clock::manual_for_test();
+        fx.session("gone", 25 * HOUR);
+        fx.task("s", "sh_old", 25 * HOUR);
+        std::fs::create_dir_all(crate::gc::trash_dir(&fx.home).join("left-over")).unwrap();
+        fx
+    }
+
+    /// Sessions and tasks chosen before `close` shuts the gate are not removed
+    /// after it, and no sweep removes or moves anything.
+    async fn nothing_goes_after(fx: &Fixture, close: impl std::future::Future<Output = ()>) {
+        let before = fx.left();
+        let (found, since) = fx.scan();
+        assert!(!found.is_empty());
+        let (home, expired) = {
+            let st = fx.state.lock().unwrap();
+            let tasks = st.registry.tasks.values();
+            let expired = expired_finished_tasks(tasks, now_ms(), 24 * HOUR);
+            (st.home.clone(), expired)
+        };
+        assert_eq!(expired.len(), 1);
+
+        close.await;
+
+        assert!(fx.commit(&found, since).is_empty());
+        remove_tasks(&fx.state, &home, expired);
+        fx.sweep_all();
+        assert_eq!(fx.left(), before);
+    }
+
+    /// The grace ends 30 s on, and everything goes.
+    async fn goes_after_the_grace(fx: &Fixture) {
+        end_grace(fx).await;
+        everything_goes(fx);
+    }
+
+    async fn end_grace(fx: &Fixture) {
+        let clock = fx.state.lock().unwrap().clock.clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while fx.state.lock().unwrap().hold_idle {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the grace never ended"
+            );
+            clock.manual().unwrap().advance(30_000);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn everything_goes(fx: &Fixture) {
+        fx.sweep_all();
+        let none = Vec::<String>::new();
+        assert_eq!(fx.left(), (vec!["s".into()], none.clone(), none, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_removed_while_requests_are_paused() {
+        let fx = everything_removable("gate-paused");
+        nothing_goes_after(&fx, crate::handover::pause(&fx.state)).await;
+        fx.state.lock().unwrap().upgrading = false;
+        everything_goes(&fx);
+    }
+
+    /// `hold_for_reconnect` is what an upgraded daemon starts with.
+    #[tokio::test]
+    async fn nothing_is_removed_in_the_grace_after_an_upgrade() {
+        let fx = everything_removable("gate-upgraded");
+        nothing_goes_after(&fx, async { super::super::hold_for_reconnect(&fx.state) }).await;
+        goes_after_the_grace(&fx).await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_removed_in_the_grace_after_an_upgrade_that_closed_connections() {
+        let fx = everything_removable("gate-failed");
+        nothing_goes_after(&fx, fail_after_disconnecting(&fx)).await;
+        goes_after_the_grace(&fx).await;
+    }
+
+    /// An upgrade whose handover file cannot be written: it fails after it has
+    /// closed the connections.
+    async fn fail_after_disconnecting(fx: &Fixture) {
+        std::fs::create_dir_all(crate::handover::file_path(&fx.home)).unwrap();
+        let file = std::fs::File::create(fx.home.join("fd")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let ready = crate::handover::Ready {
+            exe: fx.home.join("next"),
+            to_version: "next".into(),
+            trigger: "test".into(),
+        };
+        let error = crate::handover::perform(&fx.state, fd, fd, ready).await;
+        assert!(error.starts_with("write "), "{error}");
+        assert!(!fx.state.lock().unwrap().upgrading);
+    }
+
+    /// The first upgrade's timer does not end the grace of the second.
+    #[tokio::test]
+    async fn a_later_grace_outlasts_the_timer_of_an_earlier_one() {
+        let fx = Fixture::new("gate-graces");
+        let clock = crate::clock::Clock::manual_for_test();
+        fx.state.lock().unwrap().clock = clock.clone();
+        let manual = clock.manual().unwrap();
+        // The graces under way, by their timers.
+        let timers = |n: usize| async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let graces = || {
+                let pending = manual.status().pending;
+                pending
+                    .iter()
+                    .filter(|t| t.label == "handover-grace")
+                    .count()
+            };
+            while graces() != n {
+                assert!(std::time::Instant::now() < deadline, "not {n} graces");
+                tokio::task::yield_now().await;
+            }
+        };
+        super::super::hold_for_reconnect(&fx.state);
+        timers(1).await;
+        manual.advance(10_000);
+        super::super::hold_for_reconnect(&fx.state);
+        timers(2).await;
+        manual.advance(20_000);
+        timers(1).await;
+        tokio::task::yield_now().await;
+        assert!(fx.state.lock().unwrap().hold_idle);
+        manual.advance(10_000);
+        timers(0).await;
+        assert!(!fx.state.lock().unwrap().hold_idle);
+    }
+
+    #[tokio::test]
+    async fn closing_the_gate_waits_for_the_step_under_way() {
+        let fx = Fixture::new("gate-step");
+        let step = pass(&fx.state).unwrap();
+        let state = fx.state.clone();
+        let closing = tokio::spawn(async move { crate::handover::pause(&state).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !fx.state.lock().unwrap().upgrading {
+            assert!(std::time::Instant::now() < deadline, "never paused");
+            tokio::task::yield_now().await;
+        }
+        assert!(pass(&fx.state).is_none(), "a later step is let through");
+        assert!(!closing.is_finished(), "closed with a step under way");
+        drop(step);
+        closing.await.unwrap();
+    }
+
+    /// The step outlasts the time the quiesce has: the upgrade is given up
+    /// with no connection closed, so there is no grace and sweeps run.
+    #[tokio::test]
+    async fn an_upgrade_that_cannot_close_the_gate_leaves_the_daemon_serving() {
+        let fx = Fixture::new("gate-timeout");
+        let _step = pass(&fx.state).unwrap();
+        let ready = crate::handover::Ready {
+            exe: fx.home.join("next"),
+            to_version: "next".into(),
+            trigger: "test".into(),
+        };
+        let file = std::fs::File::create(fx.home.join("fd")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+
+        let error = crate::handover::perform(&fx.state, fd, fd, ready).await;
+
+        assert!(error.starts_with("quiesce timed out"), "{error}");
+        assert!(!fx.state.lock().unwrap().upgrading);
+        assert!(pass(&fx.state).is_some());
+    }
+
+    /// The idle timer on its way out, held in its sweep.
+    #[tokio::test]
+    async fn activity_during_the_idle_sweep_leaves_a_later_idle_period_to_exit() {
+        let fx = Fixture::new("idle-activity");
+        let clock = crate::clock::Clock::manual_for_test();
+        let sweeper = Arc::new(Sweeper::new(Retentions::read(&fx.home), 0));
+        {
+            let mut st = fx.state.lock().unwrap();
+            st.clock = clock.clone();
+            st.sweeper = Some(sweeper.clone());
+        }
+        let step_until = |what: &'static str, ready: fn(&DaemonState) -> bool| {
+            let (state, clock) = (fx.state.clone(), clock.clone());
+            async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !ready(&state.lock().unwrap()) {
+                    assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                    clock.manual().unwrap().advance(5_000);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        };
+        let held = sweeper.idle.lock().await;
+        maybe_arm_idle_timer(&fx.state);
+        // The sweep holds the sweeper once it is waiting for this lock.
+        step_until("the sweep", |st| {
+            st.sweeper
+                .as_ref()
+                .is_some_and(|s| Arc::strong_count(s) > 2)
+        })
+        .await;
+        fx.state
+            .lock()
+            .unwrap()
+            .hosted
+            .insert_warm_for_test("ch_new", "p");
+        drop(held);
+        step_until("the end of the timer", |st| st.idle_timer.is_none()).await;
+        assert!(!fx.state.lock().unwrap().shutdown);
+
+        fx.state
+            .lock()
+            .unwrap()
+            .hosted
+            .park("ch_new", "request")
+            .unwrap();
+        maybe_arm_idle_timer(&fx.state);
+        step_until("the idle exit", |st| st.shutdown).await;
+    }
+
+    const OLD: &str = "2026-01-01_ch_00000000.jsonl";
+    const EXPIRED: &str = "2026-01-01_ch_ffffffff.jsonl";
+
+    /// One conversation to move, one expired in the archive and a claim on a
+    /// file that is gone, on a manual clock.
+    fn conversations(tag: &str) -> Fixture {
+        let fx = with_old_files(tag, 1);
+        fx.state.lock().unwrap().clock = crate::clock::Clock::manual_for_test();
+        let archive = fx.home.join("agents/sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join(EXPIRED), "x").unwrap();
+        set_age(&archive.join(EXPIRED), 61 * 24 * HOUR);
+        let claims = serde_json::to_vec(&[fx.home.join("gone.jsonl")]).unwrap();
+        std::fs::write(fx.home.join("claimed-sessions.json"), claims).unwrap();
+        fx
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Conversations {
+        /// Where the migration takes from.
+        old: Vec<String>,
+        archive: Vec<String>,
+        claims: Vec<PathBuf>,
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn conversations_left(fx: &Fixture) -> Conversations {
+        let claims = std::fs::read(fx.home.join("claimed-sessions.json")).unwrap();
+        Conversations {
+            old: names(&fx.home.join("pi/sessions/--w--")),
+            archive: names(&fx.home.join("agents/sessions")),
+            claims: serde_json::from_slice(&claims).unwrap(),
+        }
+    }
+
+    /// A migration pass that calls `before` with the number of each hold it is
+    /// about to ask for, the first from 1.
+    fn migrate(
+        state: &Shared,
+        rename: session_migration::Rename,
+        mut before: impl FnMut(usize),
+    ) -> session_migration::Pass {
+        let home = state.lock().unwrap().home.clone();
+        let mut holds = 0;
+        session_migration::pass(&home, MIGRATION_BATCH, rename, &mut |step| {
+            holds += 1;
+            before(holds);
+            migration_hold(state, step)
+        })
+    }
+
+    fn renamed(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    /// The migration and the cleanup look before `close` shuts the gate, and
+    /// neither they nor the pruning of claims removes or moves anything after.
+    async fn conversations_stay_after(fx: &Fixture, close: impl std::future::Future<Output = ()>) {
+        let before = conversations_left(fx);
+        let expired = crate::gc::scan_archive(&fx.home, ARCHIVE_KEEP);
+        assert_eq!(expired.len(), 1);
+        let (scanned, at_scan) = std::sync::mpsc::channel();
+        let (closed, at_close) = std::sync::mpsc::channel();
+        let state = fx.state.clone();
+        let migration = std::thread::spawn(move || {
+            migrate(&state, renamed, |hold| {
+                // Its second hold is the first after the scan.
+                if hold == 2 {
+                    scanned.send(()).unwrap();
+                    at_close.recv().unwrap();
+                }
+            })
+        });
+        at_scan.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        close.await;
+
+        closed.send(()).unwrap();
+        let moved = migration.join().unwrap().moved;
+        assert!(moved.is_empty(), "moved after its scan: {moved:?}");
+        remove_conversations(&fx.state, &fx.home, &expired, ARCHIVE_KEEP);
+        assert_eq!(conversations_left(fx), before, "removed after its scan");
+        prune_claims(&fx.state.lock().unwrap());
+        assert_eq!(conversations_left(fx), before, "claims pruned");
+        run_session_migration(&fx.state, MIGRATION_BATCH);
+        assert_eq!(conversations_left(fx), before, "migration");
+        run_archive_gc(&fx.state, ARCHIVE_KEEP, usize::MAX);
+        assert_eq!(conversations_left(fx), before, "archive cleanup");
+    }
+
+    fn conversations_go(fx: &Fixture) {
+        prune_claims(&fx.state.lock().unwrap());
+        assert!(conversations_left(fx).claims.is_empty());
+        run_session_migration(&fx.state, MIGRATION_BATCH);
+        run_archive_gc(&fx.state, ARCHIVE_KEEP, usize::MAX);
+        let left = conversations_left(fx);
+        assert_eq!((left.old, left.archive), (vec![], vec![OLD.to_string()]));
+    }
+
+    #[tokio::test]
+    async fn no_conversation_is_touched_while_requests_are_paused() {
+        let fx = conversations("files-paused");
+        conversations_stay_after(&fx, crate::handover::pause(&fx.state)).await;
+        fx.state.lock().unwrap().upgrading = false;
+        conversations_go(&fx);
+    }
+
+    #[tokio::test]
+    async fn no_conversation_is_touched_in_the_grace_after_an_upgrade() {
+        let fx = conversations("files-upgraded");
+        conversations_stay_after(&fx, async { super::super::hold_for_reconnect(&fx.state) }).await;
+        end_grace(&fx).await;
+        conversations_go(&fx);
+    }
+
+    #[tokio::test]
+    async fn no_conversation_is_touched_in_the_grace_after_a_failed_upgrade() {
+        let fx = conversations("files-failed");
+        conversations_stay_after(&fx, fail_after_disconnecting(&fx)).await;
+        end_grace(&fx).await;
+        conversations_go(&fx);
+    }
+
+    /// With nothing left to move the pass forgets where to look, which is a
+    /// removal too.
+    #[test]
+    fn a_gate_closed_after_the_scan_keeps_the_migrations_state() {
+        let fx = with_old_files("move-state", 1);
+        std::fs::remove_file(fx.home.join("pi/sessions/--w--").join(OLD)).unwrap();
+
+        migrate(&fx.state, renamed, |hold| {
+            fx.state.lock().unwrap().upgrading = hold > 1;
+        });
+
+        assert!(session_migration::pending(&fx.home));
+        fx.state.lock().unwrap().upgrading = false;
+        run_session_migration(&fx.state, MIGRATION_BATCH);
+        assert!(!session_migration::pending(&fx.home));
+    }
+
+    /// Across filesystems the copy is made off the lock, and the gate may close
+    /// meanwhile. Its holds: the records, the rename, the removal of a copy
+    /// left behind, putting the copy in place, removing what is left of it.
+    #[test]
+    fn a_gate_closed_around_a_copy_keeps_the_copy_and_the_source() {
+        let across = |_: &Path, _: &Path| Err(std::io::ErrorKind::CrossesDevices.into());
+        for (closes_at, copy) in [(3, "left behind"), (4, "x")] {
+            let fx = with_old_files(&format!("copy-{closes_at}"), 1);
+            let archive = fx.home.join("agents/sessions");
+            std::fs::create_dir_all(&archive).unwrap();
+            let temp = archive.join(format!(".{OLD}.copy"));
+            std::fs::write(&temp, "left behind").unwrap();
+
+            let done = migrate(&fx.state, across, |hold| {
+                fx.state.lock().unwrap().upgrading = hold >= closes_at;
+            });
+
+            assert!(done.moved.is_empty(), "{done:?}");
+            assert_eq!(names(&archive), [format!(".{OLD}.copy")]);
+            assert_eq!(std::fs::read_to_string(&temp).unwrap(), copy);
+            assert!(fx.home.join("pi/sessions/--w--").join(OLD).exists());
+        }
     }
 }
