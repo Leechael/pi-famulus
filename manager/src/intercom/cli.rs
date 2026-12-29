@@ -764,6 +764,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
                     ));
                 }
             }
+            note_truncated(&listing);
             return Ok(());
         }
         Command::Send {
@@ -953,6 +954,9 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         crate::out::line("ok");
         return Ok(());
     }
+    if op == "list" {
+        note_truncated(&r);
+    }
     let mut v = if collection.is_empty() {
         r
     } else {
@@ -1008,6 +1012,13 @@ fn no_daemon(error: &str) -> bool {
     error.starts_with("client daemon is not running (")
 }
 
+/// Say on stderr that the rows printed are not all there are.
+fn note_truncated(reply: &Value) {
+    if reply["truncated"] == true {
+        eprintln!("note: the session list is truncated; some sessions are not shown");
+    }
+}
+
 async fn list_sessions(cfg: &Config, all: bool) -> Result<Value, String> {
     let reply =
         super::localrpc::call_raw(cfg, json!({"op":"list","all":all,"machines":true})).await?;
@@ -1018,10 +1029,19 @@ async fn list_sessions(cfg: &Config, all: bool) -> Result<Value, String> {
 }
 
 async fn resolve_target(cfg: &Config, target: &str) -> Result<String, String> {
-    let reply = match list_sessions(cfg, false).await {
-        Ok(reply) => reply,
-        Err(_) => return Ok(target.into()),
-    };
+    match list_sessions(cfg, false).await {
+        Ok(reply) => resolve_listed(&reply, target),
+        Err(_) => Ok(target.into()),
+    }
+}
+
+/// The id to send to for `target`, given the daemon's `list` reply.
+fn resolve_listed(reply: &Value, target: &str) -> Result<String, String> {
+    // A name can also belong to a row that was cut: the daemon, which has
+    // them all, resolves it.
+    if reply["truncated"] == true {
+        return Ok(target.into());
+    }
     let rows: Vec<&Value> = reply["sessions"].as_array().into_iter().flatten().collect();
     if rows.iter().any(|row| text(row, "id") == target) {
         return Ok(target.into());
@@ -1148,6 +1168,8 @@ fn resolve_machine(arg: &str, known: &[String]) -> Result<String, String> {
 /// sessions) and the owner of every listed session.
 #[derive(Default)]
 struct Machines {
+    /// The listing was cut: an owner known only from its rows may be missing.
+    truncated: bool,
     /// False for a daemon that predates the listing: names pass unchanged.
     listed: bool,
     /// This machine's identity, as session rows and the daemon spell it.
@@ -1174,6 +1196,7 @@ impl Machines {
             text(info, "label").to_string(),
         );
         let mut known = Self {
+            truncated: reply["truncated"] == true,
             listed: true,
             local,
             label,
@@ -1227,7 +1250,12 @@ impl Machines {
                 };
                 let mut known = self.remote.clone();
                 known.push(own.clone());
-                resolve_machine(arg, &known)?
+                match resolve_machine(arg, &known) {
+                    Err(e) if self.truncated && e.starts_with("no machine named") => {
+                        return Ok(arg.into())
+                    }
+                    hit => hit?,
+                }
             }
         };
         // This machine's label means this machine, unless a peer has it too.
@@ -1885,5 +1913,27 @@ mod tests {
         }
         // This machine is then reached by its identity.
         assert_eq!(machines.resolve("alpha@host").unwrap(), "alpha@host");
+    }
+
+    #[test]
+    fn a_truncated_list_leaves_names_and_machines_to_the_daemon() {
+        let listing = |truncated: bool| {
+            json!({
+                "sessions": [{"id":"claude/one","name":"worker"}],
+                "machines": {"local":"alpha@host","label":"alpha","peers":[]},
+                "truncated": truncated,
+            })
+        };
+        // Another session called "worker" may be past the cut.
+        assert_eq!(resolve_listed(&listing(true), "worker").unwrap(), "worker");
+        assert_eq!(
+            resolve_listed(&listing(false), "worker").unwrap(),
+            "claude/one"
+        );
+        // So may the only session of a machine.
+        let cut = Machines::from_listing(&listing(true)).resolve("other");
+        assert_eq!(cut.unwrap(), "other");
+        let whole = Machines::from_listing(&listing(false)).resolve("other");
+        assert!(whole.unwrap_err().starts_with("no machine named"));
     }
 }

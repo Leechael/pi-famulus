@@ -202,9 +202,7 @@ impl Port {
                 {
                     let mut s = self.rt.state.lock().unwrap();
                     if s.unpublished.get(&id).is_some_and(|(_, blocked)| *blocked) {
-                        return Err(
-                            "session is unpublished; restore it with the local CLI".into()
-                        );
+                        return Err("session is unpublished; restore it with the local CLI".into());
                     }
                     if !self.bound.is_empty()
                         && *self.bound != id
@@ -290,7 +288,10 @@ impl Port {
                 if let Some((watcher, epoch)) = removed {
                     super::mesh::transport::note_local_sessions_changed(&self.rt);
                     self.rt.cancel_idle_watcher(&watcher, epoch).await;
-                    self.rt.native.source_unpublished(&watcher, conn, epoch).await;
+                    self.rt
+                        .native
+                        .source_unpublished(&watcher, conn, epoch)
+                        .await;
                 }
                 Ok(json!({}))
             }
@@ -299,7 +300,35 @@ impl Port {
                 if req["all"] != true {
                     rows.retain(|r| r["all"] != true);
                 }
+                // Within a line of client.sock (1 MiB) or a manager frame
+                // (4 MiB). The caller's own row is counted first, so it is
+                // always listed: a pi session takes a list without itself
+                // for a lost port.
+                let budget = match self.origin {
+                    PortOrigin::Client => 768 * 1024,
+                    PortOrigin::Manager { .. } => 3 * 1024 * 1024,
+                };
+                let size = |row: &Value| serde_json::to_vec(row).map_or(0, |v| v.len() + 1);
+                let own = |row: &Value| str_field(row, "id") == self.bound;
+                let mut used: usize = rows.iter().filter(|row| own(row)).map(size).sum();
+                let total = rows.len();
+                let mut full = false;
+                rows.retain(|row| {
+                    if own(row) {
+                        return true;
+                    }
+                    // Sizing a row serializes it: not for one already out.
+                    if !full {
+                        used += size(row);
+                        full = used > budget;
+                    }
+                    !full
+                });
+                let truncated = rows.len() < total;
                 let mut reply = json!({"sessions":rows});
+                if truncated {
+                    reply["truncated"] = json!(true);
+                }
                 // The CLI resolves `--machine` against this. A pi session
                 // does not ask for it.
                 if req["machines"] == true && matches!(self.origin, PortOrigin::Client) {
@@ -368,7 +397,9 @@ impl Port {
                     .subscriptions
                     .get(str_field(req, "subscription_id"))
                     .ok_or("unknown subscription id")?;
-                Ok(json!({"subscription_id":req["subscription_id"],"status":w.status,"from":w.target,"delivery_mode":w.mode}))
+                Ok(
+                    json!({"subscription_id":req["subscription_id"],"status":w.status,"from":w.target,"delivery_mode":w.mode}),
+                )
             }
             "session_registrations" | "session_unpublish" | "session_restore" => {
                 if !str_field(req, "machine").is_empty() {
@@ -378,11 +409,13 @@ impl Port {
                     let mut absences = Vec::new();
                     let mut s = self.rt.state.lock().unwrap();
                     if op == "session_registrations" {
-                        let mut rows: Vec<_> = s.sessions.values().map(|v| v.value.clone()).collect();
+                        let mut rows: Vec<_> =
+                            s.sessions.values().map(|v| v.value.clone()).collect();
                         if req["all"] == true {
                             for (v, blocked) in s.unpublished.values() {
                                 let mut v = v.clone();
-                                v["status"] = json!(if *blocked { "unpublished" } else { "restoring" });
+                                v["status"] =
+                                    json!(if *blocked { "unpublished" } else { "restoring" });
                                 rows.push(v);
                             }
                         }
@@ -448,7 +481,10 @@ impl Port {
                 Ok(json!({}))
             }
             "message_status" => {
-                if let Some((status, updated, inbound)) = self.rt.endpoint_message_status(str_field(req, "message_id")) {
+                if let Some((status, updated, inbound)) = self
+                    .rt
+                    .endpoint_message_status(str_field(req, "message_id"))
+                {
                     let mut output = json!({"message_id":req["message_id"],"status":status,"updated_at":updated,
                         "last_hop":crate::relay::endpoint::LAST_HOP});
                     if inbound {
@@ -516,7 +552,10 @@ impl Port {
         let _ = self.disconnect.send(true);
         if let Some((id, epoch)) = removed {
             self.rt.cancel_idle_watcher(&id, epoch).await;
-            self.rt.native.source_unpublished(&id, self.conn, epoch).await;
+            self.rt
+                .native
+                .source_unpublished(&id, self.conn, epoch)
+                .await;
             self.bound.clear();
             return Some(id);
         }
@@ -584,18 +623,59 @@ mod tests {
         let (mut second, _second_frames) = session_port(&rt, "owner");
         second.handle(&register("owner")).await.unwrap();
         for op in &session_ops {
-            assert_eq!(first.handle(op).await.unwrap_err(), "session ownership ended", "{op}");
+            assert_eq!(
+                first.handle(op).await.unwrap_err(),
+                "session ownership ended",
+                "{op}"
+            );
         }
         second.handle(&send).await.unwrap();
         assert_eq!(delivered.recv().await.unwrap()["from"], "pi/owner");
 
         // The CLI unpublishes the session.
         let mut cli = Port::new(rt.clone(), PortOrigin::Client);
-        cli.handle(&json!({"op":"session_unpublish","args":["pi/owner"]})).await.unwrap();
+        cli.handle(&json!({"op":"session_unpublish","args":["pi/owner"]}))
+            .await
+            .unwrap();
         for op in &session_ops {
-            assert_eq!(second.handle(op).await.unwrap_err(), "session ownership ended", "{op}");
+            assert_eq!(
+                second.handle(op).await.unwrap_err(),
+                "session ownership ended",
+                "{op}"
+            );
         }
         // Nothing a refused port sent reached the target.
         assert!(delivered.try_recv().is_err());
+    }
+
+    /// The extension reads a list without its own row as a lost port, so the
+    /// caller's row is always inside the byte budget, wherever its id sorts.
+    #[tokio::test]
+    async fn a_truncated_list_keeps_the_callers_own_row() {
+        let rt = engine::transport_runtime_on(Config::default(), crate::clock::Clock::default());
+        let cwd = "d".repeat(64 * 1024);
+        let mut ports = Vec::new();
+        for n in 0..56 {
+            let name = if n == 0 {
+                "zzz".to_string()
+            } else {
+                format!("a{n:02}")
+            };
+            let (mut port, pushes) = session_port(&rt, &name);
+            let mut req = register(&name);
+            req["session"]["cwd"] = json!(cwd);
+            port.handle(&req).await.unwrap();
+            ports.push((port, pushes));
+        }
+        let listed = ports[0].0.handle(&json!({"op":"list"})).await.unwrap();
+        assert_eq!(listed["truncated"], true);
+        let ids: Vec<&str> = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| str_field(row, "id"))
+            .collect();
+        assert!(ids.contains(&"pi/zzz"), "{ids:?}");
+        assert!(serde_json::to_vec(&listed).unwrap().len() <= 3 * 1024 * 1024 + 64);
     }
 }

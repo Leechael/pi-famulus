@@ -145,7 +145,14 @@ pub fn append_line(path: &Path, line: &[u8]) -> io::Result<()> {
 /// Manager-side emit: best effort, never fails the caller.
 pub fn emit(home: &Path, session_id: Option<&str>, ty: &str, id: Option<&str>, fields: Value) {
     let path = match session_id {
-        Some(sid) => session_events_path(home, sid),
+        Some(sid) => {
+            let path = session_events_path(home, sid);
+            // One old file is kept. The daemon-level log is rotated with
+            // manager.log instead.
+            let (max_bytes, _) = crate::lifecycle::log_limits(home);
+            crate::lifecycle::rotate_if_needed(&path, max_bytes, 2);
+            path
+        }
         None => daemon_events_path(home),
     };
     let line = encode_line(crate::proto::now_ms(), "manager", ty, id, fields);
@@ -174,7 +181,11 @@ pub fn parse_line(line: &str, session: Option<&str>) -> Option<EventLine> {
     let o = raw.as_object()?;
     let ts = o.get("ts")?.as_u64()?;
     let ty = o.get("type")?.as_str()?.to_string();
-    let src = o.get("src").and_then(|s| s.as_str()).unwrap_or("?").to_string();
+    let src = o
+        .get("src")
+        .and_then(|s| s.as_str())
+        .unwrap_or("?")
+        .to_string();
     let id = o.get("id").and_then(|s| s.as_str()).map(|s| s.to_string());
     Some(EventLine {
         ts,
@@ -218,9 +229,18 @@ mod tests {
 
     #[test]
     fn line_has_common_fields_and_fits() {
-        let l = encode_line(5, "manager", "task.start", Some("sh_1"), json!({"kind":"shell"}));
+        let l = encode_line(
+            5,
+            "manager",
+            "task.start",
+            Some("sh_1"),
+            json!({"kind":"shell"}),
+        );
         let v: Value = serde_json::from_slice(&l).unwrap();
-        assert_eq!(v, json!({"ts":5,"src":"manager","type":"task.start","id":"sh_1","kind":"shell"}));
+        assert_eq!(
+            v,
+            json!({"ts":5,"src":"manager","type":"task.start","id":"sh_1","kind":"shell"})
+        );
         // type-specific fields cannot override common ones
         let l = encode_line(5, "manager", "x", None, json!({"type":"evil","ts":1}));
         let v: Value = serde_json::from_slice(&l).unwrap();
@@ -230,7 +250,13 @@ mod tests {
     #[test]
     fn oversized_fields_are_truncated_below_4k() {
         let big = "字".repeat(5000); // 15000 bytes
-        let l = encode_line(1, "manager", "task.start", Some("sh_1"), json!({"command": big, "origin": {"child_id": "c".repeat(3000)}}));
+        let l = encode_line(
+            1,
+            "manager",
+            "task.start",
+            Some("sh_1"),
+            json!({"command": big, "origin": {"child_id": "c".repeat(3000)}}),
+        );
         assert!(l.len() + 1 < MAX_LINE, "{}", l.len());
         let v: Value = serde_json::from_slice(&l).unwrap();
         assert_eq!(v["truncated"], true);
@@ -238,7 +264,10 @@ mod tests {
         assert!(v["command"].as_str().unwrap().ends_with('…'));
         // A small line is not marked truncated.
         let l = encode_line(1, "manager", "t", None, json!({"a":"b"}));
-        assert!(serde_json::from_slice::<Value>(&l).unwrap().get("truncated").is_none());
+        assert!(serde_json::from_slice::<Value>(&l)
+            .unwrap()
+            .get("truncated")
+            .is_none());
         // Pathological: many numbers, nothing to shrink -> common fields only.
         let nums: Vec<u64> = (0..2000).collect();
         let l = encode_line(1, "manager", "t", Some("i"), json!({ "n": nums }));
@@ -255,5 +284,34 @@ mod tests {
         let types: Vec<_> = evs.iter().map(|e| e.ty.as_str()).collect();
         assert_eq!(types, ["a", "d"]);
         assert_eq!(evs[1].src, "?");
+    }
+
+    #[test]
+    fn a_session_log_rotates_keeping_one_old_file() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-ev-rotate-{}-{}",
+            std::process::id(),
+            crate::proto::now_ms()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.json"), r#"{"logMaxBytes":200}"#).unwrap();
+        for i in 0..40 {
+            emit(&home, Some("s1"), "test.line", None, json!({ "n": i }));
+        }
+        let dir = home.join("sessions/s1");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["events.jsonl", "events.jsonl.1"]);
+        for name in names {
+            let len = std::fs::metadata(dir.join(name)).unwrap().len();
+            // Rotated before the line that would follow the limit.
+            assert!(len < 200 + MAX_LINE as u64, "{len}");
+        }
+        let current = std::fs::read(session_events_path(&home, "s1")).unwrap();
+        assert_eq!(parse_bytes(&current, None).last().unwrap().raw["n"], 39);
+        std::fs::remove_dir_all(&home).ok();
     }
 }

@@ -263,7 +263,13 @@ async fn live_daemon(
     let Ok(mut c) = client::connect_existing(home, &HelloMode::Cli).await else {
         return (None, Vec::new(), None);
     };
-    let st = c.roundtrip(RequestKind::Status).await.ok();
+    // Polled: the disconnected sessions, which are on disk anyway, are left
+    // out so the reply does not grow with them.
+    let status = RequestKind::Status {
+        include_sessions: None,
+        include_disconnected: Some(false),
+    };
+    let st = c.roundtrip(status).await.ok();
     let (tasks, net) = match &st {
         Some(_) => (
             client::list_tasks(&mut c, None).await.unwrap_or_default(),
@@ -993,5 +999,68 @@ mod tests {
         assert_eq!(more.len(), 1);
         assert_eq!(more[0].ts, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod poll_tests {
+    use super::*;
+    use crate::proto::{read_frame, write_frame};
+    use crate::top::model::TopState;
+    use serde_json::{json, Value};
+
+    /// Answer one connection as a manager holding 30,000 sessions would, and
+    /// give back the `status` request it was asked.
+    async fn serve_one_poll(listener: tokio::net::UnixListener) -> Value {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut asked = Value::Null;
+        while let Ok(Some(frame)) = read_frame(&mut stream).await {
+            let request: Value = serde_json::from_slice(&frame).unwrap();
+            let mut reply = match request["type"].as_str().unwrap() {
+                "hello" => json!({"version": "t", "pid": 1, "started_at": 0, "protocol": 7}),
+                "status" => {
+                    asked = request.clone();
+                    json!({"version": "t", "pid": 1, "uptime_ms": 0, "protocol": 7,
+                        "sessions": [], "task_counts": {"running": 0, "terminal": 0},
+                        "session_counts":
+                            {"connected": 2, "disconnected": 29_998, "total": 30_000},
+                        "sessions_truncated": true})
+                }
+                "list" => json!({"tasks": []}),
+                _ => json!({}),
+            };
+            reply["v"] = json!(1);
+            reply["id"] = request["id"].clone();
+            reply["ok"] = json!(true);
+            write_frame(&mut stream, &serde_json::to_vec(&reply).unwrap())
+                .await
+                .unwrap();
+        }
+        asked
+    }
+
+    #[tokio::test]
+    async fn a_poll_skips_disconnected_sessions_and_totals_from_the_counts() {
+        let home = std::env::temp_dir().join(format!("fam-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let listener =
+            tokio::net::UnixListener::bind(crate::lifecycle::socket_path(&home)).unwrap();
+        let daemon = tokio::spawn(serve_one_poll(listener));
+
+        let view = CollectView {
+            session_prefix: None,
+            preview: false,
+            selected: None,
+            detail: None,
+        };
+        let tick = Collector::new(home.clone()).tick(&view).await.unwrap();
+
+        let asked = daemon.await.unwrap();
+        assert_eq!(asked["include_disconnected"], false, "{asked}");
+        let mut state = TopState::new(1_000, None, None);
+        state.apply(&tick.snap.unwrap(), &[], &HashMap::new());
+        assert_eq!(state.header.sessions_tot, 30_000);
+        assert_eq!(state.header.sessions_conn, 2);
+        std::fs::remove_dir_all(&home).ok();
     }
 }

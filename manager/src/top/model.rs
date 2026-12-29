@@ -1069,6 +1069,7 @@ impl TopState {
                 }
             })
             .collect();
+        let counts = snap.daemon.as_ref().and_then(|d| d.session_counts.as_ref());
         self.header = Header {
             version: snap
                 .daemon
@@ -1079,8 +1080,10 @@ impl TopState {
             uptime_ms: snap.daemon.as_ref().map(|d| d.uptime_ms),
             live: snap.daemon.is_some(),
             messaging: snap.daemon.as_ref().and_then(|d| d.messaging.clone()),
-            sessions_conn: snap.connected.len(),
-            sessions_tot: snap.sessions.len(),
+            // The daemon's list can be cut or partial; its counts are not.
+            // The total also covers sessions it has forgotten, from disk.
+            sessions_conn: counts.map_or(snap.connected.len(), |c| c.connected),
+            sessions_tot: counts.map_or(0, |c| c.total).max(snap.sessions.len()),
             agents_used,
             agents_total,
             tasks_run: snap

@@ -766,7 +766,12 @@ pub async fn cmd_upgrade(home: &Path) -> Result<(), String> {
         outln!("pi-famulus is not running; the next client starts the installed binary");
         return Ok(());
     };
-    let before: StatusOk = conn.roundtrip(RequestKind::Status).await?;
+    // Nothing here reads the sessions: ask for none of them.
+    let status = || RequestKind::Status {
+        include_sessions: Some(false),
+        include_disconnected: None,
+    };
+    let before: StatusOk = conn.roundtrip(status()).await?;
     if before.protocol < PROTOCOL_UPGRADE {
         return Err(format!(
             "the running manager (pid {}, {}, protocol {}) predates in-place upgrade, so it cannot upgrade itself. \
@@ -805,7 +810,7 @@ pub async fn cmd_upgrade(home: &Path) -> Result<(), String> {
         let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await else {
             continue;
         };
-        let Ok(st) = c.roundtrip::<StatusOk>(RequestKind::Status).await else {
+        let Ok(st) = c.roundtrip::<StatusOk>(status()).await else {
             continue;
         };
         if st.pid != before.pid {
@@ -1135,7 +1140,8 @@ impl Report {
 /// Longest unix socket path the platform accepts (sun_path minus NUL).
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
-/// Sessions dir size that deserves a warning (events.jsonl has no rotation).
+/// Sessions dir size that deserves a warning (task output is not bounded by
+/// size).
 const SESSIONS_WARN_BYTES: u64 = 100 * 1024 * 1024;
 
 fn dir_size(p: &Path) -> u64 {
@@ -1246,7 +1252,7 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     let daemon_running = match lifecycle::clean_if_no_daemon(home) {
         Ok(None) => {
             match connect_existing(home, &HelloMode::Cli).await {
-                Ok(mut c) => match c.roundtrip::<StatusOk>(RequestKind::Status).await {
+                Ok(mut c) => match c.roundtrip::<StatusOk>(RequestKind::status()).await {
                     Ok(st) => {
                         r.ok("daemon", format!("running, pid {}, hello ok", st.pid));
                         status = Some(st);
@@ -1470,10 +1476,7 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     if size > SESSIONS_WARN_BYTES {
         r.warn(
             "sessions dir",
-            format!(
-                "{} MiB (no rotation yet; consider pruning old sessions)",
-                size >> 20
-            ),
+            format!("{} MiB (consider pruning old sessions)", size >> 20),
         );
     } else {
         r.ok("sessions dir", format!("{} KiB", size >> 10));

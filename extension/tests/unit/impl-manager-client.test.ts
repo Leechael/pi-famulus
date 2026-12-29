@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ManualClock } from "../../src/clock";
 import {
   ManagerClient,
@@ -15,6 +15,8 @@ import {
   type ManagerEvent,
 } from "../../src/manager-client";
 import { famulusPaths } from "../../src/config";
+import { registerIntercom } from "../../src/intercom/intercom";
+import { createFakeCtx, createFakePi, makeTempDir } from "./intercom-harness";
 
 interface FakeManager {
   server: net.Server;
@@ -145,6 +147,8 @@ async function startFakeManager(home: string): Promise<FakeManager> {
           v: 1, id: msg.id, ok: true, sessions: [], generation: 2,
           last_upgrade: { at: 123, ok: true, from_version: "0.1.0", to_version: "0.2.0", trigger: "cli" },
         };
+      case "intercom":
+        return { v: 1, id: msg.id, ok: true, session_id: "pi/sess-1" };
       case "shutdown_session":
         return { v: 1, id: msg.id, ok: true, stopped: ["sh_a1b2c3d4"] };
       case "watch":
@@ -457,10 +461,33 @@ describe("ManagerClient (integration, fake manager)", () => {
   it("preserves upgrade generation metadata from status", async () => {
     await client.connect();
     await expect(client.status()).resolves.toEqual({
-      sessions: [],
       generation: 2,
       last_upgrade: { at: 123, ok: true, from_version: "0.1.0", to_version: "0.2.0", trigger: "cli" },
     });
+  });
+
+  it("asks for no session list from status, in the messaging poll and in direct calls", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const { dir, cleanup } = makeTempDir("fam-status-");
+    const pi = createFakePi();
+    const { ctx } = createFakeCtx(dir);
+    const emit = (name: string) => pi.handlers.get(name)?.({}, ctx);
+    const polls = () => fake.received.filter((m) => m.type === "status");
+    try {
+      fake.setProtocol(7);
+      await client.connect();
+      registerIntercom(pi.pi as any, { enabled: true, getClient: () => client, extensionDirs: [] });
+      await emit("session_start");
+      await vi.waitFor(() => expect(polls()).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.waitFor(() => expect(polls()).toHaveLength(2));
+      await client.status();
+      expect(polls().map((m) => m.include_sessions)).toEqual([false, false, false]);
+    } finally {
+      await emit("session_shutdown");
+      vi.useRealTimers();
+      cleanup();
+    }
   });
 
   it("dispatches server-pushed events to onEvent handlers", async () => {

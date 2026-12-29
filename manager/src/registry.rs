@@ -3,7 +3,10 @@
 //! `<home>/sessions/<session_id>/tasks/<task_id>.json` and are written
 //! atomically (tmp file + rename).
 
-use crate::proto::{ProtoError, TaskKind, TaskRecord, TaskStatus, E_FORBIDDEN, E_NOT_FOUND};
+use crate::proto::{
+    truncate_utf8_bytes, ProtoError, TaskKind, TaskRecord, TaskStatus, E_FORBIDDEN, E_NOT_FOUND,
+    MAX_RECORD_COMMAND_BYTES,
+};
 use crate::task::{OutputState, RunnerProc, StatusRx, TeeSource};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -247,27 +250,23 @@ impl Registry {
         }
     }
 
-    /// §3.3: `<kind prefix>_<8 hex>`, collision-checked against memory + disk.
-    pub fn generate_task_id(&self, kind: TaskKind) -> String {
+    /// §3.3: `<kind prefix>_<8 hex>`, collision-checked against memory and
+    /// the session's directory.
+    pub fn generate_task_id(&self, kind: TaskKind, session_id: &str) -> String {
         loop {
             let mut b = [0u8; 4];
             crate::proto::random_bytes(&mut b);
             let id = format!("{}_{:08x}", kind.prefix(), u32::from_be_bytes(b));
-            if self.tasks.contains_key(&id) {
-                continue;
-            }
-            // Check every session dir for a stale record with the same id.
-            let taken_on_disk = fs::read_dir(self.home.join("sessions"))
-                .map(|dirs| {
-                    dirs.flatten().any(|d| {
-                        task_json_path(&self.home, &d.file_name().to_string_lossy(), &id).exists()
-                    })
-                })
-                .unwrap_or(false);
-            if !taken_on_disk {
+            if !self.task_id_taken(&id, session_id) {
                 return id;
             }
         }
+    }
+
+    /// Only the owning session's directory is read: this runs under the
+    /// daemon's lock at every start.
+    fn task_id_taken(&self, id: &str, session_id: &str) -> bool {
+        self.tasks.contains_key(id) || task_json_path(&self.home, session_id, id).exists()
     }
 
     /// Session-scoped lookup: extension connections may only touch their own
@@ -351,7 +350,9 @@ pub fn load_all_records(home: &Path) -> Vec<TaskRecord> {
                 continue;
             }
             if let Ok(bytes) = fs::read(&path) {
-                if let Ok(rec) = serde_json::from_slice::<TaskRecord>(&bytes) {
+                if let Ok(mut rec) = serde_json::from_slice::<TaskRecord>(&bytes) {
+                    // Earlier versions saved commands whole.
+                    rec.command = truncate_utf8_bytes(&rec.command, MAX_RECORD_COMMAND_BYTES);
                     out.push(rec);
                 }
             }
@@ -416,14 +417,46 @@ mod tests {
     }
 
     #[test]
+    fn a_long_command_from_an_earlier_version_is_cut_when_loaded() {
+        let home = temp_home("long-command");
+        let mut record = sample_record(&home, "s1", "sh_long");
+        record.command = "x".repeat(crate::proto::MAX_RECORD_COMMAND_BYTES + 1);
+        persist_record(&home, &record).unwrap();
+
+        let loaded = load_all_records(&home);
+
+        assert!(loaded[0].command.len() <= crate::proto::MAX_RECORD_COMMAND_BYTES);
+        assert!(loaded[0].command.starts_with("xxx"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A start must not cost a read of every session's directory.
+    #[test]
+    fn a_task_id_is_checked_against_its_own_session_only() {
+        let home = temp_home("id-own-session");
+        for sid in ["own", "other"] {
+            let path = task_json_path(&home, sid, &format!("sh_{sid}"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let reg = Registry::new(home.clone());
+        assert!(reg.task_id_taken("sh_own", "own"));
+        assert!(
+            !reg.task_id_taken("sh_other", "own"),
+            "another session was read"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
     fn task_id_format() {
         let home = temp_home("idfmt");
         let reg = Registry::new(home.clone());
-        let id = reg.generate_task_id(TaskKind::Shell);
+        let id = reg.generate_task_id(TaskKind::Shell, "s1");
         assert!(id.starts_with("sh_"));
         assert_eq!(id.len(), 3 + 8);
         assert!(id[3..].chars().all(|c| c.is_ascii_hexdigit()));
-        let id2 = reg.generate_task_id(TaskKind::Monitor);
+        let id2 = reg.generate_task_id(TaskKind::Monitor, "s1");
         assert!(id2.starts_with("mon_"));
         assert_ne!(id, id2);
         std::fs::remove_dir_all(&home).ok();
