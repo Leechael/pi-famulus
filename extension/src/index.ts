@@ -1070,7 +1070,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? "";
       for (const child of run.children) {
         try {
-          const rec = findAgentChildRecord(home, child.childId);
+          const rec = findAgentChildRecord(home, child.childId, sid);
           if (!rec || (sid && rec.session_id !== sid)) continue;
           writeAgentChildRecord(home, { ...rec, wake_due: true });
         } catch (error) {

@@ -315,9 +315,9 @@ export function loadAgentChildRecords(
   return out;
 }
 
-/** One child by id or name, across every session under home. */
-export function findAgentChildRecord(home: string, childIdOrName: string): AgentChildRecord | undefined {
-  const recs = loadAgentChildRecords(home, { includeTerminal: true });
+/** One child by id or name, in one session or, without it, across every session under home. */
+export function findAgentChildRecord(home: string, childIdOrName: string, sessionId?: string): AgentChildRecord | undefined {
+  const recs = loadAgentChildRecords(home, { sessionId, includeTerminal: true });
   const byId = recs.find((rec) => rec.child_id === childIdOrName);
   if (byId) return byId;
   const named = recs.filter((rec) => rec.name === childIdOrName);
