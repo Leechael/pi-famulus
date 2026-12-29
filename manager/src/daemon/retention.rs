@@ -1844,11 +1844,12 @@ mod tests {
         closing.await.unwrap();
     }
 
-    /// The step outlasts the time the quiesce has: the upgrade is given up
-    /// with no connection closed, so there is no grace and sweeps run.
+    /// The step outlasts the time the quiesce has: the upgrade is given up,
+    /// and after the grace for the reconnects sweeps run again.
     #[tokio::test]
     async fn an_upgrade_that_cannot_close_the_gate_leaves_the_daemon_serving() {
         let fx = Fixture::new("gate-timeout");
+        fx.state.lock().unwrap().clock = crate::clock::Clock::manual_for_test();
         let _step = pass(&fx.state).unwrap();
         let ready = crate::handover::Ready {
             exe: fx.home.join("next"),
@@ -1862,6 +1863,8 @@ mod tests {
 
         assert!(error.starts_with("quiesce timed out"), "{error}");
         assert!(!fx.state.lock().unwrap().upgrading);
+        assert!(pass(&fx.state).is_none());
+        end_grace(&fx).await;
         assert!(pass(&fx.state).is_some());
     }
 

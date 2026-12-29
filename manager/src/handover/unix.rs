@@ -273,6 +273,34 @@ pub(crate) async fn pause(state: &Shared) {
     drop(gate.write().await);
 }
 
+/// Close every client connection and let the writers flush what the fanout
+/// pushed, so `delivered_cursor` is what clients really got.
+async fn disconnect(state: &Shared) {
+    let (carried, writer_tasks) = daemon::close_all_connections(state, "upgrade");
+    let writers = state.lock().unwrap().writers.clone();
+    let flushed = |d: Duration| {
+        let writers = writers.clone();
+        async move {
+            tokio::time::timeout(d, async {
+                while writers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    };
+    if !flushed(FLUSH_TIMEOUT).await {
+        // A client that stopped reading: stop its writer, so what it was
+        // written up to is final (the rest is replayed on reconnect).
+        for w in &writer_tasks {
+            w.abort();
+        }
+        flushed(Duration::from_millis(500)).await;
+    }
+    daemon::carry_watches(state, carried);
+}
+
 /// Perform a preflighted upgrade. Returns only when it did not happen (the
 /// error); on success the process image is replaced.
 pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: Ready) -> String {
@@ -310,34 +338,14 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     };
     if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, quiesce).await {
         let msg = format!("quiesce timed out ({e}); resumed");
-        resume(state);
+        // The pause dropped requests: only a client whose connection closes
+        // sends them again.
+        disconnect(state).await;
+        resume_disconnected(state);
         return fail(state, &from_version, Some(to_version), trigger, msg);
     }
-    // 2. Close every client connection and let the writers flush what the
-    //    fanout pushed, so `delivered_cursor` is what clients really got.
-    let (carried, writer_tasks) = daemon::close_all_connections(state, "upgrade");
-    let writers = state.lock().unwrap().writers.clone();
-    let flushed = |d: Duration| {
-        let writers = writers.clone();
-        async move {
-            tokio::time::timeout(d, async {
-                while writers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .is_ok()
-        }
-    };
-    if !flushed(FLUSH_TIMEOUT).await {
-        // A client that stopped reading: stop its writer, so what it was
-        // written up to is final (the rest is replayed on reconnect).
-        for w in &writer_tasks {
-            w.abort();
-        }
-        flushed(Duration::from_millis(500)).await;
-    }
-    daemon::carry_watches(state, carried);
+    // 2. Close every client connection.
+    disconnect(state).await;
 
     // 3. Snapshot, hand the descriptors over, exec.
     let snap = match snapshot(

@@ -8120,6 +8120,80 @@ for raw in sys.stdin:
     }
 
     #[cfg(unix)]
+    async fn send_frame(client: &mut tokio::net::UnixStream, body: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let body = serde_json::to_vec(&body).unwrap();
+        client.write_u32(body.len() as u32).await.unwrap();
+        client.write_all(&body).await.unwrap();
+    }
+
+    /// The pause drops the requests under way and those that follow, so a
+    /// quiesce that times out must not leave their connection open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upgrade_that_times_out_leaves_no_dropped_request_waiting() {
+        use tokio::io::AsyncReadExt;
+        let (home, state) = upgrading_daemon("q");
+        let listener = crate::ipc::bind(&home).await.unwrap();
+        let socket = crate::lifecycle::socket_path(&home);
+        let mut client = tokio::net::UnixStream::connect(socket).await.unwrap();
+        tokio::spawn(handle_conn(state.clone(), listener.accept().await.unwrap()));
+        let hello = serde_json::json!({"v": 1, "id": "hello", "type": "hello",
+            "client_kind": "extension", "session_id": "s", "pi_pid": std::process::id()});
+        send_frame(&mut client, hello).await;
+        let length = client.read_u32().await.unwrap();
+        client
+            .read_exact(&mut vec![0; length as usize])
+            .await
+            .unwrap();
+        // Before the pause: a start whose process never answers.
+        let spawn = serde_json::json!({"v": 1, "id": "before", "type": "agent_spawn",
+            "child_id": "ch_q", "run_id": "r", "name": "n",
+            "argv": ["/bin/sleep", "30"], "cwd": "/", "env": {}});
+        send_frame(&mut client, spawn).await;
+        let hosted = state.lock().unwrap().hosted.clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while hosted.process_of("ch_q").is_none() {
+            assert!(std::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A removal under way, which the gate cannot close around.
+        let gate = state.lock().unwrap().gate.clone();
+        let step = gate.read_owned().await;
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        let file = some_fd(&home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let performing = crate::handover::perform(&state, fd, fd, ready);
+        let during = async {
+            while !state.lock().unwrap().upgrading {
+                tokio::task::yield_now().await;
+            }
+            let list = serde_json::json!({"v": 1, "id": "during", "type": "list"});
+            send_frame(&mut client, list).await;
+        };
+
+        let (error, ()) = tokio::join!(performing, during);
+        drop(step);
+
+        assert!(error.starts_with("quiesce timed out"), "{error}");
+        let mut left = Vec::new();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut left)).await;
+        let answered = String::from_utf8_lossy(&left);
+        assert!(
+            closed.is_ok() || (answered.contains("\"before\"") && answered.contains("\"during\"")),
+            "left waiting on a live connection: {answered}"
+        );
+        let child = hosted.lookup(Some("ch_q"), None).unwrap();
+        assert_eq!(child.activity, "idle");
+        assert_eq!(child.residency, "parked");
+        assert!(state.lock().unwrap().hold_idle, "no time to reconnect in");
+        hosted.end_all().await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stop_signal_during_an_upgrade_stops_the_exec() {
         let (home, state) = upgrading_daemon("signal");
