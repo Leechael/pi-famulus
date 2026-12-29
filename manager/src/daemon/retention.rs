@@ -193,7 +193,10 @@ fn run_archive_gc(state: &Shared, retention_ms: u64, limit: usize) {
 /// Delete those of `found` that nothing keeps, a pass for each batch.
 fn remove_conversations(state: &Shared, home: &Path, found: &[PathBuf], retention_ms: u64) {
     let mut removed = Vec::new();
-    for batch in found.chunks(ARCHIVE_BATCH) {
+    for (i, batch) in found.chunks(ARCHIVE_BATCH).enumerate() {
+        if i > 0 {
+            crate::gc::pause_between_batches();
+        }
         let done = {
             let st = state.lock().unwrap();
             let Some(_pass) = removals_allowed(&st) else {
@@ -381,7 +384,10 @@ fn remove_tasks(state: &Shared, home: &Path, candidates: Vec<ExpiredTask>) {
     if removed.is_empty() {
         return;
     }
-    for batch in removed.chunks(TASK_FORGET_BATCH) {
+    for (i, batch) in removed.chunks(TASK_FORGET_BATCH).enumerate() {
+        if i > 0 {
+            crate::gc::pause_between_batches();
+        }
         let mut st = state.lock().unwrap();
         for id in batch {
             st.registry.tasks.remove(id);
@@ -397,6 +403,9 @@ fn remove_tasks(state: &Shared, home: &Path, candidates: Vec<ExpiredTask>) {
     );
 }
 
+/// Old prompts looked at between two pauses: each takes the locks by itself.
+const ORPHAN_PROMPT_BATCH: usize = 64;
+
 /// Drop the control records past `retention_ms` or over the caps. With no
 /// retention, only the caps: as a child is parked or exits.
 pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
@@ -406,6 +415,11 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
     };
     let mut removed = Vec::new();
     while let Some(_pass) = pass(state) {
+        // Not without a retention: that call is made on the async runtime, as
+        // one child is parked, and has one batch.
+        if retention_ms.is_some() && !removed.is_empty() {
+            crate::gc::pause_between_batches();
+        }
         let batch = hosted.reclaim_records(retention_ms);
         if batch.is_empty() {
             break;
@@ -415,6 +429,7 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
     // The walk of the prompts is left to the sweeps.
     if retention_ms.is_some() {
         let prompts = std::fs::read_dir(home.join("agents").join("prompts"));
+        let mut looked = 0usize;
         for entry in prompts.into_iter().flatten().flatten() {
             let path = entry.path();
             let id = path.file_stem().and_then(|s| s.to_str());
@@ -423,6 +438,10 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
             };
             if !crate::gc::prompt_is_old(&path) {
                 continue;
+            }
+            looked += 1;
+            if looked.is_multiple_of(ORPHAN_PROMPT_BATCH) {
+                crate::gc::pause_between_batches();
             }
             if let Some(_pass) = pass(state) {
                 hosted.remove_orphan_prompt(id);
@@ -572,7 +591,10 @@ pub(super) fn run_session_gc(
     let mut removed = Vec::new();
     let mut stranded = Vec::new();
     let mut unmoved = Vec::new();
-    for batch in found.chunks(SESSION_COMMIT_BATCH) {
+    for (i, batch) in found.chunks(SESSION_COMMIT_BATCH).enumerate() {
+        if i > 0 {
+            crate::gc::pause_between_batches();
+        }
         let mut st = state.lock().unwrap();
         removed.extend(commit_session_removals(
             &mut st,
@@ -1097,6 +1119,30 @@ mod tests {
         assert_eq!(fx.sessions(), ["s"]);
         assert!(fx.dir("s").join("tasks/sh_1.output").exists());
         assert!(fx.dir("s").join("agents/ch_2.json").exists());
+    }
+
+    /// The mutex is not fair, so a sweep that takes it again at once would
+    /// keep a waiting request out until its last batch.
+    #[test]
+    fn a_waiting_request_gets_in_between_two_batches_of_a_sweep() {
+        const BATCHES: usize = 16;
+        let fx = Fixture::new("batch-gap");
+        for i in 0..BATCHES * SESSION_COMMIT_BATCH {
+            fx.empty_session(&format!("s{i}"), HOUR);
+        }
+        let state = fx.state.clone();
+        // How many batches were committed when it first got in after one.
+        let waiter = std::thread::spawn(move || loop {
+            let committed = state.lock().unwrap().gc_batches.len();
+            if committed > 0 {
+                return committed;
+            }
+        });
+
+        fx.sweep();
+
+        let committed = waiter.join().unwrap();
+        assert!(committed < BATCHES, "kept out until batch {committed}");
     }
 
     #[test]

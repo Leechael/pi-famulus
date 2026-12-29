@@ -115,6 +115,14 @@ fn config_duration(home: &Path, key: &str, default: u64) -> Result<u64, String> 
     }
 }
 
+/// Call between two batches of a sweep, with no lock held. A mutex is not
+/// fair: a loop that takes it again at once keeps a waiting request out until
+/// its last batch. A sleep and not a yield, as the woken waiter has to be
+/// running before the lock is taken again. For blocking threads only.
+pub(crate) fn pause_between_batches() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
 /// How many ids a sweep names individually in manager.log before falling
 /// back to just a count of the rest. One sweep after a long gap removed
 /// 1,121 tasks, all on one line.
