@@ -27,6 +27,11 @@ const PROTOCOL = 7;
 const HELLO_TIMEOUT_MS = 5000;
 const RECONNECT_HELLO_TIMEOUT_MS = 25_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+// `agent_spawn` and `agent_input` may start a process. The daemon's worst case
+// (manager/src/hosted.rs) is 40s: 10s to end the previous process, 15s
+// (HANDSHAKE_TIMEOUT) for the new one to be ready and 15s for it to answer the
+// input. A shorter timer reports as failed what is then delivered.
+const HOSTED_REQUEST_TIMEOUT_MS = 60_000;
 // One bounded startup budget: keep waiting for a live child, but only
 // respawn when it explicitly reports losing the daemon's lifetime lock.
 const STARTUP_WINDOW_MS = 10_000;
@@ -733,7 +738,7 @@ export class ManagerClient {
       env: input.env,
       conversation: input.conversation,
       ...(input.sessionFile ? { session_file: input.sessionFile } : {}),
-    }, 20_000).catch((error: unknown) => {
+    }, HOSTED_REQUEST_TIMEOUT_MS).catch((error: unknown) => {
       throw explainRefusal(input.childId, error);
     });
   }
@@ -748,7 +753,7 @@ export class ManagerClient {
       source,
       conversation,
       ...(since ? { since } : {}),
-    }, 20_000).catch((error: unknown) => {
+    }, HOSTED_REQUEST_TIMEOUT_MS).catch((error: unknown) => {
       throw explainRefusal(childId, error);
     });
   }

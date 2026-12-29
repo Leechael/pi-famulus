@@ -154,6 +154,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
       case "agent_input": {
         // A text or name that names an error code is refused with it.
         const code = String(msg.type === "agent_input" ? msg.text : msg.name);
+        if (code === "unanswered") return null;
         return code.startsWith("E_")
           ? { v: 1, id: msg.id, ok: false, error: { code, message: "refused" } }
           : { v: 1, id: msg.id, ok: true };
@@ -738,6 +739,29 @@ describe("ManagerClient (integration, fake manager)", () => {
     await expect(client.wait("sh_a1b2c3d4", 0)).resolves.toMatchObject({ done: true });
     expect(fake.received.slice(written).map((message) => message.type)).toEqual(["wait"]);
     expect(fake.received.filter((message) => message.type === "hello")).toHaveLength(1);
+  });
+
+  it("waits out the daemon's longest start before giving up on a spawn or an input", async () => {
+    fake.setProtocol(6);
+    const clock = new ManualClock();
+    client = new ManagerClient({ home, sessionId: "sess-1", managerPath: null, clock });
+    await client.connect();
+    const settled: string[] = [];
+    const spawn = { childId: "ch_00000001", runId: "run_1", argv: ["pi"], cwd: "/", env: {} };
+    for (const pending of [
+      client.agentSpawn({ ...spawn, name: "unanswered", conversation: "fresh" }),
+      client.agentInput("ch_00000001", "prompt", "unanswered", "parent", "required"),
+    ]) void pending.catch((error: Error) => settled.push(error.message));
+    // 40s is the daemon's worst case (manager/src/hosted.rs).
+    clock.advanceBy(45_000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).toEqual([]);
+    clock.advanceBy(15_000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled.sort()).toEqual([
+      "pi-famulus request timed out: agent_input",
+      "pi-famulus request timed out: agent_spawn",
+    ]);
   });
 
   it("fails an agent_input at once when the connection drops and never resends it", async () => {
