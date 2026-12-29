@@ -683,6 +683,8 @@ Asks the daemon to shut down gracefully: every running task and every leftover p
 
 The manager is the parent of every task and there is no crash recovery. Each task runs under a small runner (`pi-famulus __run`) that holds a lifeline to the daemon. If the daemon dies without shutting down (`kill -9`, a panic), every runner sees the lifeline break and takes its process group down: SIGTERM, then SIGKILL after 2s, background children included. The next daemon re-adopts nothing and signals nothing: only records still persisted as `running` are marked `orphaned` with `end_reason: manager-crash`; a command that already exited (even if its guardian runner is still cleaning up leftover children) has a terminal record that stays unchanged.
 
+<!-- deferred: waiting after a daemon crash for an old child process before starting that child again; its wrapper ends it within about 2 seconds | impact: a daemon started inside that window can start the child a second time, two processes on one conversation | trigger: a report of two processes of one child after a crash -->
+
 ## Exit codes
 
 | Code | Meaning |
@@ -706,6 +708,8 @@ A directory is moved into `trash/` and deleted there. One written to while it is
 
 <!-- deferred: returning or deleting a `held-` directory in the trash | impact: one that could not be put back, or whose daemon died between the rename and the last look, stays on disk, and what it held is not seen by its pi until moved back by hand | trigger: a report of such a directory, or of the log line naming one -->
 
+<!-- deferred: a limit for a session directory that owes a completion notice | impact: one whose session is never opened again is kept for good | trigger: a report of such directories piling up -->
+
 ```json
 { "goneSessionRetention": "24h", "emptySessionRetention": "5m" }
 ```
@@ -715,6 +719,10 @@ in `<home>/config.json`; any duration (`30m`, `7d`, `0s` = at the next sweep). A
 ### When the daemon sweeps
 
 The daemon sweeps every 60 seconds, more often when a retention is shorter than that (at most once a second); the first sweep comes within 10 seconds of a start. At start it empties the trash and applies the task and control-record rules at once; session directories and conversation files wait for the first sweep, so that running pi sessions have reconnected. A daemon about to exit for idleness before any sweep has completed runs a bounded one first: at most 256 session directories, 64 conversation files to move and 256 expired conversations. If there is something to remove, it waits for the moment the first sweep is due. A large sweep works in batches and pauses 1 ms between two, so that waiting requests are served.
+
+<!-- deferred: removing directories no longer in memory when more than about 512 sessions disconnect during one scan of the session directories | impact: that sweep removes none of them; measured, sweeps work at 100 registrations a second and stall at 1,000 a second until the rate falls | trigger: a workload that registers hundreds of sessions a second -->
+
+Measured on one Linux machine with a release build (not guarantees): a start over 100,000 old session directories accepts a client after 0.2 seconds and has removed the backlog within about 20 seconds. With many sessions registered and gone, an earlier version's `status` fails from about 18,000 of them; this version answers with about 127 KB at any such count, keeping at most 512 disconnected sessions in memory.
 
 <!-- deferred: not counting a sweep as done when the gate closes between its session scan and its commit | impact: after a failed upgrade the daemon skips the bounded sweep before its idle exit; the periodic sweeps still run | trigger: a report of directories left after an idle exit that followed a failed upgrade -->
 
