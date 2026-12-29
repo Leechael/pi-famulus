@@ -1868,6 +1868,63 @@ mod tests {
         step_until("the idle exit", |st| st.shutdown).await;
     }
 
+    /// What is expired is made only after the sweep of a start, so that only
+    /// the periodic one can remove it. The claim is looked at on a tick with
+    /// nothing in the archive to remove: a removal there drops such a claim too.
+    #[tokio::test]
+    async fn the_periodic_tick_runs_every_cleanup() {
+        let fx = Fixture::new("tick");
+        let clock = crate::clock::Clock::manual_for_test();
+        fx.state.lock().unwrap().clock = clock.clone();
+        let manual = clock.manual().unwrap();
+        // One with time left: a timer that has fired is listed until its
+        // sleeper has run.
+        let waiting_for_a_tick = || async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let armed = || {
+                let pending = manual.status().pending;
+                pending.iter().any(|t| t.label == "gc" && t.due_in_ms > 0)
+            };
+            while !armed() {
+                assert!(std::time::Instant::now() < deadline, "no tick armed");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        spawn_sweeps(&fx.state);
+        waiting_for_a_tick().await;
+
+        let archive = fx.home.join("agents/sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        let fresh = "2026-01-01_ch_eeeeeeee.jsonl";
+        std::fs::write(archive.join(fresh), "x").unwrap();
+        record(&fx.home, "ch_00000001", "p", 25 * HOUR);
+        record(&fx.home, "ch_00000002", "p", HOUR);
+        // Claims are kept as resolved paths; the temporary directory may be reached through a link.
+        let home = std::fs::canonicalize(&fx.home).unwrap();
+        let here = home.join("here.jsonl");
+        std::fs::write(&here, "x").unwrap();
+        let claims = serde_json::to_vec(&[home.join("gone.jsonl"), here.clone()]).unwrap();
+        std::fs::write(fx.home.join("claimed-sessions.json"), claims).unwrap();
+        // The records and claims as the daemon holds them.
+        let (notices, _rx) = tokio::sync::mpsc::unbounded_channel();
+        fx.state.lock().unwrap().hosted = crate::hosted::Hosted::new(fx.home.clone(), notices);
+
+        manual.advance(crate::gc::FIRST_SWEEP_MAX_MS);
+        waiting_for_a_tick().await;
+
+        assert_eq!(fx.records(), ["ch_00000002"]);
+        let claimed = std::fs::read(fx.home.join("claimed-sessions.json")).unwrap();
+        let claimed: Vec<PathBuf> = serde_json::from_slice(&claimed).unwrap();
+        assert_eq!(claimed, [here]);
+
+        std::fs::write(archive.join(EXPIRED), "x").unwrap();
+        set_age(&archive.join(EXPIRED), 61 * 24 * HOUR);
+        manual.advance(crate::gc::interval_ms(24 * HOUR));
+        waiting_for_a_tick().await;
+
+        assert_eq!(names(&archive), [fresh]);
+    }
+
     const OLD: &str = "2026-01-01_ch_00000000.jsonl";
     const EXPIRED: &str = "2026-01-01_ch_ffffffff.jsonl";
 
