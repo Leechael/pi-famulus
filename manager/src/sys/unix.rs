@@ -636,10 +636,26 @@ pub fn waitpid_nohang(pid: u32) -> io::Result<Option<std::process::ExitStatus>> 
     }
 }
 
-/// `kill(pid, sig)`; `ESRCH` (already gone) is success.
+/// `pid` as `kill` takes it, for a signal to one process or one group. 0
+/// would address the caller's own group and 1 is init, or, for a group, every
+/// process there is; a number that does not fit would turn negative. None of
+/// them names a task: it is the caller's mistake, refused without a system
+/// call. An error, not "already gone", so that a caller that looks sees it.
+fn signalable(pid: u32) -> io::Result<libc::pid_t> {
+    match libc::pid_t::try_from(pid) {
+        Ok(pid) if pid > 1 => Ok(pid),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal pid {pid}"),
+        )),
+    }
+}
+
+/// `kill(pid, sig)`; `ESRCH` (already gone) is success. Refuses 0 and 1.
 pub fn kill_pid(pid: u32, sig: i32) -> io::Result<()> {
+    let pid = signalable(pid)?;
     // SAFETY: plain integers; a positive pid addresses one process.
-    let rc = unsafe { libc::kill(pid as i32, sig) };
+    let rc = unsafe { libc::kill(pid, sig) };
     if rc == 0 {
         return Ok(());
     }
@@ -682,13 +698,14 @@ fn fd_scan_limit() -> i32 {
 }
 
 /// Signal the process group led by `pid` (session leader ⇒ `pgid == pid`).
-/// `ESRCH` (already dead) is treated as success.
+/// `ESRCH` (already dead) is treated as success. Refuses 0 and 1.
 ///
 /// # Safety boundary
 /// `kill` with a negative pid is a single libc call; no fd ownership.
 pub fn signal_group(pid: u32, sig: i32) -> io::Result<()> {
+    let pid = signalable(pid)?;
     // SAFETY: `pid`/`sig` are plain integers; negative pid means process group.
-    let rc = unsafe { libc::kill(-(pid as i32), sig) };
+    let rc = unsafe { libc::kill(-pid, sig) };
     if rc == 0 {
         return Ok(());
     }
@@ -862,6 +879,22 @@ mod tests {
                 return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    /// Sent as signal 0, which delivers nothing: without the refusal these
+    /// calls only look, and the test fails instead of taking the run, or
+    /// every process of the user, with it.
+    #[test]
+    fn group_0_and_pid_1_are_never_signalled() {
+        for pid in [0, 1, u32::MAX] {
+            for (what, sent) in [
+                ("group", signal_group(pid, 0)),
+                ("process", kill_pid(pid, 0)),
+            ] {
+                let refused = sent.expect_err(&format!("{what} {pid} was signalled"));
+                assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{what} {pid}");
+            }
         }
     }
 
