@@ -4,6 +4,10 @@
 
 Run subagents in parallel (tasks) or sequentially (chain with {previous}/{outputs.<label>} interpolation). By default the call waits up to a foreground budget (default 45s); longer runs continue in the background. <!--seg:tooldesc.subagent-wakes-->Each child that finishes while others are still running wakes you with <pi-famulus-wake kind="subagent-handover"> (its prompt and result). The whole run wakes you with <pi-famulus-wake kind="subagent-done">. Never poll or sleep to wait. <!--/seg--><!--seg:tooldesc.subagent-overrun-->A subagent still running past its timeout_ms is not stopped; it wakes you with <pi-famulus-wake kind="subagent-overrun"> so you can extend, steer, or interrupt it. <!--/seg-->Use action=list/get/status/interrupt/resume/steer/extend to manage existing runs.
 
+# description: blocking
+
+Run subagents in parallel (tasks) or sequentially (chain with {previous}/{outputs.<label>} interpolation). The call returns only when every subagent has finished. Use action=list/get/status/interrupt to inspect runs.
+
 # snippet
 
 Fan out subagents in parallel or sequence them in a chain
@@ -14,6 +18,10 @@ Fan out subagents in parallel or sequence them in a chain
 - <!--seg:rules.subagent-no-poll-->Subagent runs that exceed the foreground budget continue in the background; you are notified per finished child and again when the run completes — do not poll.<!--/seg-->
 - <!--seg:rules.subagent-failed-child-->A failed subagent does not fail the whole run; inspect per-subagent sections in the result.<!--/seg-->
 - <!--seg:rules.subagent-wakes-not-user--><pi-famulus-wake> is a system wake, not a user reply. kind=subagent-handover is one child; kind=subagent-done is the whole run.<!--/seg-->
+
+# rules: blocking (list)
+
+- A failed subagent does not fail the whole run; inspect per-subagent sections in the result.
 
 # param: tasks
 

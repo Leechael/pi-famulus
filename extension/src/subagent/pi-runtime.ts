@@ -21,7 +21,7 @@ import type {
   ModelRegistry,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { CHILD_BEHAVIOR_GUIDELINES } from "../behavior-guidelines";
+import { CHILD_BEHAVIOR_GUIDELINES, registerBehaviorGuidelines } from "../behavior-guidelines";
 import {
   modelResolutionError,
   resolveModelSpec,
@@ -259,6 +259,8 @@ export async function createChildResources(input: {
   cwd: string;
   agentDir: string;
   projectTrusted: boolean;
+  /** System-prompt section for the child, as a hosted child gets it. */
+  guidelines?: string;
 }) {
   const pi = await importPi();
   const settingsManager = pi.SettingsManager.create(input.cwd, input.agentDir, {
@@ -268,6 +270,7 @@ export async function createChildResources(input: {
   eventBus.on(CHILD_ROLE_CHANNEL, (probe) => {
     if (probe && typeof probe === "object" && "child" in probe) probe.child = true;
   });
+  const { guidelines } = input;
   const resourceLoader = new pi.DefaultResourceLoader({
     cwd: input.cwd,
     agentDir: input.agentDir,
@@ -277,6 +280,9 @@ export async function createChildResources(input: {
       { name: "codemode", factory: pi.createCodemodeExtension(), builtin: true, replaceable: true },
       { name: "tool-search", factory: pi.createToolSearchExtension(), builtin: true, replaceable: true },
       { name: "mcp", factory: pi.createMcpExtension(), builtin: true, replaceable: true },
+      ...(guidelines
+        ? [{ name: "famulus-child-guidelines", factory: (api: ExtensionAPI) => registerBehaviorGuidelines(api, () => guidelines) }]
+        : []),
     ],
   });
   await resourceLoader.reload();
@@ -355,6 +361,7 @@ export function createPiSessionFn(deps: PiRuntimeDeps): CreateSessionFn {
       cwd,
       agentDir,
       projectTrusted: deps.getProjectTrusted?.() ?? false,
+      guidelines: CHILD_BEHAVIOR_GUIDELINES,
     });
     const customTools = deps.customTools?.(req) ?? [];
     const modelRuntime = deps.getModelRuntime?.();

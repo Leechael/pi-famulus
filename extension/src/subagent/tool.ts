@@ -121,6 +121,11 @@ export interface SubagentToolDeps {
   getNotifyCenter: () => Pick<NotifyCenter, "notify"> | null;
   /** Sync-wait budget in ms (config subagent.budgetMs / subagentBudgetMs). */
   budgetMs: () => number;
+  /**
+   * One-shot session: the call returns only when every child has finished (no
+   * budget, no async, no wakes), and no action starts a further turn.
+   */
+  blocking?: () => boolean;
   /** Default per-child hard timeout in ms. */
   defaultTimeoutMs: number;
   /** Injectable task-ramp (tests). */
@@ -442,6 +447,9 @@ export function createSubagentTool(
       depth: 1,
     });
 
+    const blocking = deps.blocking?.() === true;
+    /** A blocking call aborted before a child started must not start it. */
+    const aborted = () => blocking && signal?.aborted === true;
     const handedOver = new Set<string>();
     let backgrounded = false;
     const armBackground = (): void => {
@@ -470,13 +478,16 @@ export function createSubagentTool(
               watchChild(
                 ordinal,
                 registry.startChild(makeRequest(ordinal, resolved[ordinal].prompt), {
-                  shouldStart: () => !ctx.cancelled(),
+                  shouldStart: () => !ctx.cancelled() && !aborted(),
                 }),
               ),
           })
         : runChain(items, {
             startChild: (_step, ordinal, interpolated) =>
-              watchChild(ordinal, registry.startChild(makeRequest(ordinal, interpolated))),
+              watchChild(
+                ordinal,
+                registry.startChild(makeRequest(ordinal, interpolated), { shouldStart: () => !aborted() }),
+              ),
           });
 
     const tracked = completion.then((results) => {
@@ -510,15 +521,7 @@ export function createSubagentTool(
       details: { run_id: run.runId, status: "backgrounded" },
     });
 
-    if (params.async === true) {
-      armBackground();
-      settleSync();
-      return backgroundedText("The run is executing in the background.");
-    }
-
-    const budgetMs = deps.budgetMs();
-    const outcome = await raceBudget(tracked, budgetMs, signal, clock);
-    if (outcome.done) {
+    const finishedResult = (results: ChildResult[]): AgentToolResult<unknown> => {
       deliveredSync = true;
       settleSync();
       const record = registry.get(run.runId);
@@ -527,9 +530,31 @@ export function createSubagentTool(
         : `Run ${run.runId} finished but its record is gone.`;
       return {
         content: [{ type: "text", text }],
-        details: { run_id: run.runId, status: record?.status ?? "completed", results: outcome.value },
+        details: { run_id: run.runId, status: record?.status ?? "completed", results },
       };
+    };
+
+    if (blocking) {
+      const interrupt = () => {
+        for (const childId of childIds) void registry.handle(childId)?.interrupt().catch(() => {});
+      };
+      signal?.addEventListener("abort", interrupt, { once: true });
+      try {
+        return finishedResult(await tracked);
+      } finally {
+        signal?.removeEventListener("abort", interrupt);
+      }
     }
+
+    if (params.async === true) {
+      armBackground();
+      settleSync();
+      return backgroundedText("The run is executing in the background.");
+    }
+
+    const budgetMs = deps.budgetMs();
+    const outcome = await raceBudget(tracked, budgetMs, signal, clock);
+    if (outcome.done) return finishedResult(outcome.value!);
     armBackground();
     settleSync();
     return backgroundedText(
@@ -582,6 +607,14 @@ export function createSubagentTool(
       };
     }
 
+    const blocking = deps.blocking?.() === true;
+    if (blocking && (action === "resume" || action === "steer" || action === "extend")) {
+      return errorText(
+        `action "${action}" is not available in a one-shot (print/json) session: ` +
+          "a subagent call returns only when its subagents have finished. Start a new subagent with the context it needs.",
+      );
+    }
+
     const registry = requireRegistry();
 
     if (action === "list") {
@@ -598,7 +631,7 @@ export function createSubagentTool(
         const head = `${run.runId} [${run.kind}] ${run.status} — ${run.children.length} children (${summary}), created ${ago} ago`;
         const kids = run.children.map((c) => {
           const idle = c.status === "completed" || c.status === "failed" || c.status === "interrupted";
-          const label = idle ? "idle (resumable by name or child_id)" : c.status;
+          const label = !idle ? c.status : blocking ? `idle (${c.status})` : "idle (resumable by name or child_id)";
           return `  ${c.name} (${c.childId}): ${label}`;
         });
         return [head, ...kids];
@@ -640,7 +673,7 @@ export function createSubagentTool(
       const lines = record.children.map((child) => {
         const elapsed = formatDurationMs((child.endedAt ?? now) - child.startedAt);
         const idle = child.status === "completed" || child.status === "failed" || child.status === "interrupted";
-        const shown = idle ? `${child.status}, idle (resumable by name or child_id)` : child.status;
+        const shown = idle && !blocking ? `${child.status}, idle (resumable by name or child_id)` : child.status;
         let line = `${child.name} (${child.childId}): ${shown}, ${elapsed} elapsed`;
         if (child.model) line += `, model ${child.model}`;
         if (child.status === "running" || child.status === "pending") {

@@ -9,6 +9,7 @@ import { registerBehaviorGuidelines } from "./behavior-guidelines";
 import { registerCodemodeAdapter } from "./codemode-adapter";
 import {
   detectCanContinue,
+  isOneShotMode,
   POLICY_ENTRY_TYPE,
   resolveEffectiveWorkMode,
   resolveSessionPolicy,
@@ -62,7 +63,7 @@ import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operat
 import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "./work-index";
 import { fileURLToPath } from "node:url";
 import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
-import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
+import { createPiSessionFn, isFamulusChildSession, modelCandidates, type PiRuntimeDeps } from "./subagent/pi-runtime";
 import { createHostedSessionFn } from "./subagent/hosted-session";
 import { HerdrStatusReporter } from "./herdr-status";
 import { Osc7501StatusReporter } from "./osc7501-status";
@@ -71,6 +72,7 @@ import { openAttachView, registerAttachCommand } from "./tui/attach-command";
 import { SubagentRegistry } from "./subagent/registry";
 import { InProcessRunner } from "./subagent/runner";
 import { createSubagentTool } from "./subagent/tool";
+import { PROMPTS } from "./prompts.generated";
 import { createTaskListTool, createTaskOutputTool, createTaskStopTool } from "./task-tools";
 import { createPiBinding, parkRuntime, takeParkedRuntime } from "./reload-handoff";
 import { registerFamulusCommand } from "./tui/famulus-command";
@@ -183,6 +185,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     configWorkMode: config.workMode,
   });
   let ctx: ExtensionContext | null = null;
+  /** Set per session from pi's mode: no daemon, nothing on disk, no wakes. */
+  let oneShot = false;
   const getShellPath = () => {
     try {
       return pi.getSettings?.().shellPath;
@@ -565,6 +569,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
    * the model would wait forever.
    */
   const syncWithManager = async (): Promise<void> => {
+    // Without a daemon this would adopt an earlier process's tasks from disk.
+    if (oneShot) return;
     const c = client;
     const center = notifyCenter;
     let tasks: TaskRecord[];
@@ -646,7 +652,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     },
   });
   const eventLog = createExtensionEventLog(home, () => ctx?.sessionManager.getSessionId() ?? "", clock);
-  const logEvent = (type: string, fields?: Record<string, unknown>) => eventLog.write(type, fields);
+  const logEvent = (type: string, fields?: Record<string, unknown>) => {
+    // The log lives in the session directory, which a one-shot session does not have.
+    if (!oneShot) eventLog.write(type, fields);
+  };
   const recordSessionWarn = (
     code: WarnCode,
     error: unknown,
@@ -818,11 +827,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const meta = describeBashTool(deps);
     bashTool.description = meta.description;
     bashTool.promptSnippet = meta.promptSnippet;
+    // A one-shot session also has no tasks to inspect and nobody to message.
+    const hidden = oneShot
+      ? ["task_start", "monitor", "task_list", "task_output", "task_stop", "agent_message", "SendMessage", "ListSessions"]
+      : ["task_start", "monitor"];
+    if (oneShot) {
+      subagentTool.description = PROMPTS["tools.subagent.description.blocking"];
+      subagentTool.promptGuidelines = [...PROMPTS["tools.subagent.rules.blocking"]];
+    }
     if (!policy.hostCanWake) {
       try {
         const active = pi.getActiveTools?.();
         if (Array.isArray(active)) {
-          const filtered = active.filter((name) => name !== "task_start" && name !== "monitor");
+          const filtered = active.filter((name) => !hidden.includes(name));
           if (filtered.length !== active.length) {
             pi.setActiveTools?.(filtered);
           }
@@ -933,95 +950,96 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     logEvent,
   });
   registerReplyCommand(pi, comms);
-  pi.registerTool(
-    createSubagentTool({
-      getRegistry: () => subagentRegistry,
-      getNotifyCenter: () => notifyCenter,
-      onTerminalWake: (run) => {
-        const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? "";
-        for (const child of run.children) {
-          const rec = findAgentChildRecord(home, child.childId);
-          if (!rec || (sid && rec.session_id !== sid)) continue;
-          writeAgentChildRecord(home, { ...rec, wake_due: true });
+  const subagentTool = createSubagentTool({
+    blocking: () => oneShot,
+    getRegistry: () => subagentRegistry,
+    getNotifyCenter: () => notifyCenter,
+    onTerminalWake: (run) => {
+      const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? "";
+      for (const child of run.children) {
+        const rec = findAgentChildRecord(home, child.childId);
+        if (!rec || (sid && rec.session_id !== sid)) continue;
+        writeAgentChildRecord(home, { ...rec, wake_due: true });
+      }
+    },
+    onWakeUndelivered: (info) => {
+      const rec = recordSessionWarn(WARN_CODE.WAKE_UNDELIVERED, info.error, {
+        run_id: info.runId,
+        attempts: info.attempts,
+      });
+      const run = subagentRegistry?.get(info.runId);
+      for (const child of run?.children ?? []) {
+        workIndex.patch(child.childId, { reconcileError: rec.message, reconcileCode: rec.code });
+        const existing = findAgentChildRecord(home, child.childId);
+        if (existing) {
+          writeAgentChildRecord(home, {
+            ...existing,
+            wake_due: true,
+            reconcile_error: rec.message,
+            reconcile_code: rec.code,
+          });
         }
-      },
-      onWakeUndelivered: (info) => {
-        const rec = recordSessionWarn(WARN_CODE.WAKE_UNDELIVERED, info.error, {
-          run_id: info.runId,
-          attempts: info.attempts,
-        });
-        const run = subagentRegistry?.get(info.runId);
-        for (const child of run?.children ?? []) {
-          workIndex.patch(child.childId, { reconcileError: rec.message, reconcileCode: rec.code });
-          const existing = findAgentChildRecord(home, child.childId);
-          if (existing) {
-            writeAgentChildRecord(home, {
-              ...existing,
-              wake_due: true,
-              reconcile_error: rec.message,
-              reconcile_code: rec.code,
-            });
-          }
-        }
-      },
-      getIndex: () => workIndex,
-      budgetMs: () => subagentConfig.budgetMs,
-      defaultTimeoutMs: subagentConfig.timeoutMs,
-      clock,
-      registerResumeWatch: (watch) => {
-        watchResume = watch;
-      },
-      resolveAgent: (name) => {
-        const loader = agentLoader;
-        if (!loader) return resolveAgentDef([], name); // builtins-only fallback
-        return resolveAgentDef(loader.reload().definitions, name);
-      },
-      recoverChild: async (childId) => {
-        const registry = subagentRegistry;
-        if (!registry) return undefined;
-        const rec = findAgentChildRecord(home, childId);
-        if (!rec) return undefined;
-        if (registry.handle(rec.child_id)) {
-          return registry.get(rec.run_id);
-        }
-        const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
-          ? rec.work_kind as AgentWorkKind
-          : undefined;
-        const loader = agentLoader;
-        const agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
-        registry.adoptExisting({
-          runId: rec.run_id,
-          childId: rec.child_id,
-          name: rec.name,
-          agent: rec.agent,
-          workKind,
-          startedAt: rec.started_at,
-          prompt: rec.prompt_head,
-        });
-        await registry.attachChild({
-          childId: rec.child_id,
-          runId: rec.run_id,
-          name: rec.name,
-          prompt: rec.prompt_head ?? "",
-          agent,
-          timeoutMs: subagentConfig.timeoutMs,
-          depth: 1,
-          ...(workKind ? { workKind } : {}),
-        });
+      }
+    },
+    getIndex: () => workIndex,
+    budgetMs: () => subagentConfig.budgetMs,
+    defaultTimeoutMs: subagentConfig.timeoutMs,
+    clock,
+    registerResumeWatch: (watch) => {
+      watchResume = watch;
+    },
+    resolveAgent: (name) => {
+      const loader = agentLoader;
+      if (!loader) return resolveAgentDef([], name); // builtins-only fallback
+      return resolveAgentDef(loader.reload().definitions, name);
+    },
+    recoverChild: async (childId) => {
+      const registry = subagentRegistry;
+      // A recorded child is a hosted one; only the daemon can run it again.
+      if (!registry || oneShot) return undefined;
+      const rec = findAgentChildRecord(home, childId);
+      if (!rec) return undefined;
+      if (registry.handle(rec.child_id)) {
         return registry.get(rec.run_id);
-      },
-      listModels: () => {
-        const current = ctx?.model;
-        return modelCandidates({
-          getModelRegistry: () => ctx?.modelRegistry ?? null,
-          getScopedModels: () => ctx?.scopedModels ?? [],
-        }).map((c) => ({
-          ...c,
-          current: current !== undefined && c.provider === current.provider && c.id === current.id,
-        }));
-      },
-    }),
-  );
+      }
+      const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
+        ? rec.work_kind as AgentWorkKind
+        : undefined;
+      const loader = agentLoader;
+      const agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
+      registry.adoptExisting({
+        runId: rec.run_id,
+        childId: rec.child_id,
+        name: rec.name,
+        agent: rec.agent,
+        workKind,
+        startedAt: rec.started_at,
+        prompt: rec.prompt_head,
+      });
+      await registry.attachChild({
+        childId: rec.child_id,
+        runId: rec.run_id,
+        name: rec.name,
+        prompt: rec.prompt_head ?? "",
+        agent,
+        timeoutMs: subagentConfig.timeoutMs,
+        depth: 1,
+        ...(workKind ? { workKind } : {}),
+      });
+      return registry.get(rec.run_id);
+    },
+    listModels: () => {
+      const current = ctx?.model;
+      return modelCandidates({
+        getModelRegistry: () => ctx?.modelRegistry ?? null,
+        getScopedModels: () => ctx?.scopedModels ?? [],
+      }).map((c) => ({
+        ...c,
+        current: current !== undefined && c.provider === current.provider && c.id === current.id,
+      }));
+    },
+  });
+  pi.registerTool(subagentTool);
   // M4: parent-side agent_message tool (child-side variant is injected into
   // each child session via customTools, see below).
   pi.registerTool(createAgentMessageTool(comms, { kind: "parent" }, commsHost, clock));
@@ -1276,12 +1294,18 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     }
     await retiring;
     ctx = startCtx;
+    oneShot = isOneShotMode(startCtx.mode);
     activeWorkMode = resolveEffectiveWorkMode({
       home,
       configWorkMode: config.workMode,
       branch: startCtx.sessionManager.getBranch?.(),
     });
     syncPolicyTools();
+    // Load time only had argv to go on, and pi copied the descriptions then.
+    if (oneShot) {
+      pi.registerTool(bashTool);
+      pi.registerTool(subagentTool);
+    }
     // Persist effective work_mode on the session branch so continuation, wake
     // resume, compaction, and crash recovery keep the exact same preference.
     try {
@@ -1294,7 +1318,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     binding.ready();
     attachHerdrStatus(startCtx.mode);
     notifyCenter?.dispose();
-    notifyCenter = new NotifyCenter({
+    // One-shot: the blocking tool result is the only delivery, so no wakes.
+    notifyCenter = oneShot ? null : new NotifyCenter({
       sendMessage: (msg, opts) => pi.sendMessage(msg, opts),
       isIdle: () => ctx?.isIdle() ?? true,
       clock,
@@ -1318,6 +1343,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       managerPath,
       cwd: startCtx.cwd,
       sessionFile: startCtx.sessionManager.getSessionFile?.(),
+      disabled: oneShot,
       clock,
       log: () => {}, // keep quiet; degradation is surfaced via tools
     });
@@ -1546,7 +1572,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         "warning",
       );
     }
-    const createSession = createHostedSessionFn({
+    const piRuntime: PiRuntimeDeps = {
       getModelRegistry: () => ctx?.modelRegistry ?? null,
       getModelRuntime: () => {
         const registry = ctx?.modelRegistry as { runtime?: unknown } | null | undefined;
@@ -1557,11 +1583,17 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       getScopedModels: () => ctx?.scopedModels ?? [],
       getCwd: () => ctx?.cwd ?? process.cwd(),
       getProjectTrusted: () => ctx?.isProjectTrusted() ?? false,
-      getClient: () => client,
-      getHome: () => home,
-      extensionEntry: fileURLToPath(import.meta.url),
-      piCommand: subagentConfig.piCommand,
-    });
+    };
+    // One-shot children run inside this process, in memory only.
+    const createSession = oneShot
+      ? createPiSessionFn(piRuntime)
+      : createHostedSessionFn({
+          ...piRuntime,
+          getClient: () => client,
+          getHome: () => home,
+          extensionEntry: fileURLToPath(import.meta.url),
+          piCommand: subagentConfig.piCommand,
+        });
     // The registry outlives startCtx across a /reload, which leaves startCtx
     // stale; its closures keep plain values instead.
     const sessionId = startCtx.sessionManager.getSessionId();
@@ -1569,7 +1601,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const transcripts = new TranscriptWriter(home, clock);
     const syncTranscript = (childId: string): string | undefined => {
       const handle = registry.handle(childId);
-      if (!handle) return undefined;
+      if (!handle || oneShot) return undefined;
       return transcripts.sync(sessionId, childId, handle.conversation());
     };
     const runner = new InProcessRunner({
@@ -1731,7 +1763,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           rec.transcript = transcript;
           rec.tool_calls = transcripts.toolCallCount(c.childId);
         }
-        writeAgentChildRecord(home, rec);
+        if (!oneShot) writeAgentChildRecord(home, rec);
         workIndex.upsert({
           id: c.childId,
           kind: "agent",
@@ -1780,7 +1812,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     // first prompt. The cache install, if one is running, finishes first so a
     // missing optional package is not reported before it can be restored.
     // Tools call ensureAvailable() lazily before use.
-    if (client !== sessionClient) return;
+    if (client !== sessionClient || oneShot) return;
     const c = sessionClient;
     void nativeRestore
       .then((path) => {
@@ -1861,6 +1893,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         enabled,
         getClient: () => client,
         getPeerApproval: () => loadConfig(home).peerApproval === true,
+        isOneShot: () => oneShot,
         getSessionPolicy: () => {
           const p = getPolicy();
           return { workMode: p.workMode, backgroundCapable: p.hostCanWake };
@@ -1895,7 +1928,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       });
       return;
     }
-    if (shouldDetachOnShutdown(loadConfig(home))) {
+    // Detaching leaves work to a daemon; a one-shot process disposes its own.
+    if (!oneShot && shouldDetachOnShutdown(loadConfig(home))) {
       // Hosted supervisor: release this process's socket without aborting
       // children or stopping shells/monitors. The daemon applies disconnect
       // grace; a later process rebinds the same session_id.
@@ -1916,7 +1950,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       if (current) await current.close().catch(() => {});
       return;
     }
-    if (String((ctx as { mode?: string } | null)?.mode) === "print") {
+    if (oneShot) {
       const ids = [
         ...workIndex.list().filter((item) => item.status === "running" || item.status === "pending").map((item) => item.id),
         ...(subagentRegistry?.activeChildren() ?? []).map((child) => child.childId),

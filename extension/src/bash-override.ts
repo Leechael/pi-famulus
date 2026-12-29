@@ -49,6 +49,32 @@ import {
   withAbort,
 } from "./shell-exec";
 
+/** After a timeout or abort kill, how long to still read output. */
+const LOCAL_KILL_GRACE_MS = 500;
+
+/** Kills of the local commands now running. */
+const runningLocal = new Set<() => void>();
+
+/** A command in its own group misses a terminal's Ctrl-C, so pass it on. */
+function onSigint(): void {
+  for (const kill of runningLocal) kill();
+  process.off("SIGINT", onSigint);
+  // With no other listener, die of the signal as we would have without this one.
+  if (process.listenerCount("SIGINT") === 0) process.kill(process.pid, "SIGINT");
+}
+
+/** Listen for SIGINT only while a local command runs; returns the untrack. */
+function trackLocal(kill: () => void): () => void {
+  if (process.platform === "win32") return () => {};
+  // First in line, so the count above still includes one-time listeners.
+  if (runningLocal.size === 0) process.prependListener("SIGINT", onSigint);
+  runningLocal.add(kill);
+  return () => {
+    runningLocal.delete(kill);
+    if (runningLocal.size === 0) process.off("SIGINT", onSigint);
+  };
+}
+
 /** Same limits as the built-in bash tool. */
 const MAX_LINES = SHELL_MAX_LINES;
 const MAX_BYTES = SHELL_MAX_BYTES;
@@ -183,6 +209,7 @@ async function executeLocal(
   signal: AbortSignal | undefined,
   ctx: ExtensionContext,
   clock: Clock,
+  env: Record<string, string>,
   customShellPath?: string,
 ): Promise<AgentToolResult<FamulusBashDetails | undefined>> {
   const timeoutMs = resolveTimeoutMs(params.timeout);
@@ -213,9 +240,11 @@ async function executeLocal(
     (resolve, reject) => {
       const child = spawn(shell.shell, viaStdin ? shell.args : [...shell.args, params.command], {
         cwd: ctx.cwd,
-        env: process.env,
+        env,
         stdio: [viaStdin ? "pipe" : "ignore", "pipe", "pipe"],
         windowsHide: true,
+        // Its own process group, so a timeout or abort reaches what it started.
+        detached: process.platform !== "win32",
       });
       if (viaStdin) {
         // Swallow EPIPE if the shell exits before consuming stdin (pi's runner does the same).
@@ -226,24 +255,35 @@ async function executeLocal(
       let timedOut = false;
       let aborted = false;
       let timer: ClockTimer | null = null;
+      let graceTimer: ClockTimer | null = null;
       const finish = (exitCode: number | null, killSignal: string | null) => {
         if (settled) return;
         settled = true;
         if (timer !== null) clock.clearTimeout(timer);
+        if (graceTimer !== null) clock.clearTimeout(graceTimer);
+        untrack();
         signal?.removeEventListener("abort", onAbort);
         resolve({ exitCode, signal: killSignal, timedOut, aborted });
       };
       const kill = () => {
         try {
-          child.kill("SIGTERM");
+          if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
         } catch {
           // already dead
         }
+        // A descendant that left the group can hold the pipes open for good.
+        graceTimer ??= clock.setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode, child.signalCode);
+        }, LOCAL_KILL_GRACE_MS);
       };
       const onAbort = () => {
         aborted = true;
         kill();
       };
+      const untrack = trackLocal(kill);
       timer =
         timeoutMs !== null
           ? clock.setTimeout(() => {
@@ -253,8 +293,10 @@ async function executeLocal(
           : null;
       if (timer !== null) clock.unref?.(timer);
       signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
       collector.attach(child.stdout, child.stderr);
       child.on("error", (err) => {
+        untrack();
         if (timer !== null) clock.clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         if (!settled) {
@@ -504,7 +546,7 @@ export function createBashOverride(
       const managed = client !== null && (await client.ensureAvailable());
       if (!managed || client === null) {
         // Degraded mode: run locally like the built-in bash tool.
-        return executeLocal(input, signal, ctx, deps.clock ?? realClock, shellPath);
+        return executeLocal(input, signal, ctx, deps.clock ?? realClock, fullEnv(ctx, deps), shellPath);
       }
 
       const clock = deps.clock ?? realClock;
@@ -529,7 +571,7 @@ export function createBashOverride(
           );
         }
         // Manager request failed mid-session; degrade to local execution.
-        return executeLocal(input, signal, ctx, clock, shellPath);
+        return executeLocal(input, signal, ctx, clock, fullEnv(ctx, deps), shellPath);
       }
       const startQueued = start.queued === true || start.pid === 0;
       deps.trackTask(start.task_id, { kind: "shell", command: input.command, cwd: ctx.cwd, queued: startQueued, nice: start.nice });

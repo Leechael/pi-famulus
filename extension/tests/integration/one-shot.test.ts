@@ -1,0 +1,288 @@
+/**
+ * One-shot pi (`print` / `json`) does not use the daemon (scale design §5, S1).
+ * A real pi session with an offline provider runs this extension and its real
+ * ManagerClient, next to a daemon stand-in that counts what reaches it.
+ */
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire, findPackageJSON } from "node:module";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type ProviderConfig,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CHILD_BEHAVIOR_GUIDELINES } from "../../src/behavior-guidelines";
+import { famulusPaths } from "../../src/config";
+import famulus from "../../src/index";
+
+type RequestContext = Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1];
+type Assistant = Extract<RequestContext["messages"][number], { role: "assistant" }>;
+type ToolCall = Extract<Assistant["content"][number], { type: "toolCall" }>;
+interface FauxExports {
+  fauxProvider(): {
+    provider: Parameters<ModelRuntime["registerNativeProvider"]>[0];
+    getModel(): NonNullable<ReturnType<ModelRuntime["getModel"]>>;
+    setResponses(responses: Array<(context: RequestContext) => Assistant>): void;
+  };
+  fauxAssistantMessage(content: string | ToolCall, options?: { stopReason: "toolUse" }): Assistant;
+  fauxToolCall(name: string, args: Record<string, unknown>): ToolCall;
+  getCurrentTools(messages: RequestContext["messages"]): Array<{ name: string; description: string }>;
+  getCurrentSystemMessage(messages: RequestContext["messages"]): Extract<RequestContext["messages"][number], { role: "system" }>;
+  getSystemMessageText(message: Extract<RequestContext["messages"][number], { role: "system" }>): string;
+}
+const sdkPackage = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url)!;
+const sdkUrl = pathToFileURL(join(dirname(sdkPackage), "dist/index.js")).href;
+const aiPackage = findPackageJSON("@earendil-works/pi-ai", sdkUrl)!;
+const {
+  fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemMessage, getSystemMessageText,
+} = createRequire(sdkUrl)(join(dirname(aiPackage), "dist/index.js")) as FauxExports;
+
+interface FakeDaemon {
+  connections: number;
+  requests: Array<Record<string, unknown>>;
+  close(): Promise<void>;
+}
+
+/** Answers hello; every other request fails, so no caller waits on it. */
+async function listen(socketPath: string): Promise<FakeDaemon> {
+  const sockets = new Set<net.Socket>();
+  const daemon: FakeDaemon = {
+    connections: 0,
+    requests: [],
+    close: () =>
+      new Promise((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
+  };
+  const server = net.createServer((socket) => {
+    daemon.connections++;
+    sockets.add(socket);
+    let buffer = Buffer.alloc(0);
+    socket.on("error", () => {});
+    socket.on("data", (data) => {
+      buffer = Buffer.concat([buffer, data]);
+      while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0)) {
+        const length = buffer.readUInt32BE(0);
+        const request = JSON.parse(buffer.subarray(4, 4 + length).toString("utf8")) as Record<string, unknown>;
+        buffer = buffer.subarray(4 + length);
+        daemon.requests.push(request);
+        const payload = Buffer.from(JSON.stringify(
+          request.type === "hello"
+            ? { id: request.id, ok: true, protocol: 7, version: "fake", pid: process.pid }
+            : { id: request.id, ok: false, error: { code: "E_INTERNAL", message: "fake daemon" } },
+        ));
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(payload.length, 0);
+        socket.write(Buffer.concat([header, payload]));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  return daemon;
+}
+
+let dir: string;
+let home: string;
+let spawned: string;
+
+beforeEach(() => {
+  // Short, so the socket path fits sun_path.
+  dir = mkdtempSync(join(tmpdir(), "pf1-"));
+  home = mkdtempSync(join(tmpdir(), "pf1h-"));
+  // A daemon "binary" that only records that it was started.
+  spawned = join(dir, "spawned");
+  const binary = join(dir, "daemon.sh");
+  writeFileSync(binary, `#!/bin/sh\n: > '${spawned}'\n`);
+  chmodSync(binary, 0o755);
+  process.env.PI_FAMULUS_HOME = home;
+  process.env.PI_FAMULUS_MANAGER_PATH = binary;
+});
+
+afterEach(() => {
+  delete process.env.PI_FAMULUS_HOME;
+  delete process.env.PI_FAMULUS_MANAGER_PATH;
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+});
+
+async function startPi(mode: "tui" | "rpc" | "json" | "print") {
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  const faux = fauxProvider();
+  const modelRuntime = await ModelRuntime.create({
+    authPath: join(dir, "auth.json"),
+    modelsPath: null,
+    modelsStorePath: join(dir, "models-cache.json"),
+    refreshOnCreate: false,
+    allowModelNetwork: false,
+  });
+  modelRuntime.registerNativeProvider(faux.provider);
+  await modelRuntime.setRuntimeApiKey(faux.provider.id, "offline-faux-key");
+  const loader = new DefaultResourceLoader({
+    cwd: dir,
+    agentDir: join(dir, "agent"),
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noThemes: true,
+    noPromptTemplates: true,
+    noContextFiles: true,
+    extensionFactories: [famulus],
+  });
+  await loader.reload();
+  const { session } = await createAgentSession({
+    cwd: dir,
+    agentDir: join(dir, "agent"),
+    model: faux.getModel(),
+    modelRuntime,
+    resourceLoader: loader,
+    sessionManager: SessionManager.inMemory(dir),
+    settingsManager,
+  });
+  const errors: string[] = [];
+  await session.bindExtensions({ mode, onError: (error) => errors.push(error.error) });
+  const stop = async () => {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  };
+  return { session, faux, errors, stop };
+}
+
+const call = (name: string, args: Record<string, unknown>) => () =>
+  fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+const say = (text: string) => () => fauxAssistantMessage(text);
+
+function toolResults(messages: readonly unknown[]) {
+  return (messages as Array<{ role: string; toolName?: string; content: Array<{ text?: string }> }>)
+    .filter((message) => message.role === "toolResult")
+    .map((message) => ({ tool: message.toolName, text: message.content.map((part) => part.text ?? "").join("\n") }));
+}
+
+describe.skipIf(process.platform === "win32")("one-shot pi and the daemon", () => {
+  it.each(["print", "json"] as const)("%s mode sends nothing to a listening daemon (S1)", async (mode) => {
+    const daemon = await listen(famulusPaths(home).socket);
+    const pi = await startPi(mode);
+    const offered: Array<{ name: string; description: string }> = [];
+    let childPrompt = "";
+    try {
+      pi.faux.setResponses([
+        (context) => {
+          offered.push(...getCurrentTools(context.messages));
+          return call("bash", { command: "echo parent-shell" })();
+        },
+        call("task_start", { command: "echo never" }),
+        call("monitor", { command: "echo never", description: "never" }),
+        call("task_list", {}),
+        call("subagent", { async: true, tasks: [{ prompt: "run the child job", name: "kid" }] }),
+        // The child's two requests: it blocks the parent's subagent call.
+        (context) => {
+          childPrompt = getSystemMessageText(getCurrentSystemMessage(context.messages));
+          return call("bash", { command: "echo child-shell" })();
+        },
+        say("child final answer"),
+        say("parent done"),
+      ]);
+      await pi.session.prompt("go");
+      const results = toolResults(pi.session.messages);
+      await pi.stop();
+
+      expect({ connections: daemon.connections, requests: daemon.requests.map((r) => r.type) })
+        .toEqual({ connections: 0, requests: [] });
+      expect(existsSync(spawned)).toBe(false);
+      // Nothing under the home but the stand-in's socket: no session directory, records or logs.
+      expect(readdirSync(home, { recursive: true })).toEqual(["manager.sock"]);
+      expect(pi.errors).toEqual([]);
+      const names = offered.map((tool) => tool.name);
+      expect(names).toEqual(expect.arrayContaining(["bash", "subagent"]));
+      for (const hidden of ["task_start", "monitor", "task_list", "task_output", "task_stop", "agent_message", "SendMessage", "ListSessions"]) {
+        expect(names).not.toContain(hidden);
+      }
+      const described = (name: string) => offered.find((tool) => tool.name === name)!.description;
+      expect(described("bash")).not.toContain("continues in the background");
+      expect(described("subagent")).toContain("returns only when every subagent has finished");
+      expect(described("subagent")).not.toContain("pi-famulus-wake");
+      expect(results.map((r) => r.tool)).toEqual(["bash", "task_start", "monitor", "task_list", "subagent"]);
+      expect(results[0].text).toContain("parent-shell");
+      expect(results[1].text).toContain("not found");
+      expect(results[2].text).toContain("not found");
+      expect(results[3].text).toContain("not found");
+      expect(results[4].text).toContain("child final answer");
+      expect(results[4].text).toContain("1/1 subagents completed");
+      expect(childPrompt).toContain(CHILD_BEHAVIOR_GUIDELINES);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  it("gives local bash the session variables a daemon-run command gets", async () => {
+    const pi = await startPi("print");
+    try {
+      const echo = 'echo "$PI_SESSION_ID|$PI_PROVIDER|$PI_MODEL|$PI_REASONING_LEVEL|${PI_SESSION_FILE-unset}"';
+      pi.faux.setResponses([call("bash", { command: echo }), say("done")]);
+      await pi.session.prompt("go");
+      const { provider, id } = pi.faux.getModel();
+      expect(toolResults(pi.session.messages)[0].text.trim()).toBe(
+        // An in-memory session has no file: set, and empty.
+        `${pi.session.sessionManager.getSessionId()}|${provider}|${id}|${pi.session.thinkingLevel}|`,
+      );
+    } finally {
+      await pi.stop();
+    }
+  });
+
+  it("starts no daemon when none is listening", async () => {
+    const pi = await startPi("print");
+    try {
+      pi.faux.setResponses([call("bash", { command: "echo alone" }), say("done")]);
+      await pi.session.prompt("go");
+      expect(toolResults(pi.session.messages)[0].text).toContain("alone");
+    } finally {
+      await pi.stop();
+    }
+    expect(existsSync(spawned)).toBe(false);
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it.each(["tui", "rpc"] as const)("%s mode connects and registers the session", async (mode) => {
+    const daemon = await listen(famulusPaths(home).socket);
+    const pi = await startPi(mode);
+    try {
+      await vi.waitFor(() => expect(daemon.requests.length).toBeGreaterThan(0));
+      expect(daemon.connections).toBe(1);
+      expect(daemon.requests[0]).toMatchObject({
+        type: "hello",
+        role: "parent",
+        session_id: pi.session.sessionManager.getSessionId(),
+      });
+      expect(pi.session.getActiveToolNames()).toEqual(
+        expect.arrayContaining(["task_start", "monitor", "agent_message", "SendMessage", "ListSessions"]),
+      );
+    } finally {
+      await pi.stop();
+      await daemon.close();
+    }
+  });
+
+  it("leaves a hosted child connecting as a child", async () => {
+    const daemon = await listen(famulusPaths(home).socket);
+    process.env.PI_FAMULUS_CHILD_ID = "ch_oneshot";
+    process.env.PI_FAMULUS_CHILD_TOKEN = "test-token";
+    const pi = await startPi("rpc");
+    try {
+      await vi.waitFor(() => expect(daemon.requests.length).toBeGreaterThan(0));
+      expect(daemon.requests[0]).toMatchObject({ type: "hello", role: "child", child_id: "ch_oneshot" });
+    } finally {
+      delete process.env.PI_FAMULUS_CHILD_ID;
+      delete process.env.PI_FAMULUS_CHILD_TOKEN;
+      await pi.stop();
+      await daemon.close();
+    }
+  });
+});
