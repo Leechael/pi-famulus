@@ -32,6 +32,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 /// How long a parked child's process has to exit on its closed stdin.
 const PARK_EXIT_MS: u64 = 30_000;
+/// Most of a child's stderr that is kept.
+const STDERR_KEPT: usize = 4000;
 /// Most control records removed per hold of the agents lock.
 const RECLAIM_BATCH: usize = 64;
 /// Numbers the processes started for children. One counter for all of them,
@@ -1706,8 +1708,12 @@ impl Hosted {
             if agent.process == process {
                 agent.stderr.push_str(line);
                 agent.stderr.push('\n');
-                if agent.stderr.len() > 4000 {
-                    agent.stderr = agent.stderr.split_off(agent.stderr.len() - 4000);
+                if agent.stderr.len() > STDERR_KEPT {
+                    let mut at = agent.stderr.len() - STDERR_KEPT;
+                    while !agent.stderr.is_char_boundary(at) {
+                        at += 1;
+                    }
+                    agent.stderr.drain(..at);
                 }
             }
         }
@@ -2561,6 +2567,22 @@ mod process_tests {
         assert_eq!(agent.residency, "warm");
         assert!(agent.stdin.is_some(), "the new process's stdin was closed");
         assert!(agent.stderr.is_empty());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn stderr_over_the_limit_is_cut_between_characters() {
+        let (home, hosted, mut sent) = warm_child("stderr", 5);
+        // Three bytes each: the last 4000 bytes begin inside one.
+        let line = format!("{}x", "\u{4e2d}".repeat(2000));
+        hosted.push_stderr("ch_a", 5, &line);
+        hosted.push_stderr("ch_a", 5, "after");
+
+        let kept = hosted.inner.lock().unwrap().agents["ch_a"].stderr.clone();
+        assert!(kept.len() <= STDERR_KEPT, "{} bytes", kept.len());
+        assert!(kept.ends_with("\u{4e2d}x\nafter\n"));
+        hosted.rpc_nowait("ch_a", 5, "abort");
+        assert!(sent.try_recv().unwrap().contains("abort"));
         std::fs::remove_dir_all(&home).ok();
     }
 
