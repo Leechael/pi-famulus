@@ -334,9 +334,14 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     //    on.
     let quiesce = async {
         pause(state).await;
-        park_all(state).await;
+        settle(state).await;
     };
-    if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, quiesce).await {
+    let quiet = tokio::time::timeout(QUIESCE_TIMEOUT, quiesce).await;
+    // Whatever became of the wait, and outside its limit: the pause told the
+    // pumps to stop, a resume restarts only the pipes the entries hold, and
+    // giving this up half way would close them.
+    park_all(state).await;
+    if let Err(e) = quiet {
         let msg = format!("quiesce timed out ({e}); resumed");
         // The pause dropped requests: only a client whose connection closes
         // sends them again.
@@ -454,8 +459,6 @@ fn fail(state: &Shared, from: &str, to: Option<String>, trigger: &str, error: St
     error
 }
 
-/// Wait for every task's pumps, fanout and exit watch to stop, collecting
-/// the pumps' descriptors back into the entries.
 /// A task being parked: id, its output tee, and the tee's reader tasks.
 type ParkedJob = (
     String,
@@ -464,7 +467,8 @@ type ParkedJob = (
     Option<tokio::task::JoinHandle<()>>,
 );
 
-async fn park_all(state: &Shared) {
+/// Wait for the requests under way and the children's processes to end.
+async fn settle(state: &Shared) {
     // In-flight requests are cancelled at their next await; wait for them.
     let inflight = state.lock().unwrap().inflight.clone();
     while inflight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -476,6 +480,11 @@ async fn park_all(state: &Shared) {
     for child in hosted.end_all().await {
         daemon::stop_child_bash_of(state, &child, None);
     }
+}
+
+/// Wait for every task's pumps, fanout and exit watch to stop, collecting
+/// the pumps' descriptors back into the entries.
+async fn park_all(state: &Shared) {
     let jobs: Vec<ParkedJob> = {
         let mut st = state.lock().unwrap();
         st.registry

@@ -8241,6 +8241,105 @@ for raw in sys.stdin:
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A task that prints after `go` appears more than its pipe holds: it can
+    /// only exit while somebody reads it.
+    #[cfg(unix)]
+    async fn start_a_task_that_waits_for_go(
+        home: &Path,
+        state: &Shared,
+    ) -> (tokio::net::UnixStream, String) {
+        use tokio::io::AsyncReadExt;
+        let listener = crate::ipc::bind(home).await.unwrap();
+        let socket = crate::lifecycle::socket_path(home);
+        let mut client = tokio::net::UnixStream::connect(socket).await.unwrap();
+        tokio::spawn(handle_conn(state.clone(), listener.accept().await.unwrap()));
+        let hello = serde_json::json!({"v": 1, "id": "hello", "type": "hello",
+            "client_kind": "extension", "session_id": "s", "pi_pid": std::process::id()});
+        send_frame(&mut client, hello).await;
+        let length = client.read_u32().await.unwrap();
+        client
+            .read_exact(&mut vec![0; length as usize])
+            .await
+            .unwrap();
+        // It gives up after a while, so that a failing test leaves none behind.
+        let command = "echo before; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep 0.05; \
+             i=$((i+1)); done; echo after; head -c 200000 /dev/zero | tr '\\0' x; echo; echo last";
+        let start = serde_json::json!({"v": 1, "id": "start", "type": "start", "kind": "shell",
+            "command": command, "cwd": home, "env": {"PATH": "/usr/bin:/bin"}});
+        send_frame(&mut client, start).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let printed = {
+                let st = state.lock().unwrap();
+                st.registry.tasks.iter().find_map(|(id, e)| {
+                    (e.output.lock().unwrap().total_size >= 7).then(|| id.clone())
+                })
+            };
+            if let Some(id) = printed {
+                return (client, id);
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing printed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Run an upgrade that times out, then let the task go on: it must finish
+    /// with all it printed.
+    #[cfg(unix)]
+    async fn time_out_an_upgrade_then_finish(home: &Path, state: &Shared, task_id: &str) {
+        ready_upgrade(state);
+        let ready = crate::handover::claim(state).unwrap();
+        let file = some_fd(home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let error = crate::handover::perform(state, fd, fd, ready).await;
+        assert!(error.starts_with("quiesce timed out"), "{error}");
+
+        std::fs::write(home.join("go"), "").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (status, path) = {
+                let st = state.lock().unwrap();
+                let record = &st.registry.tasks[task_id].record;
+                (record.status, record.output_path.clone())
+            };
+            let output = std::fs::read(path).unwrap_or_default();
+            if status == TaskStatus::Completed && output.ends_with(b"\nlast\n") {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{status:?} with {} bytes read",
+                output.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_is_still_read_after_an_upgrade_times_out_at_the_gate() {
+        let (home, state) = upgrading_daemon("gate-read");
+        let (_client, task_id) = start_a_task_that_waits_for_go(&home, &state).await;
+        // A removal under way, which the gate cannot close around.
+        let gate = state.lock().unwrap().gate.clone();
+        let _step = gate.read_owned().await;
+        time_out_an_upgrade_then_finish(&home, &state, &task_id).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_is_still_read_after_an_upgrade_cannot_end_a_child() {
+        let (home, state) = upgrading_daemon("child-read");
+        let (_client, task_id) = start_a_task_that_waits_for_go(&home, &state).await;
+        let hosted = state.lock().unwrap().hosted.clone();
+        hosted.insert_warm_for_test("ch_stuck", "p");
+        // Nothing will report its exit, and there is nothing to signal it by.
+        hosted.set_pid_for_test("ch_stuck", std::process::id());
+        time_out_an_upgrade_then_finish(&home, &state, &task_id).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The new image would know nothing of a process left running.
     #[cfg(unix)]
     #[tokio::test]
