@@ -657,7 +657,7 @@ Runs the manager in the foreground (what auto-spawn uses); `--foreground` also l
 
 ### `upgrade`
 
-Replaces the running daemon, in place, with the binary now installed at its path: same pid, every task keeps running (and later reports its real exit code), clients reconnect by themselves within tens of milliseconds. Requests in flight during the switch that are safe to repeat are resent by the clients; a `start` is never run twice, and an input to a hosted subagent (`agent_input`) is not resent and fails. Hosted subagents do not carry over: a turn in progress is aborted, and the next message continues the conversation.
+Replaces the running daemon, in place, with the binary now installed at its path: same pid, every task keeps running (and later reports its real exit code), clients reconnect by themselves, within tens of milliseconds when no hosted subagent has a process to end. Requests in flight during the switch that are safe to repeat are resent by the clients; a `start` is never run twice, and an input to a hosted subagent (`agent_input`) is not resent and fails. Hosted subagents' processes do not carry over. Before the switch the daemon parks every child that has a process, ends the process group of one still there after 2 seconds, and stops that child's shells, background ones included; if a process cannot be ended, the upgrade is abandoned. A child whose start the pause interrupted is parked. A turn in progress is aborted, and the next message continues the conversation. This holds for upgrades made by this version and later: the first upgrade from an earlier version runs the earlier version's code, which closes the children's stdin at the switch and leaves them to exit on their own.
 
 ```text
 upgraded in place: 0.1.0 -> 0.1.1 (pid 4321, generation 1, 3 running task(s) kept)
@@ -665,12 +665,14 @@ upgraded in place: 0.1.0 -> 0.1.1 (pid 4321, generation 1, 3 running task(s) kep
 
 - The daemon execs the file at **its own path** (`binary:` in `status`), not the CLI you run. Running `upgrade` from another file (say a fresh `target/release`) prints a note saying so; install the build to that path first.
 - The new binary is checked first (`__handover-check`). A missing, broken or incompatible binary stops the upgrade before anything is touched: `upgrade not done, still running 0.1.0: …` (exit 1).
-- If the switch itself cannot finish (quiesce over 5s, exec failure), the daemon keeps running the old binary and says why.
+- If the switch itself cannot finish (quiesce over 5s, a child's process that cannot be ended, exec failure), the daemon keeps running the old binary and says why. It closes the connections first, so clients reconnect and resend what is safe to repeat.
 - If the new binary cannot restore, it exits and every task is cleaned up, as in a crash (no crash recovery); `upgrade` reports `the manager (pid N) exited during the upgrade`.
-- While requests are paused and for 30 seconds after the switch, the daemon does not exit for idleness, and its sweeps remove and move nothing, the move of old conversation files, the cleanup of the archive and the pruning of claims included. The same 30 seconds follow a switch that failed after the connections were closed. Log rotation is not held. A removal under way when the switch starts is waited for; if that takes longer than the quiesce limit, the upgrade is abandoned and the daemon keeps serving.
+- While requests are paused and for 30 seconds after the switch, the daemon does not exit for idleness, and its sweeps remove and move nothing, the move of old conversation files, the cleanup of the archive and the pruning of claims included. The same 30 seconds follow an attempt that was abandoned or failed after requests were paused. Log rotation is not held. A removal under way when the switch starts is waited for; if that takes longer than the quiesce limit, the upgrade is abandoned as above and the daemon keeps serving.
 - An upgrade and a shutdown exclude each other: a shutdown decided before the switch abandons the upgrade (`abandoned: the manager is shutting down`), and a `SIGTERM` or `SIGINT` during the switch stops it and shuts the daemon down.
 - With no daemon running: `pi-famulus is not running; the next client starts the installed binary` (exit 0).
 - The daemon does the same by itself when the file at its path changes and settles (checked every 2s). `status` then shows `upgrades: 2 (last: 0.1.0 -> 0.1.1, binary-changed, 3m ago)`, or `upgrades: 1 (last attempt failed 2m ago, cli: …)`; nothing while there has been no upgrade. `status --json` has `generation` and `last_upgrade` (`trigger: "cli"` or `"binary-changed"`).
+
+**What an upgrade does not carry over.** A task that ends while requests are paused keeps its exit code and output, but the daemon sends no completion event for it; an extension finds it ended when it reconnects, and wakes the model for a command it was waiting on. A hosted child in the middle of a turn loses that turn, and the daemon sends the parent session no event saying so; a connected extension looks when it reconnects, and reports the child as interrupted.
 
 ### `shutdown`
 
