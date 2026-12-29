@@ -1003,10 +1003,15 @@ export class ManagerClient {
     }
     // Pass --home explicitly: relying on PI_FAMULUS_HOME env inheritance breaks when
     // this.home came from an explicit override rather than the environment.
+    // A hosted child can be the one that starts the daemon, and what the daemon
+    // starts later must not take itself for that child.
+    const env = { ...process.env };
+    delete env.PI_FAMULUS_CHILD_ID;
+    delete env.PI_FAMULUS_CHILD_TOKEN;
     const child = spawn(this.managerPath, ["--home", this.home, "daemon"], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env,
     });
     const streams = [child.stdout, child.stderr];
     // Each pipe owns its partial UTF-8 bytes; interleaved streams cannot share carry.

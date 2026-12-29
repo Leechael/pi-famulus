@@ -774,6 +774,29 @@ describe("ManagerClient (integration, fake manager)", () => {
       .rejects.toMatchObject({ code: "E_FORBIDDEN", message: "refused" });
   });
 
+  // The stand-in daemon is a shell script.
+  it.skipIf(process.platform === "win32")("starts the daemon without a hosted child's identity", async () => {
+    await fake.close();
+    const seen = join(home, "daemon-env");
+    const daemon = join(home, "daemon.sh");
+    writeFileSync(
+      daemon,
+      `#!/bin/sh\necho "\${PI_FAMULUS_CHILD_ID-unset} \${PI_FAMULUS_CHILD_TOKEN-unset} \${PI_FAMULUS_CHILD_RUN-unset}" > '${seen}'\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PI_FAMULUS_CHILD_ID", "ch_test");
+    vi.stubEnv("PI_FAMULUS_CHILD_TOKEN", "token");
+    vi.stubEnv("PI_FAMULUS_CHILD_RUN", "run_test");
+    const lone = new ManagerClient({ home, sessionId: "sess-env", managerPath: daemon });
+    try {
+      expect(await lone.connect()).toBe(false);
+      expect(readFileSync(seen, "utf8")).toBe("unset unset run_test\n");
+    } finally {
+      vi.unstubAllEnvs();
+      await lone.close();
+    }
+  });
+
   it("marks itself unavailable when the manager is unreachable", async () => {
     await fake.close();
     const lone = new ManagerClient({ home, sessionId: "sess-2", managerPath: null });
