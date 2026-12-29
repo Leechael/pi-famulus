@@ -117,6 +117,8 @@ pub struct SessionEntry {
     pub protocol: Option<u32>,
     pub connected_at: u64,
     pub last_seen: u64,
+    /// `DaemonState::activity_seq` at its latest connect or disconnect.
+    pub activity: u64,
     /// Set by shutdown_session so a later socket close is not a crash.
     pub ended_clean: bool,
 }
@@ -158,6 +160,19 @@ pub struct DaemonState {
     pub idle_timer: Option<tokio::task::JoinHandle<()>>,
     pub shutdown: bool,
     pub shutdown_notify: Arc<Notify>,
+    /// Counts session connects and disconnects: a session sweep spares a
+    /// session active since its scan began.
+    activity_seq: u64,
+    /// The latest `activity` of the sessions pruned from memory.
+    evicted_activity: u64,
+    /// Test hooks of the session sweep: the size of each batch committed, and
+    /// a call around each rename into the trash.
+    #[cfg(test)]
+    gc_batches: Vec<usize>,
+    #[cfg(test)]
+    gc_hook: Option<fn(retention::GcPoint, &Path)>,
+    /// Set once the sweeps are scheduled.
+    sweeper: Option<Arc<retention::Sweeper>>,
     /// Time source for the daemon's own timers (see `clock.rs`).
     pub clock: crate::clock::Clock,
     /// Turned true to park every task's pumps and exit watch between two
@@ -234,6 +249,10 @@ struct IntercomOp {
     req: serde_json::Value,
 }
 
+mod retention;
+
+use retention::{run_record_gc, spawn_sweeps, sweep_before_idle_exit};
+
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
 
@@ -267,6 +286,13 @@ impl DaemonState {
             sessions: HashMap::new(),
             next_conn_id: 1,
             idle_timer: None,
+            activity_seq: 0,
+            evicted_activity: 0,
+            sweeper: None,
+            #[cfg(test)]
+            gc_batches: Vec::new(),
+            #[cfg(test)]
+            gc_hook: None,
             shutdown: false,
             shutdown_notify: Arc::new(Notify::new()),
             clock: crate::clock::Clock::from_env(),
@@ -474,6 +500,7 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
                 protocol: s.protocol,
                 connected_at: s.connected_at,
                 last_seen: s.last_seen,
+                activity: 0,
                 ended_clean: false,
             },
         );
@@ -581,7 +608,7 @@ async fn serve(
     publish_bridge(&state, &intercom, &bridge_error);
 
     // §3.2: forget gone sessions past their retention, now and periodically.
-    spawn_session_gc(&state);
+    spawn_sweeps(&state);
     spawn_load_scheduler(&state);
     let live_cpu_sampler = spawn_live_cpu_sampler(&state);
     // In-place upgrade when the binary on disk changes (Unix only).
@@ -1355,6 +1382,8 @@ fn register_conn(
             }),
         );
         st.hosted.cancel_parent_close(&sid);
+        st.activity_seq += 1;
+        let activity = st.activity_seq;
         st.sessions.insert(
             sid,
             SessionEntry {
@@ -1365,6 +1394,7 @@ fn register_conn(
                 protocol: info.protocol,
                 connected_at,
                 last_seen: now,
+                activity,
                 ended_clean: false,
             },
         );
@@ -1432,6 +1462,8 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                 if s.conn_id == Some(conn_id) {
                     s.conn_id = None; // session now disconnected (§3.2)
                     s.last_seen = now_ms();
+                    st.activity_seq += 1;
+                    s.activity = st.activity_seq;
                     let reason = disconnect_reason(why, s);
                     s.ended_clean = false;
                     crate::events::emit(
@@ -1564,157 +1596,6 @@ fn resume_carried_watches(state: &Shared, conn_id: u64, tx: &OutTx) {
     }
 }
 
-/// §3.2: sweep gone sessions and finished tasks at startup and then every
-/// `gc::interval_ms` of the shorter retention. Retentions are read once per
-/// daemon.
-fn spawn_session_gc(state: &Shared) {
-    let (home, clock) = {
-        let st = state.lock().unwrap();
-        (st.home.clone(), st.clock.clone())
-    };
-    let read = |r: Result<u64, String>, default: u64| match r {
-        Ok(ms) => ms,
-        Err(e) => {
-            lifecycle::log_line(&home, &format!("config: {e}; using the default 24h"));
-            default
-        }
-    };
-    let retention = read(
-        crate::gc::retention_ms(&home),
-        crate::gc::DEFAULT_RETENTION_MS,
-    );
-    let task_retention = read(
-        crate::gc::task_retention_ms(&home),
-        crate::gc::DEFAULT_TASK_RETENTION_MS,
-    );
-    run_session_gc(state, retention);
-    run_task_gc(state, task_retention);
-    let state2 = state.clone();
-    tokio::spawn(async move {
-        let every = Duration::from_millis(crate::gc::interval_ms(retention.min(task_retention)));
-        loop {
-            clock.sleep("gc", every).await;
-            if state2.lock().unwrap().shutdown {
-                break;
-            }
-            run_session_gc(&state2, retention);
-            run_task_gc(&state2, task_retention);
-        }
-    });
-}
-
-/// Delete the files of tasks that ended more than `retention_ms` ago and
-/// forget them, in every session. A task whose group still lingers is kept.
-fn run_task_gc(state: &Shared, retention_ms: u64) {
-    let (home, candidates) = {
-        let st = state.lock().unwrap();
-        let now = now_ms();
-        let candidates: Vec<TaskRecord> = st
-            .registry
-            .tasks
-            .values()
-            .filter(|e| !e.owns_live_group())
-            .filter(|e| {
-                e.record
-                    .ended_at
-                    .is_some_and(|t| now.saturating_sub(t) >= retention_ms)
-            })
-            .map(|e| e.record.clone())
-            .collect();
-        (st.home.clone(), candidates)
-    };
-    if candidates.is_empty() {
-        return;
-    }
-    // Delete files with the state lock released, so an hourly sweep over a
-    // large home does not block every status/ls/output/tail handler for the
-    // whole batch. A task is forgotten only once its files are gone; a
-    // failed remove is retried on the next sweep instead of the record
-    // vanishing while the file it named stays behind, unreachable.
-    let removed: Vec<String> = candidates
-        .into_iter()
-        .filter(|r| {
-            let output = PathBuf::from(&r.output_path);
-            remove_file_if_present(&crate::task::stderr_path_for(&output))
-                && remove_file_if_present(&output)
-                && remove_file_if_present(&registry::task_json_path(
-                    &home,
-                    &r.session_id,
-                    &r.task_id,
-                ))
-        })
-        .map(|r| r.task_id)
-        .collect();
-    if removed.is_empty() {
-        return;
-    }
-    {
-        let mut st = state.lock().unwrap();
-        for id in &removed {
-            st.registry.tasks.remove(id);
-        }
-    }
-    lifecycle::log_line(
-        &home,
-        &format!(
-            "gc: removed {} finished task(s): {}",
-            removed.len(),
-            crate::gc::log_ids(&removed)
-        ),
-    );
-}
-
-/// Remove a file, treating "already gone" as success.
-fn remove_file_if_present(path: &std::path::Path) -> bool {
-    match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
-}
-
-fn run_session_gc(state: &Shared, retention_ms: u64) {
-    let mut st = state.lock().unwrap();
-    prune_sessions(&mut st);
-    // Never sweep a session that is connected or still owns live processes.
-    let mut keep: HashSet<String> = st
-        .sessions
-        .iter()
-        .filter(|(_, s)| s.conn_id.is_some())
-        .map(|(sid, _)| sid.clone())
-        .collect();
-    for e in st.registry.tasks.values() {
-        if e.record.status == TaskStatus::Running || e.owns_live_group() {
-            keep.insert(e.record.session_id.clone());
-        }
-    }
-    let home = st.home.clone();
-    let removed = crate::gc::sweep(&home, &keep, retention_ms);
-    if removed.is_empty() {
-        return;
-    }
-    let gone: HashSet<&String> = removed.iter().collect();
-    st.registry
-        .tasks
-        .retain(|_, e| !gone.contains(&e.record.session_id));
-    st.sessions.retain(|sid, _| !gone.contains(sid));
-    lifecycle::log_line(
-        &home,
-        &format!(
-            "gc: removed {} gone session(s): {}",
-            removed.len(),
-            crate::gc::log_ids(&removed)
-        ),
-    );
-    crate::events::emit(
-        &home,
-        None,
-        "session.gc",
-        None,
-        serde_json::json!({ "removed": removed, "retention_ms": retention_ms }),
-    );
-}
-
 fn release_settled_sibling_permit(st: &mut DaemonState, notice: &crate::hosted::Notice) {
     let _ = (st, notice);
 }
@@ -1745,6 +1626,13 @@ fn start_agent_loops(state: &Shared) {
                         }
                     }
                 };
+                // The caps hold as soon as a child is parked or exits.
+                if matches!(
+                    &notice.event,
+                    EventKind::AgentState { residency, .. } if residency != "warm"
+                ) {
+                    run_record_gc(&state, None);
+                }
                 if matches!(
                     &notice.event,
                     EventKind::AgentState { activity, .. } if activity == "failed"
@@ -1777,35 +1665,43 @@ fn start_agent_loops(state: &Shared) {
     });
 }
 
-/// §3.2: arm the 5s idle timer when the last parent/cli connection went away
-/// and no hosted subagent is still warm.
-pub fn maybe_arm_idle_timer(state: &Shared) {
-    let mut st = state.lock().unwrap();
-    let session_conn = st.conns.values().any(|c| c.role != ConnRole::Child);
-    let warm = st.hosted.warm_count() > 0;
-    if st.shutdown
+/// Whether something keeps the daemon from shutting down for idleness.
+fn idle_exit_blocked(st: &DaemonState) -> bool {
+    st.shutdown
         || st.upgrading
         || st.hold_idle
-        || session_conn
-        || warm
-        || st.idle_timer.is_some()
-    {
+        || st.conns.values().any(|c| c.role != ConnRole::Child)
+        || st.hosted.warm_count() > 0
+}
+
+/// §3.2: arm the 5s idle timer when the last parent/cli connection went away
+/// and no hosted subagent is still warm.
+///
+/// The timer decides only while it is still the one in `idle_timer`: a hello
+/// takes it out. Whatever it decides, it leaves the slot empty, so a later
+/// idle period can arm again.
+pub fn maybe_arm_idle_timer(state: &Shared) {
+    let mut st = state.lock().unwrap();
+    if idle_exit_blocked(&st) || st.idle_timer.is_some() {
         return;
     }
     let state2 = state.clone();
     let clock = st.clock.clone();
     st.idle_timer = Some(tokio::spawn(async move {
         clock.sleep("idle", IDLE_SHUTDOWN).await;
+        // Its own task: an abort of this timer does not cut the sweep short.
+        let _ = tokio::spawn(sweep_before_idle_exit(state2.clone())).await;
         let fired = {
             let mut st = state2.lock().unwrap();
-            let session_conn = st.conns.values().any(|c| c.role != ConnRole::Child);
-            let warm = st.hosted.warm_count() > 0;
-            if !session_conn && !warm && !st.shutdown {
-                st.shutdown = true;
-                Some((st.home.clone(), st.shutdown_notify.clone()))
-            } else {
-                None
+            if st.idle_timer.as_ref().map(|t| t.id()) != Some(tokio::task::id()) {
+                return;
             }
+            st.idle_timer = None;
+            // Asked again: the sweep takes time.
+            (!idle_exit_blocked(&st)).then(|| {
+                st.shutdown = true;
+                (st.home.clone(), st.shutdown_notify.clone())
+            })
         };
         if let Some((home, notify)) = fired {
             lifecycle::log_line(&home, "no active connections for 5s; graceful shutdown");
@@ -4257,7 +4153,9 @@ fn prune_sessions(st: &mut DaemonState) {
     let excess = idle.len().saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
     idle.sort_unstable();
     for (_, sid) in idle.into_iter().take(excess) {
-        st.sessions.remove(&sid);
+        if let Some(gone) = st.sessions.remove(&sid) {
+            st.evicted_activity = st.evicted_activity.max(gone.activity);
+        }
     }
 }
 
@@ -4336,6 +4234,7 @@ fn handle_status(
     let terminal = st.registry.tasks.len() - running;
     let load = load_status_locked(&st);
     Ok(StatusOk {
+        warm_agents: Some(st.hosted.live_ids()),
         version: crate::VERSION.to_string(),
         pid: std::process::id(),
         uptime_ms: now_ms().saturating_sub(st.started_at_ms),
@@ -6270,6 +6169,7 @@ mod tests {
                 protocol: Some(7),
                 connected_at: 1,
                 last_seen: 1,
+                activity: 0,
                 ended_clean: false,
             },
         );
@@ -6284,6 +6184,7 @@ mod tests {
             protocol: Some(PROTOCOL),
             connected_at: 1,
             last_seen,
+            activity: 0,
             ended_clean: false,
         }
     }
@@ -6316,6 +6217,39 @@ mod tests {
             frame.bytes.len(),
             serde_json::from_slice(&frame.bytes).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn status_names_the_children_held_as_alive() {
+        // Its own home: parking writes records, which a shared one would keep.
+        let home = std::env::temp_dir().join(format!("pi-famulus-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let request =
+            serde_json::json!({"v": 1, "id": "s", "type": "status", "include_sessions": false});
+        assert_eq!(
+            reply_to(&state, request.clone()).await.1["warm_agents"],
+            serde_json::json!([])
+        );
+        {
+            let st = state.lock().unwrap();
+            for id in ["ch_warm", "ch_parked", "ch_exiting"] {
+                st.hosted.insert_warm_for_test(id, "p");
+            }
+            st.hosted.park("ch_parked", "request").unwrap();
+            // Parked, its process not yet gone.
+            st.hosted.park("ch_exiting", "request").unwrap();
+            st.hosted.set_pid_for_test("ch_exiting", std::process::id());
+        }
+        assert_eq!(
+            reply_to(&state, request).await.1["warm_agents"],
+            serde_json::json!(["ch_exiting", "ch_warm"])
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
@@ -6467,7 +6401,7 @@ mod tests {
                     .insert(format!("s{i:04}"), memory_session(None, i as u64));
             }
         }
-        run_session_gc(&state, u64::MAX);
+        retention::run_session_gc(&state, u64::MAX, u64::MAX, usize::MAX);
         let st = state.lock().unwrap();
         assert_eq!(st.sessions.len(), cap);
         assert!(!st.sessions.contains_key("s0009"));

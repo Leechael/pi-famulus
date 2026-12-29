@@ -87,6 +87,7 @@ export class FakeHostedManager {
   readonly stops: Array<{ taskId: string; reason?: string }> = [];
   readonly listCalls: Array<{ all?: boolean; options?: Record<string, unknown> }> = [];
   reboundState = false;
+  statusCalls = 0;
   shutdownCalls = 0;
   closeCalls = 0;
   private connected: boolean;
@@ -108,6 +109,7 @@ export class FakeHostedManager {
         await gate;
       }
       this.connected = true;
+      this.register();
       return true;
     })();
     return this.connecting;
@@ -217,6 +219,11 @@ export class FakeHostedManager {
     this.reconnectHandlers.length = 0;
   }
 
+  async status(): Promise<{ warm_agents: string[] }> {
+    this.statusCalls++;
+    return { warm_agents: [] };
+  }
+
   async hostedLookup(query: { sessionId?: string; sessionFile?: string }): Promise<Record<string, unknown> | null> {
     const id = query.sessionId;
     if (id && hostedFakeState().lookups.has(id)) {
@@ -225,7 +232,13 @@ export class FakeHostedManager {
     return null;
   }
 
+  /** A successful hello, which the real client reports through `onRegistered`. */
+  private register(): void {
+    (this.opts.onRegistered as (() => void) | undefined)?.();
+  }
+
   fireReconnect(): void {
+    this.register();
     for (const handler of [...this.reconnectHandlers]) handler();
   }
 

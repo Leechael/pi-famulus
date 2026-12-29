@@ -1,0 +1,1221 @@
+//! What the daemon reclaims, and the one question asked before it removes or
+//! moves anything.
+
+use super::*;
+
+/// Whether a sweep may remove or move anything now. Every removal and move
+/// asks here: not while an in-place upgrade is quiescing or in the grace after
+/// one, and not once a shutdown is decided.
+pub(super) fn removals_allowed(st: &DaemonState) -> bool {
+    !(st.shutdown || st.upgrading || st.hold_idle)
+}
+
+/// How long each kind of data is kept; read once per daemon.
+#[derive(Clone, Copy)]
+struct Retentions {
+    gone: u64,
+    empty: u64,
+    task: u64,
+    parked: u64,
+}
+
+impl Retentions {
+    fn read(home: &Path) -> Retentions {
+        let read = |r: Result<u64, String>, default: u64| {
+            r.unwrap_or_else(|e| {
+                lifecycle::log_line(home, &format!("config: {e}; using the default"));
+                default
+            })
+        };
+        Retentions {
+            gone: read(
+                crate::gc::retention_ms(home),
+                crate::gc::DEFAULT_RETENTION_MS,
+            ),
+            empty: read(
+                crate::gc::empty_retention_ms(home),
+                crate::gc::DEFAULT_EMPTY_RETENTION_MS,
+            ),
+            task: read(
+                crate::gc::task_retention_ms(home),
+                crate::gc::DEFAULT_TASK_RETENTION_MS,
+            ),
+            parked: read(
+                crate::gc::parked_agent_retention_ms(home),
+                crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS,
+            ),
+        }
+    }
+
+    fn shortest(&self) -> u64 {
+        self.gone.min(self.empty).min(self.task).min(self.parked)
+    }
+}
+
+/// Most session directories the sweep before an idle exit takes.
+const IDLE_SWEEP_MAX_SESSIONS: usize = 256;
+
+/// What the sweep before an idle exit needs from the schedule.
+pub(super) struct Sweeper {
+    keep: Retentions,
+    /// Before this, on the daemon clock, no session directory is removed: the
+    /// pis of a daemon just started have not reconnected. It is when the
+    /// first tick is due.
+    from_ms: u64,
+    /// A session sweep has completed in this daemon's lifetime.
+    swept: std::sync::atomic::AtomicBool,
+    /// Held by the idle-exit sweep under way.
+    idle: tokio::sync::Mutex<()>,
+}
+
+impl Sweeper {
+    fn new(keep: Retentions, from_ms: u64) -> Sweeper {
+        Sweeper {
+            keep,
+            from_ms,
+            swept: Default::default(),
+            idle: Default::default(),
+        }
+    }
+}
+
+/// A daemon that only ever serves short pi invocations idles out before its
+/// first tick, so unless a session sweep has completed it runs a bounded one
+/// on the way out, waiting for the first tick's moment if there is something
+/// to remove.
+pub(super) async fn sweep_before_idle_exit(state: Shared) {
+    let (sweeper, home, clock) = {
+        let st = state.lock().unwrap();
+        let Some(sweeper) = st.sweeper.clone() else {
+            return;
+        };
+        (sweeper, st.home.clone(), st.clock.clone())
+    };
+    // One at a time: a later idle period waits for the sweep of an earlier
+    // one and does not exit past it.
+    let _one = sweeper.idle.lock().await;
+    if sweeper.swept.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let keep = sweeper.keep;
+    let early = sweeper.from_ms.saturating_sub(clock.now_ms());
+    if early > 0 {
+        let sessions = keep_sessions(&state.lock().unwrap());
+        let found = tokio::task::spawn_blocking(move || {
+            !crate::gc::scan_sessions(&home, &sessions, keep.gone, keep.empty).is_empty()
+        });
+        if !found.await.unwrap_or_default() {
+            return;
+        }
+        clock
+            .sleep("sweep-grace", Duration::from_millis(early))
+            .await;
+    }
+    sweeping(&state, move |state| {
+        run_session_gc(state, keep.gone, keep.empty, IDLE_SWEEP_MAX_SESSIONS);
+    })
+    .await;
+}
+
+/// Run the sweeps: at once the trash, tasks and control records; every tick
+/// session directories, then tasks, then control records. Session directories
+/// wait for the first tick because the pis of a daemon just started have not
+/// reconnected.
+pub(super) fn spawn_sweeps(state: &Shared) {
+    let (home, clock) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), st.clock.clone())
+    };
+    let keep = Retentions::read(&home);
+    let every = crate::gc::interval_ms(keep.shortest());
+    let first = every.min(crate::gc::FIRST_SWEEP_MAX_MS);
+    state.lock().unwrap().sweeper = Some(Arc::new(Sweeper::new(keep, clock.now_ms() + first)));
+    let state = state.clone();
+    tokio::spawn(async move {
+        sweeping(&state, move |state| {
+            let home = state.lock().unwrap().home.clone();
+            crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
+            run_task_gc(state, keep.task);
+            run_record_gc(state, Some(keep.parked));
+        })
+        .await;
+        let mut wait = first;
+        loop {
+            clock.sleep("gc", Duration::from_millis(wait)).await;
+            wait = every;
+            if state.lock().unwrap().shutdown {
+                break;
+            }
+            sweeping(&state, move |state| {
+                run_session_gc(state, keep.gone, keep.empty, usize::MAX);
+                run_task_gc(state, keep.task);
+                run_record_gc(state, Some(keep.parked));
+            })
+            .await;
+        }
+    });
+}
+
+/// Run a sweep off the async workers: it walks and deletes files.
+async fn sweeping(state: &Shared, sweep: impl FnOnce(&Shared) + Send + 'static) {
+    let state = state.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || sweep(&state)).await {
+        eprintln!("pi-famulus: sweep failed: {e}");
+    }
+}
+
+/// Most tasks forgotten per hold of the state lock.
+const TASK_FORGET_BATCH: usize = 256;
+
+/// What the sweep needs of a task it retires; not the record, whose command
+/// can be large.
+struct ExpiredTask {
+    task_id: String,
+    session_id: String,
+    output_path: String,
+}
+
+/// The finished tasks to retire: those that ended `retention_ms` ago, then the
+/// oldest beyond the per-session and global caps. A task whose process group
+/// still has members is never among them.
+fn expired_finished_tasks<'a>(
+    tasks: impl Iterator<Item = &'a TaskEntry>,
+    now: u64,
+    retention_ms: u64,
+) -> Vec<ExpiredTask> {
+    let mut expired: Vec<&TaskRecord> = Vec::new();
+    let mut by_session: HashMap<&str, Vec<(u64, &TaskRecord)>> = HashMap::new();
+    for e in tasks {
+        if e.owns_live_group() || e.record.status == TaskStatus::Running {
+            continue;
+        }
+        let Some(ended_at) = e.record.ended_at else {
+            continue;
+        };
+        if now.saturating_sub(ended_at) >= retention_ms {
+            expired.push(&e.record);
+        } else {
+            by_session
+                .entry(e.record.session_id.as_str())
+                .or_default()
+                .push((ended_at, &e.record));
+        }
+    }
+    let mut kept: Vec<(u64, &TaskRecord)> = Vec::new();
+    for mut list in by_session.into_values() {
+        list.sort_by_key(|(ended_at, _)| *ended_at);
+        let excess = list
+            .len()
+            .saturating_sub(crate::gc::MAX_FINISHED_TASKS_PER_SESSION);
+        expired.extend(list.drain(..excess).map(|(_, r)| r));
+        kept.extend(list);
+    }
+    kept.sort_by_key(|(ended_at, _)| *ended_at);
+    let excess = kept.len().saturating_sub(crate::gc::MAX_FINISHED_TASKS);
+    expired.extend(kept.into_iter().take(excess).map(|(_, r)| r));
+    expired
+        .into_iter()
+        .map(|r| ExpiredTask {
+            task_id: r.task_id.clone(),
+            session_id: r.session_id.clone(),
+            output_path: r.output_path.clone(),
+        })
+        .collect()
+}
+
+/// Delete the files of the tasks past their retention or cap, in every
+/// session, and forget them.
+fn run_task_gc(state: &Shared, retention_ms: u64) {
+    let (home, candidates) = {
+        let st = state.lock().unwrap();
+        if !removals_allowed(&st) {
+            return;
+        }
+        let expired = expired_finished_tasks(st.registry.tasks.values(), now_ms(), retention_ms);
+        (st.home.clone(), expired)
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    // Files are deleted with the state lock released. A task is forgotten only
+    // once its files are gone; a failed remove is retried on the next sweep.
+    let removed: Vec<String> = candidates
+        .into_iter()
+        .filter(|r| {
+            if !removals_allowed(&state.lock().unwrap()) {
+                return false;
+            }
+            let output = PathBuf::from(&r.output_path);
+            remove_file_if_present(&crate::task::stderr_path_for(&output))
+                && remove_file_if_present(&output)
+                && remove_file_if_present(&registry::task_json_path(
+                    &home,
+                    &r.session_id,
+                    &r.task_id,
+                ))
+        })
+        .map(|r| r.task_id)
+        .collect();
+    if removed.is_empty() {
+        return;
+    }
+    for batch in removed.chunks(TASK_FORGET_BATCH) {
+        let mut st = state.lock().unwrap();
+        for id in batch {
+            st.registry.tasks.remove(id);
+        }
+    }
+    lifecycle::log_line(
+        &home,
+        &format!(
+            "gc: removed {} finished task(s): {}",
+            removed.len(),
+            crate::gc::log_ids(&removed)
+        ),
+    );
+}
+
+/// Drop the control records past `retention_ms` or over the caps. With no
+/// retention, only the caps: as a child is parked or exits.
+pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
+    let (home, hosted) = {
+        let st = state.lock().unwrap();
+        (st.home.clone(), st.hosted.clone())
+    };
+    let mut removed = Vec::new();
+    while removals_allowed(&state.lock().unwrap()) {
+        let batch = hosted.reclaim_records(retention_ms);
+        if batch.is_empty() {
+            break;
+        }
+        removed.extend(batch);
+    }
+    // The walk of the prompts is left to the sweeps.
+    if retention_ms.is_some() {
+        let prompts = std::fs::read_dir(home.join("agents").join("prompts"));
+        for entry in prompts.into_iter().flatten().flatten() {
+            let path = entry.path();
+            let id = path.file_stem().and_then(|s| s.to_str());
+            let Some(id) = id.filter(|_| path.extension().is_some_and(|e| e == "md")) else {
+                continue;
+            };
+            if crate::gc::prompt_is_old(&path) && removals_allowed(&state.lock().unwrap()) {
+                hosted.remove_orphan_prompt(id);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: removed {} parked agent(s): {}",
+                removed.len(),
+                crate::gc::log_ids(&removed)
+            ),
+        );
+    }
+}
+
+/// Remove a file, treating "already gone" as success.
+fn remove_file_if_present(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Most session removals committed per hold of the state lock.
+const SESSION_COMMIT_BATCH: usize = 256;
+
+/// The sessions whose directories stay whatever their age: connected, or with
+/// a running task, a live process group or a live child.
+fn keep_sessions(st: &DaemonState) -> HashSet<String> {
+    let mut keep = sessions_with_work(st);
+    keep.extend(
+        st.sessions
+            .iter()
+            .filter(|(_, s)| s.conn_id.is_some())
+            .map(|(sid, _)| sid.clone()),
+    );
+    keep
+}
+
+/// The point where a session removal becomes real. Under the state lock, so a
+/// Hello lands wholly before or after it: each candidate of the scan that
+/// began at `since` (`activity_seq` then) has its directory renamed into the
+/// trash, to be deleted off the lock, and the session and its tasks leave
+/// memory. Returns the ids removed.
+///
+/// Spared: a session that connected or disconnected after `since` (one no
+/// longer in memory may have, if any evicted since did), one connected or with
+/// work, one whose pi is alive, and one whose agent records changed since the
+/// scan found no wake owed (a later sweep reads them again).
+///
+/// A pi outside this lock may write between those looks and the rename, so the
+/// directory is looked at once more where it then is, and put back if an owner
+/// appeared or the records changed. One that cannot be put back stays in the
+/// trash, not to be emptied, and is added to `stranded`.
+fn commit_session_removals(
+    st: &mut DaemonState,
+    batch: &[crate::gc::Candidate],
+    since: u64,
+    stranded: &mut Vec<PathBuf>,
+) -> Vec<String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(test)]
+    st.gc_batches.push(batch.len());
+    if !removals_allowed(st) {
+        return Vec::new();
+    }
+    let keep = keep_sessions(st);
+    let trash = crate::gc::trash_dir(&st.home);
+    let mut removed = Vec::new();
+    for c in batch {
+        let seen_since = st
+            .sessions
+            .get(&c.sid)
+            .map_or(st.evicted_activity, |s| s.activity)
+            > since;
+        // The owner before the records: a pi records a wake before it lets go
+        // of its marker.
+        if seen_since
+            || keep.contains(&c.sid)
+            || crate::gc::owner_alive(&c.path)
+            || !c.records_unchanged_at(&c.path)
+        {
+            continue;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &st.gc_hook {
+            hook(GcPoint::BeforeRename, &c.path);
+        }
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{}-{seq}", now_ms());
+        // Held: another sweep may be emptying the trash.
+        let held = trash.join(format!("{}{}-{name}", crate::gc::HELD_PREFIX, c.sid));
+        if std::fs::rename(&c.path, &held).is_err() {
+            continue;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &st.gc_hook {
+            hook(GcPoint::AfterRename, &c.path);
+        }
+        if !crate::gc::owner_alive(&held) && c.records_unchanged_at(&held) {
+            // A failure leaves it held: on disk, never overwritten.
+            let _ = std::fs::rename(&held, trash.join(name));
+            removed.push(c.sid.clone());
+        } else if std::fs::rename(&held, &c.path).is_err() {
+            // The rename replaces no directory that holds anything.
+            stranded.push(held);
+        }
+    }
+    if !removed.is_empty() {
+        let gone: HashSet<&String> = removed.iter().collect();
+        st.registry
+            .tasks
+            .retain(|_, e| !gone.contains(&e.record.session_id));
+        st.sessions.retain(|sid, _| !gone.contains(sid));
+    }
+    removed
+}
+
+/// Remove the gone sessions past their retention or cap, at most `limit` of
+/// them: scan without the state lock, commit in batches under it, delete
+/// without it.
+pub(super) fn run_session_gc(
+    state: &Shared,
+    retention_ms: u64,
+    empty_retention_ms: u64,
+    limit: usize,
+) {
+    let (home, keep, since) = {
+        let mut st = state.lock().unwrap();
+        prune_sessions(&mut st);
+        if !removals_allowed(&st) {
+            return;
+        }
+        (st.home.clone(), keep_sessions(&st), st.activity_seq)
+    };
+    let mut found = crate::gc::scan_sessions(&home, &keep, retention_ms, empty_retention_ms);
+    found.truncate(limit);
+    // Without it every rename fails and the sessions stay.
+    let _ = std::fs::create_dir_all(crate::gc::trash_dir(&home));
+    let mut removed = Vec::new();
+    let mut stranded = Vec::new();
+    for batch in found.chunks(SESSION_COMMIT_BATCH) {
+        let mut st = state.lock().unwrap();
+        removed.extend(commit_session_removals(
+            &mut st,
+            batch,
+            since,
+            &mut stranded,
+        ));
+    }
+    for held in stranded {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: a session directory written to as it was removed is left in the trash: {}",
+                held.display()
+            ),
+        );
+    }
+    crate::gc::empty_trash(&home, || removals_allowed(&state.lock().unwrap()));
+    if let Some(sweeper) = &state.lock().unwrap().sweeper {
+        sweeper
+            .swept
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    if removed.is_empty() {
+        return;
+    }
+    removed.sort();
+    lifecycle::log_line(
+        &home,
+        &format!(
+            "gc: removed {} gone session(s): {}",
+            removed.len(),
+            crate::gc::log_ids(&removed)
+        ),
+    );
+    // A backlog removes thousands: the event names a few of them.
+    crate::events::emit(
+        &home,
+        None,
+        "session.gc",
+        None,
+        serde_json::json!({
+            "removed": &removed[..removed.len().min(crate::gc::LOG_IDS)],
+            "removed_count": removed.len(),
+            "retention_ms": retention_ms,
+        }),
+    );
+}
+
+/// Where the test hook of a session removal is called.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GcPoint {
+    BeforeRename,
+    AfterRename,
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A daemon state over a home of its own, removed when dropped.
+    struct Fixture {
+        home: PathBuf,
+        state: Shared,
+        /// Task ages count from here, so that making many does not reorder them.
+        now: u64,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            let home = std::env::temp_dir()
+                .join(format!("pi-famulus-retention-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(home.join("sessions")).unwrap();
+            let state = Arc::new(Mutex::new(DaemonState::new(
+                home.clone(),
+                Registry::new(home.clone()),
+                false,
+            )));
+            Fixture {
+                home,
+                state,
+                now: now_ms(),
+            }
+        }
+
+        /// A finished task with its three files, ended `age_ms` ago.
+        fn task(&self, sid: &str, task_id: &str, age_ms: u64) {
+            let output = registry::task_output_path(&self.home, sid, task_id);
+            std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+            let ended = self.now - age_ms;
+            let record: TaskRecord = serde_json::from_value(serde_json::json!({
+                "task_id": task_id, "session_id": sid, "kind": "shell",
+                "command": "true", "cwd": "/", "pid": 0, "status": "completed",
+                "started_at": ended, "ended_at": ended,
+                "output_path": output.to_string_lossy(), "output_size": 0,
+            }))
+            .unwrap();
+            for path in [
+                crate::task::stderr_path_for(&output),
+                output.clone(),
+                registry::task_json_path(&self.home, sid, task_id),
+            ] {
+                std::fs::write(path, "").unwrap();
+            }
+            let out = Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            self.state
+                .lock()
+                .unwrap()
+                .registry
+                .tasks
+                .insert(task_id.into(), TaskEntry::bare(record, out));
+        }
+
+        /// The files left under `sessions/<sid>/tasks/`.
+        fn task_files(&self, sid: &str) -> usize {
+            std::fs::read_dir(self.home.join("sessions").join(sid).join("tasks"))
+                .map_or(0, |d| d.count())
+        }
+
+        fn has_task(&self, task_id: &str) -> bool {
+            self.state
+                .lock()
+                .unwrap()
+                .registry
+                .tasks
+                .contains_key(task_id)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    const HOUR: u64 = 3_600_000;
+
+    #[test]
+    fn finished_tasks_beyond_the_caps_go_oldest_first() {
+        let fx = Fixture::new("task-caps");
+        // 520 in one session, which its own cap brings to 500; with the four
+        // others' 1,600 that is 100 more than the global cap, and the oldest
+        // of all are in the first of those.
+        for i in 0..520u64 {
+            fx.task("big", &format!("sh_big{i:04}"), 1_000 + i);
+        }
+        for s in 0..4u64 {
+            for i in 0..400u64 {
+                let age = (4 - s) * 100_000 - i;
+                fx.task(&format!("s{s}"), &format!("sh_{s}_{i:04}"), age);
+            }
+        }
+        fx.task("old", "sh_expired", 25 * HOUR);
+        run_task_gc(&fx.state, 24 * HOUR);
+        assert_eq!(fx.task_files("old"), 0);
+        assert_eq!(fx.task_files("big"), 500 * 3);
+        assert!(!fx.has_task("sh_big0519"), "the oldest of its session");
+        assert!(fx.has_task("sh_big0000"));
+        assert_eq!(fx.task_files("s0"), 300 * 3);
+        assert!(!fx.has_task("sh_0_0099"));
+        assert!(fx.has_task("sh_0_0100"));
+        assert_eq!(fx.state.lock().unwrap().registry.tasks.len(), 2_000);
+    }
+
+    const MINUTE: u64 = 60_000;
+
+    /// Date `path` and everything in it `age_ms` ago.
+    fn set_age(path: &Path, age_ms: u64) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                set_age(&entry.unwrap().path(), age_ms);
+            }
+        }
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_millis(age_ms))
+            .unwrap();
+    }
+
+    impl Fixture {
+        fn dir(&self, sid: &str) -> PathBuf {
+            self.home.join("sessions").join(sid)
+        }
+
+        /// A gone session with nothing but its event log, last written
+        /// `age_ms` ago.
+        fn empty_session(&self, sid: &str, age_ms: u64) {
+            std::fs::create_dir_all(self.dir(sid)).unwrap();
+            std::fs::write(self.dir(sid).join("events.jsonl"), "").unwrap();
+            set_age(&self.dir(sid), age_ms);
+        }
+
+        /// One with a file under `tasks/`.
+        fn session(&self, sid: &str, age_ms: u64) {
+            std::fs::create_dir_all(self.dir(sid).join("tasks")).unwrap();
+            std::fs::write(self.dir(sid).join("tasks/sh_1.output"), "x").unwrap();
+            set_age(&self.dir(sid), age_ms);
+        }
+
+        fn agent_record(&self, sid: &str, status: &str, wake_due: bool) {
+            let agents = self.dir(sid).join("agents");
+            std::fs::create_dir_all(&agents).unwrap();
+            let record = serde_json::json!({
+                "child_id": "ch_1", "session_id": sid, "status": status, "wake_due": wake_due,
+            });
+            std::fs::write(agents.join("ch_1.json"), record.to_string()).unwrap();
+        }
+
+        fn owner(&self, sid: &str, marker: &str) {
+            std::fs::write(self.dir(sid).join("owner.json"), marker).unwrap();
+        }
+
+        /// The session directories left.
+        fn sessions(&self) -> Vec<String> {
+            let mut left: Vec<String> = std::fs::read_dir(self.home.join("sessions"))
+                .unwrap()
+                .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            left.sort();
+            left
+        }
+
+        fn count(&self, prefix: &str) -> usize {
+            self.sessions()
+                .iter()
+                .filter(|sid| sid.starts_with(prefix))
+                .count()
+        }
+
+        fn sweep(&self) {
+            run_session_gc(&self.state, 24 * HOUR, 5 * MINUTE, usize::MAX);
+        }
+
+        fn scan(&self) -> (Vec<crate::gc::Candidate>, u64) {
+            let since = self.state.lock().unwrap().activity_seq;
+            let found =
+                crate::gc::scan_sessions(&self.home, &HashSet::new(), 24 * HOUR, 5 * MINUTE);
+            std::fs::create_dir_all(crate::gc::trash_dir(&self.home)).unwrap();
+            (found, since)
+        }
+
+        fn commit(&self, found: &[crate::gc::Candidate], since: u64) -> Vec<String> {
+            commit_session_removals(
+                &mut self.state.lock().unwrap(),
+                found,
+                since,
+                &mut Vec::new(),
+            )
+        }
+
+        fn visit(&self, sid: &str, conn_id: Option<u64>) {
+            let mut st = self.state.lock().unwrap();
+            st.activity_seq += 1;
+            let activity = st.activity_seq;
+            st.sessions.insert(
+                sid.into(),
+                SessionEntry {
+                    pi_pid: 1,
+                    conn_id,
+                    cwd: None,
+                    extension_version: None,
+                    protocol: None,
+                    connected_at: 1,
+                    last_seen: 1,
+                    activity,
+                    ended_clean: false,
+                },
+            );
+        }
+    }
+
+    fn dead_pid() -> u32 {
+        let mut child = crate::sys::command_std("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn one_sweep_brings_a_backlog_within_the_caps_and_retentions() {
+        let fx = Fixture::new("backlog");
+        // Left by an earlier daemon, expired.
+        for i in 0..40 {
+            fx.empty_session(&format!("expired-empty-{i:02}"), 6 * MINUTE);
+            fx.session(&format!("expired-full-{i:02}"), 25 * HOUR);
+        }
+        // Within their retention but over the caps; the higher the number the
+        // older.
+        for i in 0..300u64 {
+            fx.empty_session(&format!("empty-{i:04}"), MINUTE + i * 500);
+        }
+        for i in 0..2_050u64 {
+            fx.session(&format!("full-{i:04}"), HOUR + i * 1_000);
+        }
+        fx.sweep();
+        assert_eq!(fx.count("expired-"), 0);
+        assert_eq!(fx.count("empty-"), 256);
+        assert_eq!(fx.count("full-"), 2_000);
+        assert!(fx.dir("empty-0255").exists() && !fx.dir("empty-0256").exists());
+        assert!(fx.dir("full-1999").exists() && !fx.dir("full-2000").exists());
+        assert_eq!(
+            std::fs::read_dir(crate::gc::trash_dir(&fx.home))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_commit_takes_at_most_256_sessions_per_hold_of_the_state_lock() {
+        let fx = Fixture::new("batches");
+        for i in 0..3_000 {
+            fx.empty_session(&format!("s{i:04}"), 6 * MINUTE);
+        }
+        fx.sweep();
+        assert!(fx.sessions().is_empty());
+        let batches = fx.state.lock().unwrap().gc_batches.clone();
+        assert!(batches.iter().all(|&n| n <= 256), "{batches:?}");
+        assert_eq!(batches.iter().sum::<usize>(), 3_000);
+    }
+
+    #[test]
+    fn recent_activity_deep_in_the_directory_keeps_a_session() {
+        let fx = Fixture::new("activity");
+        fx.session("s", 25 * HOUR);
+        std::fs::write(fx.dir("s").join("tasks/sh_1.output"), "more").unwrap();
+        fx.sweep();
+        assert_eq!(fx.sessions(), ["s"]);
+    }
+
+    #[test]
+    fn a_session_connected_or_with_work_is_never_removed() {
+        let fx = Fixture::new("in-use");
+        for sid in ["connected", "running", "child", "gone"] {
+            fx.session(sid, 25 * HOUR);
+        }
+        fx.visit("connected", Some(7));
+        {
+            let mut st = fx.state.lock().unwrap();
+            let output = Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            let record: TaskRecord = serde_json::from_value(serde_json::json!({
+                "task_id": "sh_run", "session_id": "running", "kind": "shell",
+                "command": "true", "cwd": "/", "pid": 0, "status": "running",
+                "started_at": 1, "output_path": "/nowhere", "output_size": 0,
+            }))
+            .unwrap();
+            st.registry
+                .tasks
+                .insert("sh_run".into(), TaskEntry::bare(record, output));
+            st.hosted.insert_warm_for_test("ch_warm", "child");
+        }
+        fx.sweep();
+        assert_eq!(fx.sessions(), ["child", "connected", "running"]);
+    }
+
+    #[test]
+    fn a_session_that_connects_after_the_scan_stays() {
+        let fx = Fixture::new("connects");
+        for sid in ["back", "visited", "gone"] {
+            fx.session(sid, 25 * HOUR);
+        }
+        let (found, since) = fx.scan();
+        assert_eq!(found.len(), 3);
+        fx.visit("back", Some(7));
+        // Came and went between the two looks.
+        fx.visit("visited", None);
+        assert_eq!(fx.commit(&found, since), ["gone"]);
+        assert_eq!(fx.sessions(), ["back", "visited"]);
+    }
+
+    #[test]
+    fn a_visit_that_memory_has_since_forgotten_still_spares_the_session() {
+        let fx = Fixture::new("forgotten");
+        fx.session("visited", 25 * HOUR);
+        let (found, since) = fx.scan();
+        fx.visit("visited", None);
+        for i in 0..DISCONNECTED_SESSIONS_MEM_MAX {
+            fx.visit(&format!("later-{i}"), None);
+        }
+        {
+            let mut st = fx.state.lock().unwrap();
+            for (sid, s) in st.sessions.iter_mut() {
+                s.last_seen = u64::from(sid != "visited") + 1;
+            }
+            prune_sessions(&mut st);
+            assert!(!st.sessions.contains_key("visited"));
+        }
+        assert!(fx.commit(&found, since).is_empty());
+    }
+
+    #[test]
+    fn a_session_whose_pi_may_be_alive_stays() {
+        let fx = Fixture::new("owner");
+        for sid in ["alive", "dead", "garbled", "half"] {
+            fx.session(sid, 25 * HOUR);
+        }
+        let marker =
+            |pid: u32| format!(r#"{{"pid":{pid},"started_at":1,"extension_version":"9.9.9"}}"#);
+        fx.owner("alive", &marker(std::process::id()));
+        fx.owner("dead", &marker(dead_pid()));
+        fx.owner("garbled", r#"{"pid":0}"#);
+        fx.owner("half", r#"{"pi"#);
+        for sid in ["alive", "dead", "garbled", "half"] {
+            set_age(&fx.dir(sid), 25 * HOUR);
+        }
+        fx.sweep();
+        assert_eq!(fx.sessions(), ["alive", "garbled", "half"]);
+    }
+
+    #[test]
+    fn a_session_that_owes_a_wake_stays_past_every_retention_and_cap() {
+        let fx = Fixture::new("wake");
+        fx.session("owes", 90 * 24 * HOUR);
+        fx.agent_record("owes", "completed", true);
+        fx.session("told", 90 * 24 * HOUR);
+        fx.agent_record("told", "completed", false);
+        fx.session("busy", 90 * 24 * HOUR);
+        fx.agent_record("busy", "running", true);
+        for sid in ["owes", "told", "busy"] {
+            set_age(&fx.dir(sid), 90 * 24 * HOUR);
+        }
+        fx.sweep();
+        assert_eq!(fx.sessions(), ["owes"]);
+    }
+
+    #[test]
+    fn a_session_that_owes_a_wake_does_not_count_toward_the_cap() {
+        let fx = Fixture::new("wake-cap");
+        // 2,002 with content inside the retention: the oldest and the newest
+        // owe, so 2,000 count and none goes; one more and the oldest that
+        // owes nothing goes.
+        for i in 0..2_002u64 {
+            fx.session(&format!("s{i:04}"), HOUR + i * 1_000);
+        }
+        for sid in ["s0000", "s2001"] {
+            fx.agent_record(sid, "failed", true);
+        }
+        set_age(&fx.dir("s0000"), HOUR);
+        set_age(&fx.dir("s2001"), 2 * HOUR);
+        fx.sweep();
+        assert_eq!(fx.sessions().len(), 2_002);
+        fx.session("s-new", MINUTE);
+        fx.sweep();
+        assert_eq!(fx.sessions().len(), 2_002);
+        assert!(fx.dir("s2001").exists());
+        assert!(!fx.dir("s2000").exists(), "the oldest that owes nothing");
+    }
+
+    #[test]
+    fn a_wake_recorded_between_scan_and_commit_spares_the_session() {
+        let fx = Fixture::new("late-wake");
+        fx.session("late", 25 * HOUR);
+        fx.session("gone", 25 * HOUR);
+        let (found, since) = fx.scan();
+        fx.agent_record("late", "completed", true);
+        assert_eq!(fx.commit(&found, since), ["gone"]);
+        assert_eq!(fx.sessions(), ["late"]);
+    }
+
+    #[test]
+    fn a_session_whose_records_were_just_written_waits_for_a_later_sweep() {
+        let fx = Fixture::new("fresh-records");
+        fx.session("s", MINUTE);
+        fx.agent_record("s", "completed", false);
+        // No retention, so only the age of `agents/` can spare it.
+        run_session_gc(&fx.state, 0, 0, usize::MAX);
+        assert_eq!(fx.sessions(), ["s"]);
+        set_age(&fx.dir("s"), MINUTE);
+        run_session_gc(&fx.state, 0, 0, usize::MAX);
+        assert!(fx.sessions().is_empty());
+    }
+
+    /// Something writes to the session just as it is being removed.
+    fn write_at(point: GcPoint, at: GcPoint, dir: &Path) {
+        if point == at {
+            std::fs::create_dir_all(dir.join("agents")).unwrap();
+            std::fs::write(dir.join("agents/ch_2.json"), "{}").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_directory_written_to_before_its_rename_is_put_back() {
+        let fx = Fixture::new("put-back");
+        fx.session("s", 25 * HOUR);
+        fx.state.lock().unwrap().gc_hook =
+            Some(|point, dir| write_at(point, GcPoint::BeforeRename, dir));
+        fx.sweep();
+        assert_eq!(fx.sessions(), ["s"]);
+        assert!(fx.dir("s").join("tasks/sh_1.output").exists());
+        assert!(fx.dir("s").join("agents/ch_2.json").exists());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_put_back_is_left_in_the_trash() {
+        let fx = Fixture::new("stranded");
+        fx.session("s", 25 * HOUR);
+        // Written before the rename, and its path made anew after it.
+        fx.state.lock().unwrap().gc_hook = Some(|point, dir| {
+            write_at(point, GcPoint::BeforeRename, dir);
+            write_at(point, GcPoint::AfterRename, dir);
+        });
+        fx.sweep();
+        fx.state.lock().unwrap().gc_hook = None;
+        fx.sweep();
+        let held: Vec<PathBuf> = std::fs::read_dir(crate::gc::trash_dir(&fx.home))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].join("tasks/sh_1.output").exists());
+        let log = std::fs::read_to_string(fx.home.join("manager.log")).unwrap();
+        assert!(log.contains("left in the trash"), "{log}");
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_stays_and_is_logged_once() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: a plain query.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory modes
+        }
+        let fx = Fixture::new("unreadable");
+        let mode = |sid: &str, mode: u32| {
+            std::fs::set_permissions(fx.dir(sid), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for sid in ["a", "b", "gone"] {
+            fx.session(sid, 25 * HOUR);
+        }
+        mode("a", 0o000);
+        mode("b", 0o000);
+        fx.sweep();
+        mode("a", 0o700);
+        mode("b", 0o700);
+        assert_eq!(fx.sessions(), ["a", "b"]);
+        let log = std::fs::read_to_string(fx.home.join("manager.log")).unwrap();
+        assert_eq!(
+            log.matches("gc: kept 2 session(s) it could not read")
+                .count(),
+            1,
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn no_session_is_removed_while_removals_are_held() {
+        let fx = Fixture::new("session-held");
+        fx.session("s", 25 * HOUR);
+        let (found, since) = fx.scan();
+        fx.state.lock().unwrap().hold_idle = true;
+        assert!(fx.commit(&found, since).is_empty());
+        fx.sweep();
+        assert_eq!(fx.sessions(), ["s"]);
+    }
+
+    /// A home with `write`'s records in it, then a daemon state loading them.
+    fn with_records(tag: &str, write: impl FnOnce(&Path)) -> Fixture {
+        let mut fx = Fixture::new(tag);
+        std::fs::create_dir_all(fx.home.join("agents/prompts")).unwrap();
+        write(&fx.home);
+        fx.restart();
+        fx
+    }
+
+    /// A control record parked `age_ms` ago.
+    fn record(home: &Path, id: &str, parent: &str, age_ms: u64) {
+        let record = serde_json::json!({
+            "child_id": id, "parent_session": parent, "run_id": "r", "name": id,
+            "token": "t", "argv": ["pi"], "cwd": "/", "residency": "parked",
+            "activity": "idle", "driver": "parent", "session_file": null,
+            "pi_session_id": null, "cache_expires_at": null, "last_text": "",
+            "idle_since": now_ms() - age_ms,
+        });
+        std::fs::write(
+            home.join("agents").join(format!("{id}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn prompt(home: &Path, id: &str, age_ms: u64) {
+        let path = home.join("agents/prompts").join(format!("{id}.md"));
+        std::fs::write(&path, "p").unwrap();
+        set_age(&path, age_ms);
+    }
+
+    impl Fixture {
+        /// Start over on the same home, as a new daemon does.
+        fn restart(&mut self) {
+            self.state = Arc::new(Mutex::new(DaemonState::new(
+                self.home.clone(),
+                Registry::new(self.home.clone()),
+                false,
+            )));
+        }
+
+        fn records(&self) -> Vec<String> {
+            self.listed("agents", ".json")
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.listed("agents/prompts", ".md")
+        }
+
+        fn listed(&self, dir: &str, ext: &str) -> Vec<String> {
+            let mut ids: Vec<String> = std::fs::read_dir(self.home.join(dir))
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                    name.strip_suffix(ext).map(str::to_string)
+                })
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        fn record_sweep(&self) {
+            run_record_gc(&self.state, Some(24 * HOUR));
+        }
+    }
+
+    #[test]
+    fn one_sweep_brings_the_control_records_within_the_caps_and_retention() {
+        let fx = with_records("records", |home| {
+            // 70 of one parent, over its 64; with 50 each of four others,
+            // 264 in all, over 256. The higher the number the older.
+            for i in 0..70u64 {
+                record(home, &format!("ch_a{i:03}"), "a", HOUR + i * 1_000);
+            }
+            for p in 0..4u64 {
+                for i in 0..50u64 {
+                    let age = 2 * HOUR + p * 100_000 + i * 1_000;
+                    record(home, &format!("ch_b{p}{i:02}"), &format!("b{p}"), age);
+                }
+            }
+            record(home, "ch_expired", "c", 25 * HOUR);
+            prompt(home, "ch_expired", HOUR);
+            std::fs::write(home.join("agents/ch_broken.json"), "{").unwrap();
+            prompt(home, "ch_broken", HOUR);
+            prompt(home, "ch_orphan", HOUR);
+            prompt(home, "ch_spawning", MINUTE);
+        });
+        fx.record_sweep();
+        let records = fx.records();
+        assert_eq!(records.len(), 256 + 1, "and the unreadable one");
+        assert!(!records.contains(&"ch_expired".to_string()));
+        assert!(records.contains(&"ch_broken".to_string()));
+        assert_eq!(records.iter().filter(|r| r.starts_with("ch_a")).count(), 64);
+        assert!(records.contains(&"ch_a063".to_string()));
+        assert!(!records.contains(&"ch_a064".to_string()));
+        // The eight over the global cap are the longest parked of all.
+        assert!(!records.contains(&"ch_b342".to_string()));
+        assert!(records.contains(&"ch_b341".to_string()));
+        assert_eq!(fx.prompts(), ["ch_broken", "ch_spawning"]);
+    }
+
+    #[test]
+    fn a_record_keeps_its_age_across_restarts() {
+        let mut fx = with_records("record-age", |home| {
+            // Written by a version that recorded no time: the mtime stands in.
+            record(home, "ch_old", "p", 0);
+            let path = home.join("agents/ch_old.json");
+            let mut old: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            old.as_object_mut().unwrap().remove("idle_since");
+            std::fs::write(&path, old.to_string()).unwrap();
+            set_age(&path, 25 * HOUR);
+        });
+        // Loading rewrote it; the next daemon still knows how old it is.
+        fx.restart();
+        fx.record_sweep();
+        assert!(fx.records().is_empty());
+    }
+
+    #[test]
+    fn the_record_of_a_child_with_a_process_or_a_user_stays() {
+        let fx = with_records("record-live", |home| {
+            record(home, "ch_claimed", "p", 25 * HOUR);
+            record(home, "ch_gone", "p", 25 * HOUR);
+        });
+        {
+            let st = fx.state.lock().unwrap();
+            st.hosted.insert_warm_for_test("ch_warm", "p");
+            let path = fx.home.join("agents/ch_claimed.json");
+            let mut claimed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            claimed["session_file"] = "/s.jsonl".into();
+            std::fs::write(&path, claimed.to_string()).unwrap();
+        }
+        let mut fx = fx;
+        fx.restart();
+        {
+            let st = fx.state.lock().unwrap();
+            st.hosted.insert_warm_for_test("ch_warm", "p");
+            assert!(st.hosted.claim_owner("user", Some("/s.jsonl")).is_some());
+        }
+        run_record_gc(&fx.state, Some(0));
+        assert_eq!(fx.records(), ["ch_claimed"]);
+        assert_eq!(
+            fx.state.lock().unwrap().hosted.all_warm_for_test(),
+            ["ch_warm"]
+        );
+    }
+
+    #[test]
+    fn no_record_is_removed_while_removals_are_held() {
+        let fx = with_records("record-held", |home| {
+            record(home, "ch_old", "p", 25 * HOUR);
+            prompt(home, "ch_orphan", HOUR);
+        });
+        fx.state.lock().unwrap().hold_idle = true;
+        fx.record_sweep();
+        assert_eq!(fx.records(), ["ch_old"]);
+        assert_eq!(fx.prompts(), ["ch_orphan"]);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_before_an_idle_exit_takes_at_most_256_sessions() {
+        let fx = Fixture::new("idle-bound");
+        for i in 0..600 {
+            fx.empty_session(&format!("s{i:03}"), 6 * MINUTE);
+        }
+        fx.state.lock().unwrap().sweeper =
+            Some(Arc::new(Sweeper::new(Retentions::read(&fx.home), 0)));
+        sweep_before_idle_exit(fx.state.clone()).await;
+        assert_eq!(fx.sessions().len(), 600 - 256);
+        // A sweep has completed: no second one.
+        sweep_before_idle_exit(fx.state.clone()).await;
+        assert_eq!(fx.sessions().len(), 600 - 256);
+    }
+
+    #[tokio::test]
+    async fn parking_a_child_holds_the_cap_at_once() {
+        let fx = with_records("park-cap", |home| {
+            for i in 0..64u64 {
+                record(home, &format!("ch_{i:03}"), "p", HOUR + i * 1_000);
+            }
+        });
+        start_agent_loops(&fx.state);
+        {
+            let st = fx.state.lock().unwrap();
+            st.hosted.insert_warm_for_test("ch_new", "p");
+            st.hosted.park("ch_new", "request").unwrap();
+        }
+        let oldest = fx.home.join("agents/ch_063.json");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while oldest.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "cap not applied");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let records = fx.records();
+        assert_eq!(records.len(), 64);
+        assert!(records.contains(&"ch_new".to_string()));
+        fx.state.lock().unwrap().shutdown = true;
+    }
+
+    #[test]
+    fn nothing_of_a_task_is_removed_while_removals_are_held() {
+        let fx = Fixture::new("task-held");
+        fx.task("s", "sh_1", 25 * HOUR);
+        for hold in [
+            |st: &mut DaemonState, on| st.hold_idle = on,
+            |st: &mut DaemonState, on| st.upgrading = on,
+            |st: &mut DaemonState, on| st.shutdown = on,
+        ] {
+            hold(&mut fx.state.lock().unwrap(), true);
+            run_task_gc(&fx.state, 24 * HOUR);
+            assert_eq!(fx.task_files("s"), 3);
+            assert!(fx.has_task("sh_1"));
+            hold(&mut fx.state.lock().unwrap(), false);
+        }
+        run_task_gc(&fx.state, 24 * HOUR);
+        assert_eq!(fx.task_files("s"), 0);
+    }
+}

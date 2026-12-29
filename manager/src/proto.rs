@@ -840,6 +840,11 @@ pub struct StatusOk {
     /// `sessions` was cut to fit a frame.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sessions_truncated: bool,
+    /// Ids of the hosted children held as alive: warm, or with a process
+    /// still there. The extension keeps their agent records. Missing from an
+    /// older daemon, which is not the same as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_agents: Option<Vec<String>>,
     pub task_counts: TaskCounts,
     /// Machine-wide active subagent permits / configured maximum (protocol 4+).
     /// Older extensions still read this; current daemons omit it.

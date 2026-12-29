@@ -2463,6 +2463,118 @@ fn g15_finished_tasks_expire_in_a_connected_session() {
     kill_group(leftover_pid, 9);
 }
 
+/// The sweep schedule: tasks are swept as soon as the daemon starts, session
+/// directories only at the first tick, ten seconds in, as their pis have not
+/// reconnected yet, and then every minute.
+#[cfg(unix)]
+#[test]
+fn g16_a_backlog_is_reclaimed_on_the_sweep_schedule() {
+    let home = Home::new("g16");
+    // A gone session, last written 25 hours ago.
+    let session = |sid: &str| {
+        let dir = home.path.join("sessions").join(sid);
+        std::fs::create_dir_all(dir.join("tasks")).unwrap();
+        std::fs::write(dir.join("tasks/sh_0.output"), "x").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+        for path in ["tasks/sh_0.output", "tasks", ""] {
+            std::fs::File::open(dir.join(path))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        dir
+    };
+    let before = session("sess-g16-before");
+    let tasks = home.path.join("sessions/sess-g16-task/tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    let record = json!({
+        "task_id": "sh_old", "session_id": "sess-g16-task", "kind": "shell",
+        "command": "true", "cwd": "/", "pid": 0, "status": "completed",
+        "started_at": 1, "ended_at": 2,
+        "output_path": tasks.join("sh_old.output"), "output_size": 0,
+    });
+    std::fs::write(tasks.join("sh_old.json"), record.to_string()).unwrap();
+
+    let _d = home.start_daemon();
+    // Keeps the daemon from idling out while the clock is stepped.
+    let mut pi = home.connect();
+    hello_v2(&mut pi, "sess-g16-live", "/tmp");
+    assert!(
+        poll_true(S(10), || !tasks.join("sh_old.json").exists()),
+        "expired task not swept at start"
+    );
+    home.wait_timer("gc", 1);
+    assert!(before.exists(), "session swept before the first tick");
+
+    home.advance("gc", 10_000);
+    assert!(poll_true(S(10), || !before.exists()), "first tick");
+
+    let later = session("sess-g16-later");
+    home.advance("gc", 60_000);
+    assert!(poll_true(S(10), || !later.exists()), "a minute later");
+}
+
+#[test]
+fn g2b_doctor_flags_every_retention_key_the_daemon_reads() {
+    for (tag, key, default) in [
+        ("g2b", "emptySessionRetention", "5m"),
+        ("g2c", "parkedAgentRetention", "24h"),
+    ] {
+        let home = Home::new(tag);
+        std::fs::create_dir_all(&home.path).unwrap();
+        let config = format!(r#"{{"{key}":"soon"}}"#);
+        std::fs::write(home.path.join("config.json"), config).unwrap();
+        let out = home.cli(&["doctor"], S(30));
+        assert!(!out.status.success(), "{key}: {}", out.stdout);
+        assert!(
+            out.stdout.contains(key) && out.stdout.contains(&format!("the default {default}")),
+            "{}",
+            out.stdout
+        );
+    }
+}
+
+/// A daemon with nothing connected idles out before the first tick. With a
+/// session directory to reclaim it waits for that moment, sweeps, and only
+/// then goes; a client that connects meanwhile keeps it.
+#[cfg(unix)]
+#[test]
+fn g17_an_idle_exit_sweeps_before_it_goes() {
+    for reconnect in [false, true] {
+        let home = Home::new(if reconnect { "g17b" } else { "g17a" });
+        // A gone session with no work, last written an hour ago.
+        let dir = home.path.join("sessions/sess-g17");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let mut daemon = home.start_daemon();
+
+        home.advance("idle", 5_000);
+        home.wait_timer("sweep-grace", 1);
+        assert!(dir.exists(), "swept before the pis could reconnect");
+        assert!(daemon.try_wait().unwrap().is_none(), "exited unswept");
+
+        let pi = reconnect.then(|| {
+            let mut pi = home.connect();
+            hello_v2(&mut pi, "sess-g17-back", "/tmp");
+            pi
+        });
+        home.advance("sweep-grace", 5_000);
+        assert!(poll_true(S(10), || !dir.exists()), "not swept");
+        if pi.is_some() {
+            home.settle();
+            assert!(daemon.try_wait().unwrap().is_none(), "exited while in use");
+        } else {
+            assert!(
+                poll_true(S(10), || daemon.try_wait().unwrap().is_some()),
+                "did not exit after the sweep"
+            );
+        }
+    }
+}
+
 /// A sweep that cannot delete a finished task's files must not forget the
 /// task either: the record is the only thing that says the files still need
 /// deleting, so losing it while the files stay behind orphans them until a
