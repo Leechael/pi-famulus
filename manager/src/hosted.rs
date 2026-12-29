@@ -710,6 +710,7 @@ impl Hosted {
                         agent.unexited = true;
                         agent.converses = converses;
                         agent.unanswered.clear();
+                        agent.stderr.clear();
                         agent.stdin = Some(stdin_tx);
                         agent.park_scheduled = false;
                         agent.idle_since = None;

@@ -1699,3 +1699,51 @@ fn a_child_parked_while_starting_holds_off_the_idle_exit_until_its_process_is_do
     conn.request_ok(json!({"type": "agent_park", "child_id": "ch_linger"}));
     exits_only_once_the_process_is_done(&home, &mut daemon, conn);
 }
+
+/// Says which launch it is on stderr. The first exits cleanly when its stdin
+/// closes; a later one fails at its first prompt.
+const COMPLAINING_PI: &str = r#"
+import json, os, sys
+first = not os.path.exists(os.environ["LAUNCHED"])
+open(os.environ["LAUNCHED"], "w").close()
+sys.stderr.write("from the %s process\n" % ("first" if first else "second"))
+sys.stderr.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "prompt":
+        sys.exit(3)
+    sys.stdout.write(json.dumps({"type": "response", "id": msg.get("id"), "success": True, "data": {}}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[test]
+fn a_failure_reports_only_its_own_processs_stderr() {
+    let home = Home::new("hosted-stderr");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-stderr");
+    let script = home.path.join("complaining-pi.py");
+    fs::write(&script, COMPLAINING_PI).unwrap();
+    let mut env = task_env();
+    env["LAUNCHED"] = json!(home.path.join("launched"));
+    let spawn = json!({
+        "type": "agent_spawn", "child_id": "ch_0000002a", "run_id": "run_hosted",
+        "name": "worker", "argv": ["python3", script], "cwd": "/tmp", "env": env,
+    });
+    conn.request_ok(spawn.clone());
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_0000002a"}));
+    conn.request_ok(spawn);
+    input(&mut conn, "ch_0000002a", "prompt", "parent");
+
+    let events = home.path.join("sessions/sess-stderr/events.jsonl");
+    let error = poll_until(Duration::from_secs(5), || {
+        fs::read_to_string(&events)
+            .ok()?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["type"] == "agent.exit")
+            .map(|event| event["error"].as_str().unwrap_or_default().to_string())
+    })
+    .expect("the failed process's exit");
+    assert_eq!(error, "from the second process\n");
+}
