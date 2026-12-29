@@ -495,6 +495,7 @@ fn commit_session_removals(
     let Some(_pass) = removals_allowed(st).filter(|_| !crate::gc::is_link(&trash)) else {
         return Vec::new();
     };
+    // deferred: the hosted lock is taken for this look and let go before the renames of the batch, so a child started from the CLI for a disconnected session in between can have its session directory removed | impact: that session's records and events are lost, not the child's conversation | trigger: a report of a session directory lost while its child was being opened from `top`
     let keep = keep_sessions(st);
     let mut removed = Vec::new();
     for c in batch {

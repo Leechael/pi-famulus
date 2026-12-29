@@ -722,6 +722,7 @@ impl Hosted {
                     }
                 }
             };
+            // deferred: letting go of the awaited file when the request is dropped during this wait | impact: it stays marked as awaited, so the child's record is not reclaimed and the file not cleaned until the daemon restarts | trigger: a report of records or files never reclaimed in a long-lived daemon
             if let Err(e) = self.end_previous(child_id, previous, pid).await {
                 if waiting {
                     let mut g = self.inner.lock().unwrap();
@@ -1527,8 +1528,9 @@ impl Hosted {
         mut stdin: tokio::process::ChildStdin,
         mut rx: mpsc::UnboundedReceiver<String>,
         mut child: tokio::process::Child,
-        // Sent: the process is to be ended. Only the task that reaps it signals
-        // it, so never once its pid is free.
+        // Sent: the process is to be ended. The task that reaps it then signals
+        // it, so never once its pid is free. [`wait_pid_gone`] signals by pid
+        // and has no such guarantee.
     ) -> oneshot::Sender<()> {
         let hosted = self.clone();
         let out_id = child_id.clone();
@@ -1971,6 +1973,7 @@ async fn wait_pid_gone(pid: u32) {
     while task::pid_alive(pid) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // deferred: checking `pid` against the task that reaps it before it is signalled | impact: it was read before the wait; while its process is unreaped the number is that process's, but once reaped nothing here stops a reuse within the wait, and a new group led by that number would be killed | trigger: a report of an unrelated process group killed as a child was restarted or taken over
     if task::pid_alive(pid) {
         let _ = task::signal_group(pid, task::SIGKILL);
         let hard = tokio::time::Instant::now() + Duration::from_secs(2);
