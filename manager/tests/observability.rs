@@ -2519,6 +2519,7 @@ fn g2b_doctor_flags_every_retention_key_the_daemon_reads() {
     for (tag, key, default) in [
         ("g2b", "emptySessionRetention", "5m"),
         ("g2c", "parkedAgentRetention", "24h"),
+        ("g2d", "subagentSessionRetention", "60d"),
     ] {
         let home = Home::new(tag);
         std::fs::create_dir_all(&home.path).unwrap();

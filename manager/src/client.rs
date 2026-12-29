@@ -1231,6 +1231,12 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
             "24h",
             crate::gc::parked_agent_retention_ms(home),
         ),
+        (
+            "subagent session retention",
+            "children's conversations",
+            "60d",
+            crate::gc::subagent_session_retention_ms(home),
+        ),
     ] {
         match read {
             Ok(ms) => r.ok(

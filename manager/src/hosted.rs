@@ -4,6 +4,10 @@
 //! three signals (`agent_start`, `agent_settled`, process exit) plus the
 //! retention timer, and it moves JSONL between the extension and the child.
 
+mod claims;
+mod session_files;
+pub mod session_migration;
+
 use crate::proto::{self, now_ms, EventKind, ProtoError, E_BAD_REQUEST, E_FORBIDDEN, E_NOT_FOUND};
 use crate::task;
 use serde::{Deserialize, Serialize};
@@ -39,6 +43,9 @@ struct Inner {
     home: PathBuf,
     agents: HashMap<String, Agent>,
     by_file: HashMap<String, String>,
+    /// The session file each connection named in its Hello.
+    open_files: HashMap<u64, session_files::OpenFile>,
+    claims: claims::Claims,
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
 }
@@ -55,8 +62,16 @@ struct Agent {
     residency: String,
     activity: String,
     driver: String,
+    /// The connections of the pis that have this child while `driver` is
+    /// external, the latest last, and the parent it goes back to.
+    claimers: Vec<(u64, String)>,
+    claimed_from: Option<String>,
     pid: u32,
     session_file: Option<String>,
+    /// A process is being started and has not said which file it has open.
+    starting: bool,
+    /// The file that start was told to open with `--session`.
+    pinned: Option<String>,
     pi_session_id: Option<String>,
     cache_expires_at: Option<u64>,
     cache_lifetime_ms: Option<u64>,
@@ -123,6 +138,8 @@ impl Hosted {
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
+                open_files: HashMap::new(),
+                claims: claims::Claims::new(&home),
                 parent_close: HashMap::new(),
             })),
             notices,
@@ -239,6 +256,7 @@ impl Hosted {
         }
         chosen.truncate(RECLAIM_BATCH);
         let dir = g.home.join("agents");
+        let prompts = dir.join("prompts");
         for id in &chosen {
             let Some(agent) = g.agents.remove(id) else {
                 continue;
@@ -250,8 +268,8 @@ impl Hosted {
             }
             // A failure leaves the record for the next start to load.
             let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
-            let prompt = dir.join("prompts").join(format!("{id}.md"));
-            if crate::gc::prompt_is_old(&prompt) {
+            let prompt = prompts.join(format!("{id}.md"));
+            if !crate::gc::is_link(&prompts) && crate::gc::prompt_is_old(&prompt) {
                 let _ = std::fs::remove_file(prompt);
             }
         }
@@ -267,6 +285,7 @@ impl Hosted {
         let prompt = dir.join("prompts").join(format!("{child_id}.md"));
         if !g.agents.contains_key(child_id)
             && !dir.join(format!("{child_id}.json")).exists()
+            && !crate::gc::is_link(&dir.join("prompts"))
             && crate::gc::prompt_is_old(&prompt)
         {
             let _ = std::fs::remove_file(prompt);
@@ -415,22 +434,6 @@ impl Hosted {
         }
     }
 
-    /// Interactive pi opened a parked session file: the daemon will not respawn it.
-    pub fn claim_owner(&self, session_id: &str, session_file: Option<&str>) -> Option<String> {
-        let mut g = self.inner.lock().unwrap();
-        let id = session_file
-            .and_then(|f| g.by_file.get(f).cloned())
-            .filter(|id| g.agents.get(id).is_some_and(|a| a.residency == "parked"))?;
-        let home = g.home.clone();
-        if let Some(agent) = g.agents.get_mut(&id) {
-            agent.parent_session = session_id.to_string();
-            agent.driver = "external".into();
-            agent.persist(&home);
-            return Some(id);
-        }
-        None
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         &self,
@@ -479,8 +482,13 @@ impl Hosted {
             self.inner.lock().unwrap().home.display().to_string(),
         );
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
-        let generation = {
+        let (generation, known, recorded, home, claimed) = {
             let mut g = self.inner.lock().unwrap();
+            let home = g.home.clone();
+            let record = home.join("agents").join(format!("{child_id}.json"));
+            let known = g.agents.contains_key(child_id) || record.exists();
+            let recorded = g.agents.get(child_id).and_then(|a| a.session_file.clone());
+            let claimed = g.claims.files.clone();
             let generation = g
                 .agents
                 .get(child_id)
@@ -510,8 +518,22 @@ impl Hosted {
             agent.stdin = Some(stdin_tx);
             agent.park_scheduled = false;
             agent.idle_since = None;
-            generation
+            agent.starting = true;
+            agent.pinned = session_files::session_flag(&argv).map(str::to_string);
+            (generation, known, recorded, home, claimed)
         };
+        // Looked up now that the child is marked as starting, so that nothing
+        // moves its file away between the look and the start.
+        let recorded = recorded.as_deref();
+        let argv =
+            if session_files::keeps_in_archive(&home, &claimed, child_id, &cwd, recorded, known) {
+                session_files::with_session_dir(argv, &session_files::archive_dir(&home))
+            } else {
+                argv
+            };
+        if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
+            agent.argv = argv.clone();
+        }
         let proc = spawn_rpc(&argv, &cwd, &env).await.map_err(|e| {
             self.mark_failed(child_id, &e.to_string());
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
@@ -586,6 +608,8 @@ impl Hosted {
                         agent.idle_since = Some(now_ms());
                     }
                 }
+                agent.starting = false;
+                agent.pinned = None;
             }
         }
         self.emit_state(child_id);
@@ -696,11 +720,16 @@ impl Hosted {
 
     pub fn drop_conn(&self, conn_id: u64) {
         let mut g = self.inner.lock().unwrap();
+        let released = session_files::release(&mut g, conn_id);
         for agent in g.agents.values_mut() {
             agent.watchers.remove(&conn_id);
             if agent.child_conn == Some(conn_id) {
                 agent.child_conn = None;
             }
+        }
+        drop(g);
+        for id in released {
+            self.emit_state(&id);
         }
     }
 
@@ -1027,7 +1056,10 @@ impl Hosted {
             if agent.activity == "running" || agent.activity == "starting" {
                 agent.activity = "idle".into();
             }
-            agent.driver = "parent".into();
+            // A user's pi that has the child keeps it.
+            if agent.claimers.is_empty() {
+                agent.driver = "parent".into();
+            }
             agent.persist(&home);
             (agent.parent_session.clone(), agent.name.clone())
         };
@@ -1096,6 +1128,8 @@ impl Hosted {
             agent.idle_since = Some(now_ms());
             agent.stderr = error.to_string();
             agent.stdin.take();
+            agent.starting = false;
+            agent.pinned = None;
         }
     }
 
@@ -1373,10 +1407,9 @@ impl Hosted {
     fn load(&self) {
         let home = self.inner.lock().unwrap().home.clone();
         let dir = home.join("agents");
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
+        let mut claimed = false;
+        let mut named = Vec::new();
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -1385,8 +1418,10 @@ impl Hosted {
                 continue;
             };
             let Ok(disk) = serde_json::from_slice::<DiskAgent>(&bytes) else {
+                named.extend(session_migration::recorded_file(&bytes));
                 continue;
             };
+            named.extend(disk.session_file.as_deref().map(PathBuf::from));
             let mut agent = Agent::new(
                 &disk.child_id,
                 &disk.parent_session,
@@ -1399,7 +1434,12 @@ impl Hosted {
             agent.residency = "parked".into();
             agent.activity = "idle".into();
             agent.env = disk.env;
-            agent.session_file = disk.session_file.clone();
+            // A move the daemon died in the middle of is finished here.
+            agent.session_file = disk
+                .session_file
+                .as_deref()
+                .and_then(|f| session_migration::repointed(&home, f))
+                .or_else(|| disk.session_file.clone());
             agent.pi_session_id = disk.pi_session_id;
             agent.cache_expires_at = disk.cache_expires_at;
             agent.cache_lifetime_ms = disk.cache_lifetime_ms;
@@ -1408,6 +1448,14 @@ impl Hosted {
                 proto::truncate_utf8_bytes(&disk.last_text, proto::MAX_LAST_TEXT_BYTES);
             agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
+            // A record an earlier version left claimed says so only here, and
+            // the rewrite below drops it.
+            if disk.driver == "external" {
+                if let Some(file) = disk.session_file.as_deref() {
+                    self.inner.lock().unwrap().claims.add(Path::new(file));
+                    claimed = true;
+                }
+            }
             // Before the rewrite below, which moves the mtime.
             agent.idle_since = disk.idle_since.or_else(|| {
                 let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
@@ -1420,6 +1468,14 @@ impl Hosted {
                 g.by_file.insert(file, agent.child_id.clone());
             }
             g.agents.insert(agent.child_id.clone(), agent);
+        }
+        // Before any record is reclaimed: they name the directories.
+        session_migration::note_directories(&home, named.into_iter());
+        if claimed {
+            let mut g = self.inner.lock().unwrap();
+            if let Err(e) = session_files::sync_claims(&mut g, false) {
+                crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
+            }
         }
     }
 }
@@ -1478,7 +1534,7 @@ fn resolve_id(g: &Inner, session_id: Option<&str>, session_file: Option<&str>) -
             return Some(id);
         }
     }
-    session_file.and_then(|f| g.by_file.get(f).cloned())
+    session_file.and_then(|f| session_files::child_by_file(g, f))
 }
 
 async fn wait_pid_gone(pid: u32) {
@@ -1520,8 +1576,12 @@ impl Agent {
             residency: "none".into(),
             activity: "starting".into(),
             driver: "parent".into(),
+            claimers: Vec::new(),
+            claimed_from: None,
             pid: 0,
             session_file: None,
+            starting: false,
+            pinned: None,
             pi_session_id: None,
             cache_expires_at: None,
             cache_lifetime_ms: None,
@@ -1546,6 +1606,14 @@ impl Agent {
     /// Warm, or with a process that has not exited.
     fn is_live(&self) -> bool {
         self.residency == "warm" || self.pid != 0
+    }
+
+    /// Alive, starting or in a user's hands.
+    fn may_be_using_its_file(&self) -> bool {
+        self.is_live()
+            || self.starting
+            || matches!(self.activity.as_str(), "running" | "starting")
+            || self.driver != "parent"
     }
 
     /// The record may go: no process, and no user's pi holding the child.
@@ -1612,7 +1680,12 @@ impl Agent {
         let _ = std::fs::create_dir_all(&dir);
         let disk = DiskAgent {
             child_id: self.child_id.clone(),
-            parent_session: self.parent_session.clone(),
+            // The parent's, not a pi's that has the child for now: none is
+            // connected to a daemon that reads this.
+            parent_session: self
+                .claimed_from
+                .clone()
+                .unwrap_or_else(|| self.parent_session.clone()),
             run_id: self.run_id.clone(),
             name: self.name.clone(),
             token: self.token.clone(),

@@ -1172,7 +1172,14 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
 
     let notice_role = info.role;
     let notice_file = info.session_file.clone();
-    let notice_session = session_id.clone();
+    // Before this connection claims the child its file may be.
+    let hosted_notice = (notice_role != ConnRole::Child)
+        .then(|| {
+            let st = state.lock().unwrap();
+            st.hosted
+                .lookup(session_id.as_deref(), notice_file.as_deref())
+        })
+        .flatten();
     let conn_id = match register_conn(
         &state,
         &tx,
@@ -1190,22 +1197,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
             return;
         }
     };
-    let (started_at, hosted_notice) = {
-        let st = state.lock().unwrap();
-        let notice = if notice_role != ConnRole::Child {
-            st.hosted
-                .lookup(notice_session.as_deref(), notice_file.as_deref())
-        } else {
-            None
-        };
-        if notice_role == ConnRole::Parent {
-            if let Some(file) = notice_file.as_deref() {
-                st.hosted
-                    .claim_owner(notice_session.as_deref().unwrap_or(""), Some(file));
-            }
-        }
-        (st.started_at_ms, notice)
-    };
+    let started_at = state.lock().unwrap().started_at_ms;
     let _ = tx
         .send(encode_ok(
             &hello.id,
@@ -1353,6 +1345,13 @@ fn register_conn(
     }
     let conn_id = st.next_conn_id;
     st.next_conn_id += 1;
+    // Before a rebind lets go of the one it replaces, so that a child the
+    // session's pi has is never its parent's in between.
+    if let Some(file) = info.session_file.as_deref() {
+        let sid = session_id.as_deref().unwrap_or("");
+        st.hosted
+            .open_session(conn_id, sid, file, info.role == ConnRole::Child);
+    }
     if kind == ClientKind::Extension && info.role != ConnRole::Child {
         let sid = session_id.clone().unwrap_or_default();
         let old = st.sessions.get(&sid).and_then(|s| s.conn_id);

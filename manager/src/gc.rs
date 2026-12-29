@@ -27,6 +27,8 @@ pub const DEFAULT_RETENTION_MS: u64 = 24 * 3_600_000;
 pub const DEFAULT_EMPTY_RETENTION_MS: u64 = 5 * 60_000;
 /// Default retention for the control record of a parked hosted child.
 pub const DEFAULT_PARKED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
+/// Default retention for a child's conversation in the archive.
+pub const DEFAULT_SUBAGENT_SESSION_RETENTION_MS: u64 = 60 * 24 * 3_600_000;
 /// Default retention for a finished task's files.
 pub const DEFAULT_TASK_RETENTION_MS: u64 = 24 * 3_600_000;
 /// Finished tasks kept per session and in all; over either the oldest go.
@@ -69,6 +71,15 @@ pub fn parked_agent_retention_ms(home: &Path) -> Result<u64, String> {
         home,
         "parkedAgentRetention",
         DEFAULT_PARKED_AGENT_RETENTION_MS,
+    )
+}
+
+/// `subagentSessionRetention` from `<home>/config.json`, like [`retention_ms`].
+pub fn subagent_session_retention_ms(home: &Path) -> Result<u64, String> {
+    config_duration(
+        home,
+        "subagentSessionRetention",
+        DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
     )
 }
 
@@ -425,6 +436,42 @@ pub(crate) fn prompt_is_old(path: &Path) -> bool {
         .is_some_and(|at| now_ms().saturating_sub(at.as_millis() as u64) >= PROMPT_GRACE_MS)
 }
 
+/// Whether `file` is a regular file last written `retention_ms` ago, and not
+/// just now whatever the retention.
+pub(crate) fn archive_expired(file: &Path, retention_ms: u64) -> bool {
+    let Ok(meta) = fs::symlink_metadata(file) else {
+        return false;
+    };
+    let written = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    meta.is_file()
+        && written.is_some_and(|at| {
+            now_ms().saturating_sub(at.as_millis() as u64) >= retention_ms.max(MTIME_SLACK_MS)
+        })
+}
+
+/// The expired conversations in the archive, scan only: the `.jsonl` files
+/// directly in it, no link followed. None when the archive is a link.
+pub fn scan_archive(home: &Path, retention_ms: u64) -> Vec<PathBuf> {
+    let archive = home.join("agents").join("sessions");
+    if is_link(&archive) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(archive) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .filter(|p| archive_expired(p, retention_ms))
+        .collect();
+    found.sort();
+    found
+}
+
 /// Where committed session directories are renamed to. Outside `sessions/`,
 /// which `inspect`, `top` and the sweep walk.
 pub fn trash_dir(home: &Path) -> PathBuf {
@@ -437,6 +484,35 @@ pub fn trash_dir(home: &Path) -> PathBuf {
 // deferred: returning or deleting a `held-` directory in the trash | impact: one that could not be put back, or whose daemon died between the rename and the last look, stays on disk, and what it held is not seen by its pi until moved back by hand | trigger: a report of such a directory, or of the log line naming one
 pub(crate) const HELD_PREFIX: &str = "held-";
 
+/// The directories of the home that may be links of the user's making. What
+/// they lead to may not be the daemon's, so nothing is removed from one or
+/// moved into it while it is a link.
+const UNLINKED_DIRS: [&str; 3] = ["trash", "agents/prompts", "agents/sessions"];
+
+/// Whether `dir` is a link, or cannot be looked at to tell.
+pub(crate) fn is_link(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// The one line a sweep logs for each directory it leaves alone as a link.
+pub(crate) fn log_linked(home: &Path) {
+    for name in UNLINKED_DIRS {
+        let dir = home.join(name);
+        if is_link(&dir) {
+            crate::lifecycle::log_line(
+                home,
+                &format!(
+                    "gc: {} is a link or cannot be looked at; nothing is removed from it or moved into it",
+                    dir.display()
+                ),
+            );
+        }
+    }
+}
+
 /// Delete everything in the trash, including what an earlier daemon left, but
 /// for [`HELD_PREFIX`] entries. Stops when `allowed` says no.
 pub fn empty_trash(home: &Path, allowed: impl Fn() -> bool) {
@@ -447,7 +523,7 @@ pub fn empty_trash(home: &Path, allowed: impl Fn() -> bool) {
         if e.file_name().to_string_lossy().starts_with(HELD_PREFIX) {
             continue;
         }
-        if !allowed() {
+        if !allowed() || is_link(&trash_dir(home)) {
             return;
         }
         let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
