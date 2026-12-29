@@ -69,6 +69,8 @@ agent_message({ action: "send|reply|broadcast|list", to?, message?, delivery?: "
 ```
 Daemon-hosted children additionally get `contact_supervisor({ reason: "need_decision"|"progress_update", message })` — `need_decision` blocks the child until the parent replies (10-minute timeout, `decisionTimeoutMs`). `agent_message` send to a finished child starts a new turn on it, as `subagent({ action: "resume", run_id, child_id, message })` does, and fails where a resume would.
 
+A hosted child's `bash` runs in the foreground only. Its commands do not receive `PI_FAMULUS_CHILD_ID` or `PI_FAMULUS_CHILD_TOKEN`, so a `pi` started from a child's shell is an ordinary `pi`, and in print or JSON mode does not use the daemon.
+
 ### SendMessage / ListSessions (cross-session messaging)
 Registered in every parent session under Linux and macOS except a one-shot (`pi -p`, JSON mode) one: messaging is always on and has no setting that turns it off (see [config.md](config.md#messaging-bridge-settings)). Neither tool exists on Windows, where the daemon runs no bridge, or while `PI_FAMULUS_NO_INTERCOM` is set, which test harnesses do.
 ```
