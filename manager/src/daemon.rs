@@ -7787,6 +7787,9 @@ for raw in sys.stdin:
     #[tokio::test]
     async fn a_late_failure_does_not_stop_the_replacements_shells() {
         let (home, state) = echo_home("late-failure");
+        // Both shells must run whatever the host's load: a queued one has no
+        // process, and signalling group 0 would kill the test run itself.
+        std::fs::write(home.join("config.json"), r#"{"maxLoad":"off"}"#).unwrap();
         let hosted = state.lock().unwrap().hosted.clone();
         let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
         let (tx, mut rx) = mpsc::channel(256);
@@ -7846,6 +7849,7 @@ for raw in sys.stdin:
             .unwrap()
             .request_kill("stopped:tool");
         let pid = state.lock().unwrap().registry.tasks[&new_shell].record.pid;
+        assert_ne!(pid, 0, "the replacement's shell has no process");
         let _ = task::signal_group(pid, task::SIGKILL);
         hosted.park(id, "test").unwrap();
         let _ = std::fs::remove_dir_all(&home);
