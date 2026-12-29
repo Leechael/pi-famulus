@@ -67,3 +67,16 @@
 3. `kimi-coding/kimi-for-coding` `turn-monitor-stop #1`：monitor 回执后多发 1 次工具调用。
 4. `opencode-go/glm-5.3` `work-mode-focus #1`：focus 模式下选用了 `task_start` 而非前台 `bash`。
 5. `opencode-go/minimax-m3.1-flash` `bash-auto-bg #2`：唤醒前 `task_list` 1 次。
+
+## 六、同口径控制变量 A/B 复跑（`Before PR #221` vs `After PR #221`，`canary/expected.txt`，`k=5`）
+
+为彻底剥离夹具（`secret/token`）与 Provider 版本差异，在完全相同的中性夹具 `canary/expected.txt` + 同源 `C1_MONITOR_RECEIPT`（`5e89c017`）+ 三家最新 Provider 扩展下，对 **PR 前（`main` `4dc33d86` / `v0.3.7`）** 与 **PR 后（`exp/positive-directives`）** 各跑满一轮 10 模型 × 10 场景 `k=5`（合计 **1,024 轮**，`Before` `$2.24` / `After` `$2.14`）：
+
+- **总有效通过率**：`Before` **`485/499 (97.2%)`**（14 FAIL）→ `After` **`486/495 (98.2%)`**（9 FAIL）。
+- **唤醒前轮询失败**：**`7 → 1 (-85.7%)`**（`After` 仅余 `minimax-m3.1-flash` `bash-auto-bg #4` 1 次 `task_output`）。
+- **三大核心改进场景**：
+  - `turn-monitor-stop`：**`46/50 (92.0%) → 50/50 (100.0%)`**（`+8.0 pp`，4 FAIL 归零）
+  - `wake-output-file-read`：**`45/50 (90.0%) → 49/50 (98.0%)`**（`+8.0 pp`）
+  - `route-slow-task-start`：**`47/50 (94.0%) → 50/50 (100.0%)`**（`+6.0 pp`，3 FAIL 归零）
+- **Provider 表现**：Kimi 三模型 **`146/150 (97.3%) → 150/150 (100.0%, 0 FAIL, 0 INV)`**；Phala 三模型 **`148/150 (98.7%) → 149/150 (99.3%)`**；10 个模型中有 **6 个达成 `50/50` 满分**，9 个模型持平或上升。
+- **唯一退步项拆解**：`opencode-go/minimax-m4` 在 `turn-independent-work` 出现 4 次 `unexpected tool call: bash`（`5/5 → 1/5`），核查 transcript 均为 `bash("ls && cat notes.txt")` / `cat summary.txt`（试图用 `bash` 而非 `read` 做独立文件读写，触发合成桩白名单拒绝，**零后台轮询**）。剔除这 4 次合成桩工具选择拒绝后，真实异步/路由/唤醒失败从 **14 例降至 5 例（`-64.3%`）**。明细见 [RESULTS.md](RESULTS.md)。
