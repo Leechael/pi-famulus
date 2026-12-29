@@ -673,13 +673,15 @@ export function createSubagentTool(
         ? withStoredChildren(record, deps.recordedRun?.({ runId: record.runId }))
         : deps.recordedRun?.(ids);
     }
-    if (params.child_id && deps.recoverChild && (action === "resume" || action === "steer")) {
+    // The only child of a run needs no name.
+    const target = params.child_id ?? (record?.children.length === 1 ? record.children[0].childId : undefined);
+    if (target && deps.recoverChild && (action === "resume" || action === "steer")) {
       // Being known is not enough: a turn needs the child's handle. With a
       // run_id, recover only a child that the run's records name.
-      const held = record && registry.findChild(record.runId, params.child_id);
-      const childId = held ? undefined : !params.run_id ? params.child_id
+      const held = record && registry.findChild(record.runId, target);
+      const childId = held ? undefined : !params.run_id ? target
         : deps.recordedRun?.(ids)?.children
-          .find((c) => c.childId === params.child_id || c.name === params.child_id)?.childId;
+          .find((c) => c.childId === target || c.name === target)?.childId;
       if (childId !== undefined) record = await deps.recoverChild(childId);
     }
     if (!record) {

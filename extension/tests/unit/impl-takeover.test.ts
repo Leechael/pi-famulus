@@ -312,6 +312,37 @@ describe("naming a child that is known but not attached", () => {
     }
   });
 
+  it.each(["resume", "steer"])("takes %s of a one-child run by run_id alone", async (action) => {
+    const session = `s-only-${action}`;
+    const childId = `ch_only_${action}`;
+    finished(session, childId, { wake_due: true });
+    const ext = await start(session);
+    try {
+      await ext.run({ action, run_id: `run_${session}`, message: "again" });
+      await prompted(ext);
+      expect(requests(ext)).toEqual({
+        spawns: [[childId, `run_${session}`, "required"]],
+        inputs: [[childId, "prompt", expect.stringContaining("again"), "required"]],
+      });
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("starts nothing for a run of several children named by run_id alone", async () => {
+    finished("s-many", "ch_one", { wake_due: true });
+    finished("s-many", "ch_other", { wake_due: true });
+    const ext = await start("s-many");
+    try {
+      const call = (action: string) => ext.run({ action, run_id: "run_s-many", message: "again" });
+      await expect(call("resume")).rejects.toThrow("resume requires child_id");
+      await expect(call("steer")).rejects.toThrow("has 0 running subagents; specify child_id");
+      expect(requests(ext)).toEqual({ spawns: [], inputs: [] });
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
   it("keeps the rest of a run in view, and resumable, after one child of it was resumed", async () => {
     finished("s-two", "ch_first", { started_at: Date.now() - 3000 });
     finished("s-two", "ch_second");
