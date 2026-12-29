@@ -237,7 +237,7 @@ fn release(state: &Shared) {
 /// Run `performing`, deciding a shutdown if `signal` arrives meanwhile: the
 /// accept loop, which otherwise listens for it, is busy here, and an exec
 /// would lose it.
-// deferred: a signal that arrives after the last check before the exec | impact: that one SIGTERM or SIGINT is ignored and the new image keeps running | trigger: a report of a stop ignored during an upgrade
+// deferred: a stop signal from the last yield of the upgrade on, which is at the latest the flush of the writers: it is noticed only where the upgrade yields, and the snapshot, the synced write of the handover, the shutdown check and the exec do not | impact: that SIGTERM or SIGINT is either consumed by this image and never acted on, so the new one keeps serving, or kills the daemon around the exec, before the new image has a handler: running tasks die with their records still saying running, and handover.json, the socket and the pid file are left | trigger: a report of a stop ignored, or of a daemon killed, during an upgrade
 pub(crate) async fn unless_signalled<T>(
     state: &Shared,
     signal: impl std::future::Future<Output = ()>,
