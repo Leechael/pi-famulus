@@ -347,3 +347,48 @@ describe("naming a child that is known but not attached", () => {
     }
   });
 });
+
+// What a daemon returns for a child that ended while nobody listened. A turn that
+// pi closed with a bare `agent_settled` is `unknown` unless the daemon could tell
+// from the last message; `aborted` is its word for an interrupted turn.
+describe("the report of a child that ended while this session was away", () => {
+  const UNRECORDED = "turn ended while this session was away; how it ended was not recorded";
+  const idle = { activity: "idle", residency: "parked" };
+  const cases: [string, Found, { status: string; result: string; error?: string }][] = [
+    ["unknown, with a last text", ended("unknown", "done"), { status: "interrupted", result: "done", error: UNRECORDED }],
+    ["completed", ended("completed", "done"), { status: "completed", result: "done" }],
+    ["failed", ended("failed", "half"), { status: "failed", result: "half", error: "hosted child process failed" }],
+    ["interrupted", ended("aborted", "half"), { status: "interrupted", result: "half", error: "parent session ended" }],
+    ["unknown, without a text", { ...idle, last_settle: "unknown" }, { status: "interrupted", result: "", error: "parent session ended" }],
+    ["no answer about the child", null, { status: "interrupted", result: "", error: "parent session ended" }],
+  ];
+
+  it.each(cases)("%s", async (name, found, expected) => {
+    const session = `s-report-${name.replace(/\W+/g, "-")}`;
+    const childId = `ch_${session}`;
+    seed(session, childId);
+    answers.set(childId, found);
+    const ext = await start(session);
+    try {
+      const [child] = reports(ext)[0]!.children;
+      expect({ status: child!.status, result: child!.result, error: child!.error }).toEqual(expected);
+      expect(String(ext.pi.sent[0]!.message.content)).toContain(expected.error ?? expected.result);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("unknown, found at a reconnect, says the same", async () => {
+    seed("s-report-outage", "ch_report_outage");
+    answers.set("ch_report_outage", running);
+    const ext = await start("s-report-outage");
+    try {
+      answers.set("ch_report_outage", ended("unknown", "done"));
+      ext.manager.fireReconnect();
+      await settleAsync(30);
+      expect(reports(ext)).toMatchObject([{ children: [{ status: "interrupted", result: "done", error: UNRECORDED }] }]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});
