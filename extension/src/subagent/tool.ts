@@ -27,6 +27,7 @@ import type { WorkIndex } from "../work-index";
 import { fill, PROMPTS } from "../prompts.generated";
 import { runChain, runTasks, validateChainSteps } from "./pool";
 import { launchPrompt } from "./revival";
+import { withStoredChildren } from "./stored-run";
 import type { RunRecord, SubagentRegistry } from "./registry";
 import type { AgentDefinition, ChildHandle, ChildResult, ChildRunRequest, ComposedPrompt } from "./types";
 
@@ -666,14 +667,19 @@ export function createSubagentTool(
         ? resolveRunByChild(registry, params.child_id)
         : undefined;
     const ids = { runId: params.run_id, childId: params.child_id };
-    // A run that left memory is read from disk; a query starts no process.
-    if (!record && (action === "get" || action === "status")) record = deps.recordedRun?.(ids);
+    // A run that left memory, wholly or in part, is read from disk; a query starts no process.
+    if (action === "get" || action === "status") {
+      record = record
+        ? withStoredChildren(record, deps.recordedRun?.({ runId: record.runId }))
+        : deps.recordedRun?.(ids);
+    }
     if (params.child_id && deps.recoverChild && (action === "resume" || action === "steer")) {
-      // With a run_id, recover only a child that the run's records name.
-      const childId = params.run_id
-        ? record ? undefined : deps.recordedRun?.(ids)?.children
-          .find((c) => c.childId === params.child_id || c.name === params.child_id)?.childId
-        : !record || !registry.findChild(record.runId, params.child_id) ? params.child_id : undefined;
+      // Being known is not enough: a turn needs the child's handle. With a
+      // run_id, recover only a child that the run's records name.
+      const held = record && registry.findChild(record.runId, params.child_id);
+      const childId = held ? undefined : !params.run_id ? params.child_id
+        : deps.recordedRun?.(ids)?.children
+          .find((c) => c.childId === params.child_id || c.name === params.child_id)?.childId;
       if (childId !== undefined) record = await deps.recoverChild(childId);
     }
     if (!record) {

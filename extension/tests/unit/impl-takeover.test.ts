@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentRecordPath, writeAgentChildRecord, type AgentChildRecord } from "../../src/subagent/agent-records";
-import { FakeHostedManager, resetHostedFakes, settleAsync, startHostedExtension, wakeDetails } from "./hosted-fakes";
+import {
+  FakeHostedManager, resetHostedFakes, settleAsync, startHostedExtension, textOf, until, wakeDetails, writeSessionFile,
+} from "./hosted-fakes";
 import "../../src/index";
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
@@ -19,6 +21,7 @@ vi.mock("../../src/manager-client", async (importOriginal) => {
 const home = mkdtempSync(join(tmpdir(), "pi-famulus-takeover-"));
 process.env.PI_FAMULUS_HOME = home;
 process.env.PI_FAMULUS_PI = JSON.stringify(["pi"]);
+process.env.PI_CODING_AGENT_DIR = join(home, "pi-agent");
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
 type Found = Record<string, unknown> | null;
@@ -270,6 +273,75 @@ describe("taking over a child", () => {
       await settleAsync(30);
       expect(ext.pi.sent).toHaveLength(1);
       expect(reports(ext)[0]!.children.map((c) => [c.childId, c.status])).toEqual([["ch_live", "completed"], ["ch_gone", "interrupted"]]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});
+
+describe("naming a child that is known but not attached", () => {
+  /** A finished child as its record left it, conversation included. */
+  const finished = (sessionId: string, childId: string, extra: Partial<AgentChildRecord> = {}): void => {
+    seed(sessionId, childId, { status: "completed", had_conversation: true, result_tail: `result of ${childId}`, ...extra });
+    writeSessionFile(childId);
+  };
+  const requests = (ext: Ext) => ({
+    spawns: ext.manager.spawns.map((s) => [s.childId, s.runId, s.conversation]),
+    inputs: ext.manager.inputs.map((i) => [i.childId, i.op, i.text, i.conversation]),
+  });
+  const prompted = (ext: Ext, count = 1) => until(() => ext.manager.inputs.length >= count, "the input");
+
+  it.each([
+    ["run_id and child_id", true],
+    ["child_id alone", false],
+  ])("resumes a finished child taken over with its notice owed, by %s", async (_how, withRun) => {
+    const session = `s-owed-${withRun}`;
+    const childId = `ch_owed_${withRun}`;
+    finished(session, childId, { wake_due: true });
+    const ext = await start(session);
+    try {
+      expect(reports(ext)).toHaveLength(1);
+      await ext.run({ action: "resume", ...(withRun ? { run_id: `run_${session}` } : {}), child_id: childId, message: "again" });
+      await prompted(ext);
+      expect(requests(ext)).toEqual({
+        spawns: [[childId, `run_${session}`, "required"]],
+        inputs: [[childId, "prompt", expect.stringContaining("again"), "required"]],
+      });
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("keeps the rest of a run in view, and resumable, after one child of it was resumed", async () => {
+    finished("s-two", "ch_first", { started_at: Date.now() - 3000 });
+    finished("s-two", "ch_second");
+    const ext = await start("s-two");
+    try {
+      await ext.run({ action: "resume", run_id: "run_s-two", child_id: "ch_first", message: "one" });
+      await prompted(ext);
+      for (const action of ["get", "status"]) {
+        const text = textOf(await ext.run({ action, run_id: "run_s-two" }));
+        expect(text).toContain("ch_first");
+        expect(text).toContain("ch_second");
+      }
+      await ext.run({ action: "resume", run_id: "run_s-two", child_id: "ch_second", message: "two" });
+      await prompted(ext, 2);
+      expect(ext.manager.inputs.map((i) => i.childId)).toEqual(["ch_first", "ch_second"]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("sends agent_message to a finished child taken over with its notice owed", async () => {
+    finished("s-msg", "ch_msg", { wake_due: true });
+    const ext = await start("s-msg");
+    try {
+      const sent = await ext.pi.tool("agent_message").execute(
+        "call", { action: "send", to: "ch_msg", message: "more" }, undefined, undefined, ext.ctx,
+      );
+      expect(textOf(sent)).not.toContain("Unknown child");
+      await prompted(ext);
+      expect(ext.manager.inputs.map((i) => i.childId)).toEqual(["ch_msg"]);
     } finally {
       await ext.shutdown();
     }
