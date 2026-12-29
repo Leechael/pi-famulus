@@ -137,7 +137,8 @@ pub(super) async fn sweep_before_idle_exit(state: Shared) {
             .await;
     }
     sweeping(&state, move |state| {
-        crate::gc::log_linked(&state.lock().unwrap().home.clone());
+        let home = state.lock().unwrap().home.clone();
+        crate::gc::log_linked(&home);
         run_session_gc(state, keep.gone, keep.empty, IDLE_SWEEP_MAX_SESSIONS);
         run_session_migration(state, IDLE_SWEEP_MAX_MOVES);
         run_archive_gc(state, keep.archive, IDLE_SWEEP_MAX_ARCHIVED);
@@ -251,7 +252,8 @@ pub(super) fn spawn_sweeps(state: &Shared) {
                 break;
             }
             sweeping(&state, move |state| {
-                crate::gc::log_linked(&state.lock().unwrap().home.clone());
+                let home = state.lock().unwrap().home.clone();
+                crate::gc::log_linked(&home);
                 prune_claims(&state.lock().unwrap());
                 run_session_gc(state, keep.gone, keep.empty, usize::MAX);
                 run_session_migration(state, MIGRATION_BATCH);
