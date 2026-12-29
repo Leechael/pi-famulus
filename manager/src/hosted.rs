@@ -110,8 +110,10 @@ struct Agent {
     /// Inputs sent to a process with no conversation that pi has not answered.
     unanswered: HashSet<String>,
     last_text: String,
-    /// completed / aborted / failed; None while a turn is in flight.
+    /// completed / aborted / failed / unknown; None while a turn is in flight.
     last_settle: Option<String>,
+    /// How the turn's last assistant message ended, as a `last_settle`.
+    message_outcome: Option<&'static str>,
     child_conn: Option<u64>,
     watchers: HashSet<u64>,
     stdin: Option<mpsc::UnboundedSender<String>>,
@@ -1653,17 +1655,21 @@ impl Hosted {
                         agent.idle_since = None;
                         agent.last_text.clear();
                         agent.last_settle = None;
+                        agent.message_outcome = None;
                     }
                     "agent_settled" => {
                         let aborted = value.get("aborted").and_then(|v| v.as_bool());
                         if agent.activity != "failed" {
                             agent.activity = "idle".into();
-                            // Older pi omits `aborted`; do not treat that as completed.
-                            agent.last_settle = Some(match aborted {
-                                Some(true) => "aborted".into(),
-                                Some(false) => "completed".into(),
-                                None => "unknown".into(),
-                            });
+                            // pi omits `aborted`: the last assistant message
+                            // says how the turn ended, and with none it is not
+                            // known.
+                            let outcome = match aborted {
+                                Some(true) => "aborted",
+                                Some(false) => "completed",
+                                None => agent.message_outcome.unwrap_or("unknown"),
+                            };
+                            agent.last_settle = Some(outcome.into());
                         } else {
                             agent.last_settle = Some("failed".into());
                         }
@@ -1672,6 +1678,16 @@ impl Hosted {
                         capped = over_cap_ids(&g);
                     }
                     "message_end" => {
+                        let message = &value["message"];
+                        if message["role"] == "assistant" {
+                            // The extension's rule for a turn it listens to.
+                            agent.message_outcome =
+                                message["stopReason"].as_str().map(|reason| match reason {
+                                    "error" => "failed",
+                                    "aborted" => "aborted",
+                                    _ => "completed",
+                                });
+                        }
                         if let Some(text) = assistant_text(&value) {
                             agent.last_text =
                                 proto::truncate_utf8_bytes(&text, proto::MAX_LAST_TEXT_BYTES);
@@ -2018,6 +2034,7 @@ impl Agent {
             unanswered: HashSet::new(),
             last_text: String::new(),
             last_settle: None,
+            message_outcome: None,
             child_conn: None,
             watchers: HashSet::new(),
             stdin: None,

@@ -723,6 +723,61 @@ fn what_a_replaced_process_left_does_not_reach_the_new_one() {
     assert_eq!(settled["residency"], "warm", "{settled}");
 }
 
+/// Ends a turn as pi 1.0.0 does: how it ended is the stop reason of the last
+/// assistant message, and `agent_settled` is bare. The prompt's text is that
+/// stop reason; `silent` is a turn with no assistant message.
+const STOPPING_PI: &str = r#"
+import json, sys
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    rid, kind, text = msg.get("id"), msg.get("type"), msg.get("message")
+    data = {"disposition": "started"} if kind == "prompt" else {"isStreaming": False}
+    emit({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
+    if kind == "prompt":
+        emit({"type": "agent_start"})
+        if text != "silent":
+            emit({"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": text}})
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        emit({"type": "agent_settled"})
+"#;
+
+#[test]
+fn a_turn_is_recorded_as_its_last_assistant_message_ended() {
+    let home = Home::new("hosted-stop");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-stop");
+    fs::write(home.path.join("fake-pi.py"), STOPPING_PI).unwrap();
+    let turn = |conn: &mut Conn, child: &str, reason: &str, expected: &str| {
+        conn.request_ok(
+            json!({"type": "agent_input", "child_id": child, "op": "prompt",
+            "text": reason, "source": "parent"}),
+        );
+        let settled = poll_until(Duration::from_secs(10), || {
+            (looked_up(conn, child)["last_settle"] == expected).then_some(())
+        });
+        assert!(
+            settled.is_some(),
+            "{reason}: {} instead of {expected}",
+            looked_up(conn, child)
+        );
+    };
+    for (child, reason, expected) in [
+        ("ch_000000a1", "stop", "completed"),
+        ("ch_000000a2", "error", "failed"),
+        ("ch_000000a3", "aborted", "aborted"),
+        ("ch_000000a4", "silent", "unknown"),
+    ] {
+        spawn_fake(&home, &mut conn, child);
+        turn(&mut conn, child, reason, expected);
+    }
+    // One turn's ending is not taken for the next one's.
+    turn(&mut conn, "ch_000000a1", "silent", "unknown");
+}
+
 #[test]
 fn a_parked_turn_with_no_replacement_still_reports() {
     let home = Home::new("hosted-one-report");
