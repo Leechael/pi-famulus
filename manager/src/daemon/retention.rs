@@ -477,12 +477,14 @@ fn keep_sessions(st: &DaemonState) -> HashSet<String> {
 /// A pi outside this lock may write between those looks and the rename, so the
 /// directory is looked at once more where it then is, and put back if an owner
 /// appeared or the records changed. One that cannot be put back stays in the
-/// trash, not to be emptied, and is added to `stranded`.
+/// trash, not to be emptied, and is added to `stranded`. Why a directory could
+/// not be moved there at all is added to `unmoved`.
 fn commit_session_removals(
     st: &mut DaemonState,
     batch: &[crate::gc::Candidate],
     since: u64,
     stranded: &mut Vec<PathBuf>,
+    unmoved: &mut Vec<std::io::Error>,
 ) -> Vec<String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     #[cfg(test)]
@@ -516,7 +518,8 @@ fn commit_session_removals(
         let name = format!("{}-{seq}", now_ms());
         // Held: another sweep may be emptying the trash.
         let held = trash.join(format!("{}{}-{name}", crate::gc::HELD_PREFIX, c.sid));
-        if std::fs::rename(&c.path, &held).is_err() {
+        if let Err(e) = std::fs::rename(&c.path, &held) {
+            unmoved.push(e);
             continue;
         }
         #[cfg(test)]
@@ -565,6 +568,7 @@ pub(super) fn run_session_gc(
     let _ = std::fs::create_dir_all(crate::gc::trash_dir(&home));
     let mut removed = Vec::new();
     let mut stranded = Vec::new();
+    let mut unmoved = Vec::new();
     for batch in found.chunks(SESSION_COMMIT_BATCH) {
         let mut st = state.lock().unwrap();
         removed.extend(commit_session_removals(
@@ -572,7 +576,17 @@ pub(super) fn run_session_gc(
             batch,
             since,
             &mut stranded,
+            &mut unmoved,
         ));
+    }
+    if let Some(first) = unmoved.first() {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: {} session directories could not be moved to the trash: {first}",
+                unmoved.len()
+            ),
+        );
     }
     for held in stranded {
         lifecycle::log_line(
@@ -835,6 +849,7 @@ mod tests {
                 &mut self.state.lock().unwrap(),
                 found,
                 since,
+                &mut Vec::new(),
                 &mut Vec::new(),
             )
         }
@@ -1101,6 +1116,37 @@ mod tests {
         assert!(held[0].join("tasks/sh_1.output").exists());
         let log = std::fs::read_to_string(fx.home.join("manager.log")).unwrap();
         assert!(log.contains("left in the trash"), "{log}");
+    }
+
+    #[test]
+    fn sessions_that_cannot_be_moved_are_logged_once_a_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: a plain query.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory modes
+        }
+        let fx = Fixture::new("unmovable");
+        for sid in ["a", "b", "c"] {
+            fx.session(sid, 25 * HOUR);
+        }
+        let mode = |mode: u32| {
+            let sessions = fx.home.join("sessions");
+            std::fs::set_permissions(sessions, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o500);
+        fx.sweep();
+        mode(0o700);
+
+        assert_eq!(fx.sessions(), ["a", "b", "c"]);
+        let log = std::fs::read_to_string(fx.home.join("manager.log")).unwrap_or_default();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("could not be moved"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let said = "gc: 3 session directories could not be moved to the trash: ";
+        assert!(lines[0].contains(said), "{log}");
+        assert!(lines[0].contains("denied"), "{log}");
     }
 
     #[test]
