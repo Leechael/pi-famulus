@@ -131,9 +131,6 @@ struct Agent {
     /// Parked: when, on the daemon clock, the process is ended if it is still
     /// there.
     end_due: Option<u64>,
-    /// Parked while that process was starting or in a turn, and the turn has
-    /// not ended since.
-    winding_down: bool,
     /// Connections that earlier processes of this child opened.
     retired_conns: HashSet<u64>,
     park_scheduled: bool,
@@ -275,14 +272,16 @@ impl Hosted {
     }
 
     /// The children that keep the daemon from idling out: the warm ones, and
-    /// those parked with a process still starting or in a turn.
-    pub fn warm_count(&self) -> usize {
+    /// the parked ones until their process has exited, which
+    /// [`PARK_EXIT_MS`] sees to. Whether a turn is open is not asked: the
+    /// daemon can learn of one after the park.
+    pub fn live_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap()
             .agents
             .values()
-            .filter(|a| a.is_at_work())
+            .filter(|a| a.is_live())
             .count()
     }
 
@@ -751,7 +750,6 @@ impl Hosted {
             self.mark_failed(child_id, process, &e.to_string());
             if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
                 agent.unexited &= agent.process != process;
-                agent.winding_down &= agent.process != process;
             }
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
         })?;
@@ -820,8 +818,6 @@ impl Hosted {
                     .get("isStreaming")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                // Parked while starting, with no turn to finish.
-                agent.winding_down &= streaming;
                 if agent.activity == "starting" {
                     if streaming {
                         agent.activity = "running".into();
@@ -1400,7 +1396,6 @@ impl Hosted {
             agent.residency = "parked".into();
             if agent.activity == "running" || agent.activity == "starting" {
                 agent.activity = "idle".into();
-                agent.winding_down = agent.unexited;
             }
             // A user's pi that has the child keeps it.
             if agent.claimers.is_empty() {
@@ -1660,7 +1655,6 @@ impl Hosted {
                         agent.last_settle = None;
                     }
                     "agent_settled" => {
-                        agent.winding_down = false;
                         let aborted = value.get("aborted").and_then(|v| v.as_bool());
                         if agent.activity != "failed" {
                             agent.activity = "idle".into();
@@ -1786,7 +1780,6 @@ impl Hosted {
             agent.unexited = false;
             agent.end = None;
             agent.end_due = None;
-            agent.winding_down = false;
             let parent = agent.parent_session.clone();
             if agent.park_scheduled || agent.residency == "parked" {
                 agent.residency = "parked".into();
@@ -2036,18 +2029,9 @@ impl Agent {
             unexited: false,
             end: None,
             end_due: None,
-            winding_down: false,
             retired_conns: HashSet::new(),
             park_scheduled: false,
         }
-    }
-
-    /// Warm, or parked with its process still starting or in a turn.
-    fn is_at_work(&self) -> bool {
-        self.residency == "warm"
-            || self.winding_down
-            // A turn that began after the park.
-            || (self.unexited && matches!(self.activity.as_str(), "running" | "starting"))
     }
 
     /// Warm, or with a process that has not exited and had its output read.
@@ -2937,34 +2921,25 @@ mod process_tests {
     }
 
     #[test]
-    fn a_parked_child_counts_while_its_process_is_in_a_turn() {
-        let (home, hosted, _sent) = warm_child("winding", 5);
-        let process = |hosted: &Hosted| {
-            hosted
-                .inner
-                .lock()
-                .unwrap()
-                .agents
-                .get_mut("ch_a")
-                .unwrap()
-                .unexited = true;
-        };
-        process(&hosted);
+    fn a_parked_child_counts_until_its_process_has_exited() {
+        let (home, hosted, _sent) = warm_child("lingering", 5);
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_a")
+            .unwrap()
+            .unexited = true;
         hosted.park("ch_a", "test").unwrap();
-        assert_eq!(hosted.warm_count(), 0, "parked idle, about to exit");
+        assert_eq!(hosted.live_count(), 1, "parked idle, not yet exited");
 
-        // A turn that starts after the park.
         hosted.on_line("ch_a", 5, r#"{"type":"agent_start"}"#);
-        assert_eq!(hosted.warm_count(), 1);
         hosted.on_line("ch_a", 5, r#"{"type":"agent_settled"}"#);
-        assert_eq!(hosted.warm_count(), 0, "the turn has ended");
+        assert_eq!(hosted.live_count(), 1, "its turn over, not yet exited");
 
-        hosted.on_line("ch_a", 5, r#"{"type":"agent_start"}"#);
-        hosted.park("ch_a", "test").unwrap();
-        hosted.park("ch_a", "test").unwrap();
-        assert_eq!(hosted.warm_count(), 1, "parked in a turn");
         hosted.on_exit("ch_a", 5, Some(0));
-        assert_eq!(hosted.warm_count(), 0, "exited");
+        assert_eq!(hosted.live_count(), 0, "exited");
         std::fs::remove_dir_all(&home).ok();
     }
 }

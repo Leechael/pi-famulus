@@ -1598,23 +1598,26 @@ fn typing_in_top_into_a_child_whose_conversation_is_lost_starts_no_empty_one() {
 
 /// A stand-in that does not finish when its stdin closes: it waits for the
 /// file `FAKE_RELEASE`. With `FAKE_SILENT` it never answers, so it stays
-/// starting; otherwise a prompt begins a turn that does not end.
+/// starting; otherwise a prompt begins a turn that does not end, unless
+/// `FAKE_PROMPT` says to answer it and announce no turn (`unannounced`), or
+/// not to answer it (`unanswered`).
 const LINGERING_PI: &str = r#"
 import json, os, sys, time
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 silent = os.environ.get("FAKE_SILENT") == "1"
+prompted = os.environ.get("FAKE_PROMPT")
 for raw in sys.stdin:
     msg = json.loads(raw)
-    if silent:
+    if silent or (msg.get("type") == "prompt" and prompted == "unanswered"):
         open(os.environ["FAKE_ASKED"], "w").close()
         continue
     emit({"type": "response", "id": msg.get("id"), "success": True,
           "data": {"isStreaming": False, "disposition": "started"}})
-    if msg.get("type") == "prompt":
+    if msg.get("type") == "prompt" and prompted != "unannounced":
         emit({"type": "agent_start"})
-deadline = time.time() + 30
+deadline = time.time() + 90
 while not os.path.exists(os.environ["FAKE_RELEASE"]) and time.time() < deadline:
     time.sleep(0.02)
 "#;
@@ -1644,15 +1647,18 @@ fn exits_only_once_the_process_is_done(home: &Home, daemon: &mut DaemonChild, co
         "the parent never disconnected"
     );
     // No idle countdown at all: a timer armed by the disconnect would be
-    // listed until it is stepped.
-    home.settle();
-    let clock = clock_request(&home.path, json!({"type": "clock_status"}));
-    let pending = clock["pending"].as_array().unwrap();
-    assert!(
-        pending.iter().all(|t| t["label"] != "idle"),
-        "counting down to an exit with a parked child still at work: {clock}"
-    );
-    assert!(daemon.try_wait().unwrap().is_none());
+    // listed until it is stepped. Nor after the idle time has gone by.
+    for step in [0, 6_000] {
+        home.advance_now(step);
+        home.settle();
+        let clock = clock_request(&home.path, json!({"type": "clock_status"}));
+        let pending = clock["pending"].as_array().unwrap();
+        assert!(
+            pending.iter().all(|t| t["label"] != "idle"),
+            "counting down to an exit with a parked child's process there: {clock}"
+        );
+        assert!(daemon.try_wait().unwrap().is_none());
+    }
     fs::write(home.path.join("release"), "").unwrap();
     assert!(
         poll_true(Duration::from_secs(10), || {
@@ -1699,6 +1705,116 @@ fn a_child_parked_while_starting_holds_off_the_idle_exit_until_its_process_is_do
     );
     conn.request_ok(json!({"type": "agent_park", "child_id": "ch_linger"}));
     exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+/// Start a lingering child with `FAKE_PROMPT` set to `prompted`.
+fn spawn_lingering(home: &Home, conn: &mut Conn, prompted: &str) -> Value {
+    let mut spawn = lingering_spawn(home, false);
+    spawn["env"]["FAKE_PROMPT"] = json!(prompted);
+    conn.request_ok(spawn)
+}
+
+/// The id `lingering_spawn` gives its child.
+const LINGERING: &str = "ch_linger";
+
+#[test]
+fn a_child_parked_before_its_turn_is_announced_holds_off_the_idle_exit() {
+    let home = Home::new("parked-unannounced");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    spawn_lingering(&home, &mut conn, "unannounced");
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": LINGERING, "op": "prompt",
+        "text": "hi", "source": "parent",
+    }));
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+#[test]
+fn a_child_parked_before_its_prompt_is_answered_holds_off_the_idle_exit() {
+    let home = Home::new("parked-unanswered");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    spawn_lingering(&home, &mut conn, "unanswered");
+    send_as(
+        &mut conn,
+        "asking",
+        json!({
+            "type": "agent_input", "child_id": LINGERING, "op": "prompt",
+            "text": "hi", "source": "parent",
+        }),
+    );
+    let asked = home.path.join("asked");
+    assert!(
+        poll_true(Duration::from_secs(10), || asked.exists()),
+        "the child never read its prompt"
+    );
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+#[test]
+fn a_parked_idle_child_holds_off_the_idle_exit_until_its_process_is_done() {
+    let home = Home::new("parked-idle");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    conn.request_ok(lingering_spawn(&home, false));
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+/// The park's deadline bounds how long a process that stays holds off the
+/// idle exit.
+#[test]
+fn a_parked_child_that_never_exits_is_ended_and_the_daemon_idles_out() {
+    let home = Home::new("parked-stuck");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    let spawned = conn.request_ok(lingering_spawn(&home, false));
+    let child = spawned["pid"].as_u64().unwrap() as u32;
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    drop(conn);
+    let events = home.path.join("sessions/sess-linger/events.jsonl");
+    assert!(
+        poll_true(Duration::from_secs(10), || fs::read_to_string(&events)
+            .is_ok_and(|log| log.contains("session.disconnect"))),
+        "the parent never disconnected"
+    );
+
+    // Short of the deadline, which the first tick after the park sets.
+    for _ in 0..29 {
+        home.advance_now(1_000);
+        home.settle();
+    }
+    assert!(pid_running(child), "ended before its time");
+    let clock = clock_request(&home.path, json!({"type": "clock_status"}));
+    let pending = clock["pending"].as_array().unwrap();
+    assert!(
+        pending.iter().all(|t| t["label"] != "idle"),
+        "counting down to an exit with a parked child's process there: {clock}"
+    );
+    // Nor already on its way out: a daemon shutting down refuses a hello.
+    let mut again = home.connect();
+    let hello = again.hello_cli();
+    assert_eq!(hello["ok"], json!(true), "exiting under a process: {hello}");
+    drop(again);
+
+    assert!(
+        poll_true(Duration::from_secs(20), || {
+            if daemon.try_wait().unwrap().is_some() {
+                return true;
+            }
+            let _ = std::panic::catch_unwind(|| home.advance_now(1_000));
+            false
+        }),
+        "daemon did not idle out"
+    );
+    assert!(!pid_running(child), "left its process behind");
 }
 
 /// Says which launch it is on stderr. The first exits cleanly when its stdin

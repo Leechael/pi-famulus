@@ -1724,7 +1724,7 @@ fn idle_exit_blocked(st: &DaemonState) -> bool {
         || st.upgrading
         || st.hold_idle
         || st.conns.values().any(|c| c.role != ConnRole::Child)
-        || st.hosted.warm_count() > 0
+        || st.hosted.live_count() > 0
 }
 
 /// §3.2: arm the 5s idle timer when the last parent/cli connection went away
