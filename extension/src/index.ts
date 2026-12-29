@@ -999,10 +999,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   };
   const resolveChildAgent = (name: string | undefined) =>
     resolveAgentDef(agentLoader ? agentLoader.reload().definitions : [], name); // builtins-only fallback
+  /**
+   * This session's record of a child, by id or name (the newest of a name).
+   * What starts or messages a child looks it up here: another session's child
+   * is never reached.
+   */
+  const ownRecord = (childIdOrName: string): AgentChildRecord | undefined => {
+    const sid = ctx?.sessionManager.getSessionId();
+    // A one-shot child lives in this process and has no record.
+    return sid && !oneShot ? findAgentChildRecord(home, childIdOrName, sid) : undefined;
+  };
   /** How an ended child would take another turn; throws when it must not. */
   const planTurn = async (childId: string): Promise<{ record: AgentChildRecord; revival: Revival } | undefined> => {
-    // A one-shot child lives in this process and has no record.
-    const record = oneShot ? undefined : findAgentChildRecord(home, childId);
+    const record = ownRecord(childId);
     if (!record) return undefined;
     const revival = await planRevival({
       client,
@@ -1017,7 +1026,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const registry = subagentRegistry;
     // A recorded child is a hosted one; only the daemon can run it again.
     if (!registry || oneShot) return undefined;
-    const rec = findAgentChildRecord(home, childId);
+    const rec = ownRecord(childId);
     if (!rec) return undefined;
     if (registry.handle(rec.child_id)) {
       return registry.get(rec.run_id);
