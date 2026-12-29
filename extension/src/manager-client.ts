@@ -27,6 +27,11 @@ const PROTOCOL = 7;
 const HELLO_TIMEOUT_MS = 5000;
 const RECONNECT_HELLO_TIMEOUT_MS = 25_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+// `agent_spawn` and `agent_input` may start a process. The daemon's worst case
+// (manager/src/hosted.rs) is 40s: 10s to end the previous process, 15s
+// (HANDSHAKE_TIMEOUT) for the new one to be ready and 15s for it to answer the
+// input. A shorter timer reports as failed what is then delivered.
+const HOSTED_REQUEST_TIMEOUT_MS = 60_000;
 // One bounded startup budget: keep waiting for a live child, but only
 // respawn when it explicitly reports losing the daemon's lifetime lock.
 const STARTUP_WINDOW_MS = 10_000;
@@ -733,7 +738,7 @@ export class ManagerClient {
       env: input.env,
       conversation: input.conversation,
       ...(input.sessionFile ? { session_file: input.sessionFile } : {}),
-    }, 20_000).catch((error: unknown) => {
+    }, HOSTED_REQUEST_TIMEOUT_MS).catch((error: unknown) => {
       throw explainRefusal(input.childId, error);
     });
   }
@@ -748,7 +753,7 @@ export class ManagerClient {
       source,
       conversation,
       ...(since ? { since } : {}),
-    }, 20_000).catch((error: unknown) => {
+    }, HOSTED_REQUEST_TIMEOUT_MS).catch((error: unknown) => {
       throw explainRefusal(childId, error);
     });
   }
@@ -1003,10 +1008,15 @@ export class ManagerClient {
     }
     // Pass --home explicitly: relying on PI_FAMULUS_HOME env inheritance breaks when
     // this.home came from an explicit override rather than the environment.
+    // A hosted child can be the one that starts the daemon, and what the daemon
+    // starts later must not take itself for that child.
+    const env = { ...process.env };
+    delete env.PI_FAMULUS_CHILD_ID;
+    delete env.PI_FAMULUS_CHILD_TOKEN;
     const child = spawn(this.managerPath, ["--home", this.home, "daemon"], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env,
     });
     const streams = [child.stdout, child.stderr];
     // Each pipe owns its partial UTF-8 bytes; interleaved streams cannot share carry.
@@ -1261,6 +1271,13 @@ export class ManagerClient {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new Error("subagent admission cancelled"));
+        return;
+      }
+      // The daemon closes the connection on a larger frame, and a retryable
+      // request would do that again after every reconnect.
+      const size = encodeFrame({ v: 1, id: randomUUID(), ...msg }).length - 4;
+      if (size > MAX_FRAME_BYTES) {
+        reject(new Error(`pi-famulus request too large: ${type} is ${size} bytes, the limit is ${MAX_FRAME_BYTES}`));
         return;
       }
       const entry: PendingRequest = {

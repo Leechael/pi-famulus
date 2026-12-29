@@ -237,7 +237,7 @@ fn release(state: &Shared) {
 /// Run `performing`, deciding a shutdown if `signal` arrives meanwhile: the
 /// accept loop, which otherwise listens for it, is busy here, and an exec
 /// would lose it.
-// deferred: a signal that arrives after the last check before the exec | impact: that one SIGTERM or SIGINT is ignored and the new image keeps running | trigger: a report of a stop ignored during an upgrade
+// deferred: a stop signal from the last yield of the upgrade on, which is at the latest the flush of the writers: it is noticed only where the upgrade yields, and the snapshot, the synced write of the handover, the shutdown check and the exec do not | impact: that SIGTERM or SIGINT is either consumed by this image and never acted on, so the new one keeps serving, or kills the daemon around the exec, before the new image has a handler: running tasks die with their records still saying running, and handover.json, the socket and the pid file are left | trigger: a report of a stop ignored, or of a daemon killed, during an upgrade
 pub(crate) async fn unless_signalled<T>(
     state: &Shared,
     signal: impl std::future::Future<Output = ()>,
@@ -273,6 +273,34 @@ pub(crate) async fn pause(state: &Shared) {
     drop(gate.write().await);
 }
 
+/// Close every client connection and let the writers flush what the fanout
+/// pushed, so `delivered_cursor` is what clients really got.
+async fn disconnect(state: &Shared) {
+    let (carried, writer_tasks) = daemon::close_all_connections(state, "upgrade");
+    let writers = state.lock().unwrap().writers.clone();
+    let flushed = |d: Duration| {
+        let writers = writers.clone();
+        async move {
+            tokio::time::timeout(d, async {
+                while writers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    };
+    if !flushed(FLUSH_TIMEOUT).await {
+        // A client that stopped reading: stop its writer, so what it was
+        // written up to is final (the rest is replayed on reconnect).
+        for w in &writer_tasks {
+            w.abort();
+        }
+        flushed(Duration::from_millis(500)).await;
+    }
+    daemon::carry_watches(state, carried);
+}
+
 /// Perform a preflighted upgrade. Returns only when it did not happen (the
 /// error); on success the process image is replaced.
 pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: Ready) -> String {
@@ -306,38 +334,23 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     //    on.
     let quiesce = async {
         pause(state).await;
-        park_all(state).await;
+        settle(state).await;
     };
-    if let Err(e) = tokio::time::timeout(QUIESCE_TIMEOUT, quiesce).await {
+    let quiet = tokio::time::timeout(QUIESCE_TIMEOUT, quiesce).await;
+    // Whatever became of the wait, and outside its limit: the pause told the
+    // pumps to stop, a resume restarts only the pipes the entries hold, and
+    // giving this up half way would close them.
+    park_all(state).await;
+    if let Err(e) = quiet {
         let msg = format!("quiesce timed out ({e}); resumed");
-        resume(state);
+        // The pause dropped requests: only a client whose connection closes
+        // sends them again.
+        disconnect(state).await;
+        resume_disconnected(state);
         return fail(state, &from_version, Some(to_version), trigger, msg);
     }
-    // 2. Close every client connection and let the writers flush what the
-    //    fanout pushed, so `delivered_cursor` is what clients really got.
-    let (carried, writer_tasks) = daemon::close_all_connections(state, "upgrade");
-    let writers = state.lock().unwrap().writers.clone();
-    let flushed = |d: Duration| {
-        let writers = writers.clone();
-        async move {
-            tokio::time::timeout(d, async {
-                while writers.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .is_ok()
-        }
-    };
-    if !flushed(FLUSH_TIMEOUT).await {
-        // A client that stopped reading: stop its writer, so what it was
-        // written up to is final (the rest is replayed on reconnect).
-        for w in &writer_tasks {
-            w.abort();
-        }
-        flushed(Duration::from_millis(500)).await;
-    }
-    daemon::carry_watches(state, carried);
+    // 2. Close every client connection.
+    disconnect(state).await;
 
     // 3. Snapshot, hand the descriptors over, exec.
     let snap = match snapshot(
@@ -446,8 +459,6 @@ fn fail(state: &Shared, from: &str, to: Option<String>, trigger: &str, error: St
     error
 }
 
-/// Wait for every task's pumps, fanout and exit watch to stop, collecting
-/// the pumps' descriptors back into the entries.
 /// A task being parked: id, its output tee, and the tee's reader tasks.
 type ParkedJob = (
     String,
@@ -456,12 +467,24 @@ type ParkedJob = (
     Option<tokio::task::JoinHandle<()>>,
 );
 
-async fn park_all(state: &Shared) {
+/// Wait for the requests under way and the children's processes to end.
+async fn settle(state: &Shared) {
     // In-flight requests are cancelled at their next await; wait for them.
     let inflight = state.lock().unwrap().inflight.clone();
     while inflight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    // The new image would know nothing of the hosted children's processes,
+    // and a shell's stop by its child is not served while requests are paused.
+    let hosted = state.lock().unwrap().hosted.clone();
+    for child in hosted.end_all().await {
+        daemon::stop_child_bash_of(state, &child, None);
+    }
+}
+
+/// Wait for every task's pumps, fanout and exit watch to stop, collecting
+/// the pumps' descriptors back into the entries.
+async fn park_all(state: &Shared) {
     let jobs: Vec<ParkedJob> = {
         let mut st = state.lock().unwrap();
         st.registry

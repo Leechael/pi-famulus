@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentRecordPath, writeAgentChildRecord, type AgentChildRecord } from "../../src/subagent/agent-records";
-import { FakeHostedManager, resetHostedFakes, settleAsync, startHostedExtension, wakeDetails } from "./hosted-fakes";
+import {
+  FakeHostedManager, resetHostedFakes, settleAsync, startHostedExtension, textOf, until, wakeDetails, writeSessionFile,
+} from "./hosted-fakes";
 import "../../src/index";
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
@@ -19,6 +21,7 @@ vi.mock("../../src/manager-client", async (importOriginal) => {
 const home = mkdtempSync(join(tmpdir(), "pi-famulus-takeover-"));
 process.env.PI_FAMULUS_HOME = home;
 process.env.PI_FAMULUS_PI = JSON.stringify(["pi"]);
+process.env.PI_CODING_AGENT_DIR = join(home, "pi-agent");
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
 type Found = Record<string, unknown> | null;
@@ -270,6 +273,151 @@ describe("taking over a child", () => {
       await settleAsync(30);
       expect(ext.pi.sent).toHaveLength(1);
       expect(reports(ext)[0]!.children.map((c) => [c.childId, c.status])).toEqual([["ch_live", "completed"], ["ch_gone", "interrupted"]]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});
+
+describe("naming a child that is known but not attached", () => {
+  /** A finished child as its record left it, conversation included. */
+  const finished = (sessionId: string, childId: string, extra: Partial<AgentChildRecord> = {}): void => {
+    seed(sessionId, childId, { status: "completed", had_conversation: true, result_tail: `result of ${childId}`, ...extra });
+    writeSessionFile(childId);
+  };
+  const requests = (ext: Ext) => ({
+    spawns: ext.manager.spawns.map((s) => [s.childId, s.runId, s.conversation]),
+    inputs: ext.manager.inputs.map((i) => [i.childId, i.op, i.text, i.conversation]),
+  });
+  const prompted = (ext: Ext, count = 1) => until(() => ext.manager.inputs.length >= count, "the input");
+
+  it.each([
+    ["run_id and child_id", true],
+    ["child_id alone", false],
+  ])("resumes a finished child taken over with its notice owed, by %s", async (_how, withRun) => {
+    const session = `s-owed-${withRun}`;
+    const childId = `ch_owed_${withRun}`;
+    finished(session, childId, { wake_due: true });
+    const ext = await start(session);
+    try {
+      expect(reports(ext)).toHaveLength(1);
+      await ext.run({ action: "resume", ...(withRun ? { run_id: `run_${session}` } : {}), child_id: childId, message: "again" });
+      await prompted(ext);
+      expect(requests(ext)).toEqual({
+        spawns: [[childId, `run_${session}`, "required"]],
+        inputs: [[childId, "prompt", expect.stringContaining("again"), "required"]],
+      });
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it.each(["resume", "steer"])("takes %s of a one-child run by run_id alone", async (action) => {
+    const session = `s-only-${action}`;
+    const childId = `ch_only_${action}`;
+    finished(session, childId, { wake_due: true });
+    const ext = await start(session);
+    try {
+      await ext.run({ action, run_id: `run_${session}`, message: "again" });
+      await prompted(ext);
+      expect(requests(ext)).toEqual({
+        spawns: [[childId, `run_${session}`, "required"]],
+        inputs: [[childId, "prompt", expect.stringContaining("again"), "required"]],
+      });
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("starts nothing for a run of several children named by run_id alone", async () => {
+    finished("s-many", "ch_one", { wake_due: true });
+    finished("s-many", "ch_other", { wake_due: true });
+    const ext = await start("s-many");
+    try {
+      const call = (action: string) => ext.run({ action, run_id: "run_s-many", message: "again" });
+      await expect(call("resume")).rejects.toThrow("resume requires child_id");
+      await expect(call("steer")).rejects.toThrow("has 0 running subagents; specify child_id");
+      expect(requests(ext)).toEqual({ spawns: [], inputs: [] });
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("keeps the rest of a run in view, and resumable, after one child of it was resumed", async () => {
+    finished("s-two", "ch_first", { started_at: Date.now() - 3000 });
+    finished("s-two", "ch_second");
+    const ext = await start("s-two");
+    try {
+      await ext.run({ action: "resume", run_id: "run_s-two", child_id: "ch_first", message: "one" });
+      await prompted(ext);
+      for (const action of ["get", "status"]) {
+        const text = textOf(await ext.run({ action, run_id: "run_s-two" }));
+        expect(text).toContain("ch_first");
+        expect(text).toContain("ch_second");
+      }
+      await ext.run({ action: "resume", run_id: "run_s-two", child_id: "ch_second", message: "two" });
+      await prompted(ext, 2);
+      expect(ext.manager.inputs.map((i) => i.childId)).toEqual(["ch_first", "ch_second"]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("sends agent_message to a finished child taken over with its notice owed", async () => {
+    finished("s-msg", "ch_msg", { wake_due: true });
+    const ext = await start("s-msg");
+    try {
+      const sent = await ext.pi.tool("agent_message").execute(
+        "call", { action: "send", to: "ch_msg", message: "more" }, undefined, undefined, ext.ctx,
+      );
+      expect(textOf(sent)).not.toContain("Unknown child");
+      await prompted(ext);
+      expect(ext.manager.inputs.map((i) => i.childId)).toEqual(["ch_msg"]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});
+
+// What a daemon returns for a child that ended while nobody listened. A turn that
+// pi closed with a bare `agent_settled` is `unknown` unless the daemon could tell
+// from the last message; `aborted` is its word for an interrupted turn.
+describe("the report of a child that ended while this session was away", () => {
+  const UNRECORDED = "turn ended while this session was away; how it ended was not recorded";
+  const idle = { activity: "idle", residency: "parked" };
+  const cases: [string, Found, { status: string; result: string; error?: string }][] = [
+    ["unknown, with a last text", ended("unknown", "done"), { status: "interrupted", result: "done", error: UNRECORDED }],
+    ["completed", ended("completed", "done"), { status: "completed", result: "done" }],
+    ["failed", ended("failed", "half"), { status: "failed", result: "half", error: "hosted child process failed" }],
+    ["interrupted", ended("aborted", "half"), { status: "interrupted", result: "half", error: "parent session ended" }],
+    ["unknown, without a text", { ...idle, last_settle: "unknown" }, { status: "interrupted", result: "", error: "parent session ended" }],
+    ["no answer about the child", null, { status: "interrupted", result: "", error: "parent session ended" }],
+  ];
+
+  it.each(cases)("%s", async (name, found, expected) => {
+    const session = `s-report-${name.replace(/\W+/g, "-")}`;
+    const childId = `ch_${session}`;
+    seed(session, childId);
+    answers.set(childId, found);
+    const ext = await start(session);
+    try {
+      const [child] = reports(ext)[0]!.children;
+      expect({ status: child!.status, result: child!.result, error: child!.error }).toEqual(expected);
+      expect(String(ext.pi.sent[0]!.message.content)).toContain(expected.error ?? expected.result);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("unknown, found at a reconnect, says the same", async () => {
+    seed("s-report-outage", "ch_report_outage");
+    answers.set("ch_report_outage", running);
+    const ext = await start("s-report-outage");
+    try {
+      answers.set("ch_report_outage", ended("unknown", "done"));
+      ext.manager.fireReconnect();
+      await settleAsync(30);
+      expect(reports(ext)).toMatchObject([{ children: [{ status: "interrupted", result: "done", error: UNRECORDED }] }]);
     } finally {
       await ext.shutdown();
     }

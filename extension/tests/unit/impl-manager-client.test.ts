@@ -154,6 +154,7 @@ async function startFakeManager(home: string): Promise<FakeManager> {
       case "agent_input": {
         // A text or name that names an error code is refused with it.
         const code = String(msg.type === "agent_input" ? msg.text : msg.name);
+        if (code === "unanswered") return null;
         return code.startsWith("E_")
           ? { v: 1, id: msg.id, ok: false, error: { code, message: "refused" } }
           : { v: 1, id: msg.id, ok: true };
@@ -730,6 +731,39 @@ describe("ManagerClient (integration, fake manager)", () => {
     }
   }, 10000);
 
+  it("refuses a request over the frame limit and keeps the connection", async () => {
+    await client.connect();
+    const written = fake.received.length;
+    await expect(client.start({ kind: "shell", command: "x".repeat(4 * 1024 * 1024), cwd: "/", env: {} }))
+      .rejects.toThrow(/^pi-famulus request too large: start is \d{7} bytes, the limit is 4194304$/);
+    await expect(client.wait("sh_a1b2c3d4", 0)).resolves.toMatchObject({ done: true });
+    expect(fake.received.slice(written).map((message) => message.type)).toEqual(["wait"]);
+    expect(fake.received.filter((message) => message.type === "hello")).toHaveLength(1);
+  });
+
+  it("waits out the daemon's longest start before giving up on a spawn or an input", async () => {
+    fake.setProtocol(6);
+    const clock = new ManualClock();
+    client = new ManagerClient({ home, sessionId: "sess-1", managerPath: null, clock });
+    await client.connect();
+    const settled: string[] = [];
+    const spawn = { childId: "ch_00000001", runId: "run_1", argv: ["pi"], cwd: "/", env: {} };
+    for (const pending of [
+      client.agentSpawn({ ...spawn, name: "unanswered", conversation: "fresh" }),
+      client.agentInput("ch_00000001", "prompt", "unanswered", "parent", "required"),
+    ]) void pending.catch((error: Error) => settled.push(error.message));
+    // 40s is the daemon's worst case (manager/src/hosted.rs).
+    clock.advanceBy(45_000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).toEqual([]);
+    clock.advanceBy(15_000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled.sort()).toEqual([
+      "pi-famulus request timed out: agent_input",
+      "pi-famulus request timed out: agent_spawn",
+    ]);
+  });
+
   it("fails an agent_input at once when the connection drops and never resends it", async () => {
     fake.setProtocol(6);
     await client.connect();
@@ -772,6 +806,29 @@ describe("ManagerClient (integration, fake manager)", () => {
     }
     await expect(client.agentInput("ch_00000001", "prompt", "E_FORBIDDEN", "parent", "required"))
       .rejects.toMatchObject({ code: "E_FORBIDDEN", message: "refused" });
+  });
+
+  // The stand-in daemon is a shell script.
+  it.skipIf(process.platform === "win32")("starts the daemon without a hosted child's identity", async () => {
+    await fake.close();
+    const seen = join(home, "daemon-env");
+    const daemon = join(home, "daemon.sh");
+    writeFileSync(
+      daemon,
+      `#!/bin/sh\necho "\${PI_FAMULUS_CHILD_ID-unset} \${PI_FAMULUS_CHILD_TOKEN-unset} \${PI_FAMULUS_CHILD_RUN-unset}" > '${seen}'\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv("PI_FAMULUS_CHILD_ID", "ch_test");
+    vi.stubEnv("PI_FAMULUS_CHILD_TOKEN", "token");
+    vi.stubEnv("PI_FAMULUS_CHILD_RUN", "run_test");
+    const lone = new ManagerClient({ home, sessionId: "sess-env", managerPath: daemon });
+    try {
+      expect(await lone.connect()).toBe(false);
+      expect(readFileSync(seen, "utf8")).toBe("unset unset run_test\n");
+    } finally {
+      vi.unstubAllEnvs();
+      await lone.close();
+    }
   });
 
   it("marks itself unavailable when the manager is unreachable", async () => {

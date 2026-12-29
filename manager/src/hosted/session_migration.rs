@@ -231,6 +231,9 @@ pub fn pass(home: &Path, limit: usize, rename: Rename, hold: &mut Hold) -> Pass 
     };
     let mut rest = candidates.as_slice();
     while !rest.is_empty() && done.moved.len() < limit {
+        if rest.len() < candidates.len() {
+            crate::gc::pause_between_batches();
+        }
         let room = limit - done.moved.len();
         let batch = &rest[..rest.len().min(COMMIT_BATCH).min(room)];
         rest = &rest[batch.len()..];

@@ -160,6 +160,9 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
   };
 }
 
+/** The daemon has the last text of a turn nobody heard end, but not its outcome. */
+export const UNRECORDED_END = "turn ended while this session was away; how it ended was not recorded";
+
 /** What the daemon reports while a child's run is still going. */
 export function isLiveChild(found: Record<string, unknown>): boolean {
   return found.activity === "running" || found.activity === "starting";
@@ -343,7 +346,9 @@ class HostedRpcSession implements ChildSessionAdapter {
       const status = settledStatusOf(found);
       if (status === "interrupted") return { interrupted: "aborted" };
       if (status === "failed") this.lastFailure ??= { stopReason: "error", errorMessage: "hosted child process failed" };
-      if (!status && this.liveEnd && !turn.settled) return { interrupted: "parent session ended" };
+      if (!status && this.liveEnd && !turn.settled) {
+        return { interrupted: found.last_text ? UNRECORDED_END : "parent session ended" };
+      }
     }
     if (this.lastFailure?.stopReason === "aborted") return { interrupted: "aborted" };
   }

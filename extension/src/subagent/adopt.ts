@@ -17,7 +17,7 @@ import {
   writeAgentChildRecord,
   type AgentChildRecord,
 } from "./agent-records";
-import { isLiveChild, settledStatusOf, watchHostedChild } from "./hosted-session";
+import { isLiveChild, settledStatusOf, UNRECORDED_END, watchHostedChild } from "./hosted-session";
 import type { SubagentRegistry } from "./registry";
 import { priorChildOf } from "./stored-run";
 
@@ -79,9 +79,11 @@ export function createAdopter(deps: AdoptDeps): Adopter {
         // No control record left.
       }
     }
-    const status = (found && settledStatusOf(found)) || "interrupted";
+    const settled = found ? settledStatusOf(found) : undefined;
+    const status = settled ?? "interrupted";
     const error = status === "completed" ? undefined
-      : rec.error ?? (status === "failed" ? "hosted child process failed" : "parent session ended");
+      : rec.error ?? (status === "failed" ? "hosted child process failed"
+        : !settled && found && text ? UNRECORDED_END : "parent session ended");
     return {
       ...rec,
       status,

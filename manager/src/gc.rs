@@ -37,6 +37,7 @@ pub const MAX_FINISHED_TASKS: usize = 2_000;
 /// Control records of parked children kept per parent session and in all.
 pub const MAX_PARKED_AGENTS_PER_SESSION: usize = 64;
 pub const MAX_PARKED_AGENTS: usize = 256;
+const MIN_SUBAGENT_SESSION_RETENTION_MS: u64 = 24 * 3_600_000;
 /// A prompt younger than this is never removed: the extension writes it
 /// before `agent_spawn`, and the record appears only after pi has answered.
 const PROMPT_GRACE_MS: u64 = 10 * 60_000;
@@ -75,12 +76,18 @@ pub fn parked_agent_retention_ms(home: &Path) -> Result<u64, String> {
 }
 
 /// `subagentSessionRetention` from `<home>/config.json`, like [`retention_ms`].
+/// Below a day it is invalid: a bare number is seconds and `m` minutes, so a
+/// value meant as days or months would delete the archive within minutes.
 pub fn subagent_session_retention_ms(home: &Path) -> Result<u64, String> {
-    config_duration(
+    let ms = config_duration(
         home,
         "subagentSessionRetention",
         DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
-    )
+    )?;
+    if ms < MIN_SUBAGENT_SESSION_RETENTION_MS {
+        return Err("subagentSessionRetention is below the minimum of 1d".into());
+    }
+    Ok(ms)
 }
 
 /// `finishedTaskRetention` from `<home>/config.json`, like [`retention_ms`].
@@ -106,6 +113,14 @@ fn config_duration(home: &Path, key: &str, default: u64) -> Result<u64, String> 
             "{key} must be a duration string such as \"24h\", got {other}"
         )),
     }
+}
+
+/// Call between two batches of a sweep, with no lock held. A mutex is not
+/// fair: a loop that takes it again at once keeps a waiting request out until
+/// its last batch. A sleep and not a yield, as the woken waiter has to be
+/// running before the lock is taken again. For blocking threads only.
+pub(crate) fn pause_between_batches() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
 }
 
 /// How many ids a sweep names individually in manager.log before falling

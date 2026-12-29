@@ -32,6 +32,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
 /// How long a parked child's process has to exit on its closed stdin.
 const PARK_EXIT_MS: u64 = 30_000;
+/// Most of a child's stderr that is kept.
+const STDERR_KEPT: usize = 4000;
+/// How long a child's process has to exit on its closed stdin before an
+/// upgrade ends it: well inside the time the upgrade's quiesce has.
+const UPGRADE_EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Most control records removed per hold of the agents lock.
 const RECLAIM_BATCH: usize = 64;
 /// Numbers the processes started for children. One counter for all of them,
@@ -105,8 +110,10 @@ struct Agent {
     /// Inputs sent to a process with no conversation that pi has not answered.
     unanswered: HashSet<String>,
     last_text: String,
-    /// completed / aborted / failed; None while a turn is in flight.
+    /// completed / aborted / failed / unknown; None while a turn is in flight.
     last_settle: Option<String>,
+    /// How the turn's last assistant message ended, as a `last_settle`.
+    message_outcome: Option<&'static str>,
     child_conn: Option<u64>,
     watchers: HashSet<u64>,
     stdin: Option<mpsc::UnboundedSender<String>>,
@@ -126,9 +133,6 @@ struct Agent {
     /// Parked: when, on the daemon clock, the process is ended if it is still
     /// there.
     end_due: Option<u64>,
-    /// Parked while that process was starting or in a turn, and the turn has
-    /// not ended since.
-    winding_down: bool,
     /// Connections that earlier processes of this child opened.
     retired_conns: HashSet<u64>,
     park_scheduled: bool,
@@ -270,14 +274,16 @@ impl Hosted {
     }
 
     /// The children that keep the daemon from idling out: the warm ones, and
-    /// those parked with a process still starting or in a turn.
-    pub fn warm_count(&self) -> usize {
+    /// the parked ones until their process has exited, which
+    /// [`PARK_EXIT_MS`] sees to. Whether a turn is open is not asked: the
+    /// daemon can learn of one after the park.
+    pub fn live_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap()
             .agents
             .values()
-            .filter(|a| a.is_at_work())
+            .filter(|a| a.is_live())
             .count()
     }
 
@@ -705,6 +711,7 @@ impl Hosted {
                         agent.unexited = true;
                         agent.converses = converses;
                         agent.unanswered.clear();
+                        agent.stderr.clear();
                         agent.stdin = Some(stdin_tx);
                         agent.park_scheduled = false;
                         agent.idle_since = None;
@@ -716,6 +723,7 @@ impl Hosted {
                     }
                 }
             };
+            // deferred: letting go of the awaited file when the request is dropped during this wait | impact: it stays marked as awaited, so the child's record is not reclaimed and the file not cleaned until the daemon restarts | trigger: a report of records or files never reclaimed in a long-lived daemon
             if let Err(e) = self.end_previous(child_id, previous, pid).await {
                 if waiting {
                     let mut g = self.inner.lock().unwrap();
@@ -744,7 +752,6 @@ impl Hosted {
             self.mark_failed(child_id, process, &e.to_string());
             if let Some(agent) = self.inner.lock().unwrap().agents.get_mut(child_id) {
                 agent.unexited &= agent.process != process;
-                agent.winding_down &= agent.process != process;
             }
             ProtoError::new(crate::proto::E_INTERNAL, format!("spawn failed: {e}"))
         })?;
@@ -769,6 +776,11 @@ impl Hosted {
                 agent.end = Some(end);
             }
         }
+        let _handshake = Handshake {
+            hosted: self,
+            child_id,
+            process,
+        };
         let state = match self
             .rpc_ready(
                 child_id,
@@ -808,8 +820,6 @@ impl Hosted {
                     .get("isStreaming")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                // Parked while starting, with no turn to finish.
-                agent.winding_down &= streaming;
                 if agent.activity == "starting" {
                     if streaming {
                         agent.activity = "running".into();
@@ -856,6 +866,46 @@ impl Hosted {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok(())
+    }
+
+    /// End every child's process, before an in-place upgrade: the new image
+    /// would know nothing of them. Returns the children that had one, once
+    /// every exit has been taken; not while one cannot be ended.
+    pub(crate) async fn end_all(&self) -> Vec<String> {
+        let live: Vec<(String, u64)> = {
+            let g = self.inner.lock().unwrap();
+            g.agents
+                .values()
+                .filter(|a| a.unexited)
+                .map(|a| (a.child_id.clone(), a.process))
+                .collect()
+        };
+        for (id, _) in &live {
+            let _ = self.park_inner(id, "upgrade");
+        }
+        if tokio::time::timeout(UPGRADE_EXIT_GRACE, self.exited(&live))
+            .await
+            .is_err()
+        {
+            for (id, process) in &live {
+                self.end_process(id, *process);
+            }
+            self.exited(&live).await;
+        }
+        live.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Wait until the exit of each of `processes` has been taken.
+    async fn exited(&self, processes: &[(String, u64)]) {
+        let running = |(id, process): &(String, u64)| {
+            let g = self.inner.lock().unwrap();
+            g.agents
+                .get(id)
+                .is_some_and(|a| a.process == *process && a.unexited)
+        };
+        while processes.iter().any(running) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn rpc(
@@ -1348,7 +1398,6 @@ impl Hosted {
             agent.residency = "parked".into();
             if agent.activity == "running" || agent.activity == "starting" {
                 agent.activity = "idle".into();
-                agent.winding_down = agent.unexited;
             }
             // A user's pi that has the child keeps it.
             if agent.claimers.is_empty() {
@@ -1476,8 +1525,9 @@ impl Hosted {
         mut stdin: tokio::process::ChildStdin,
         mut rx: mpsc::UnboundedReceiver<String>,
         mut child: tokio::process::Child,
-        // Sent: the process is to be ended. Only the task that reaps it signals
-        // it, so never once its pid is free.
+        // Sent: the process is to be ended. The task that reaps it then signals
+        // it, so never once its pid is free. [`wait_pid_gone`] signals by pid
+        // and has no such guarantee.
     ) -> oneshot::Sender<()> {
         let hosted = self.clone();
         let out_id = child_id.clone();
@@ -1605,18 +1655,21 @@ impl Hosted {
                         agent.idle_since = None;
                         agent.last_text.clear();
                         agent.last_settle = None;
+                        agent.message_outcome = None;
                     }
                     "agent_settled" => {
-                        agent.winding_down = false;
                         let aborted = value.get("aborted").and_then(|v| v.as_bool());
                         if agent.activity != "failed" {
                             agent.activity = "idle".into();
-                            // Older pi omits `aborted`; do not treat that as completed.
-                            agent.last_settle = Some(match aborted {
-                                Some(true) => "aborted".into(),
-                                Some(false) => "completed".into(),
-                                None => "unknown".into(),
-                            });
+                            // pi omits `aborted`: the last assistant message
+                            // says how the turn ended, and with none it is not
+                            // known.
+                            let outcome = match aborted {
+                                Some(true) => "aborted",
+                                Some(false) => "completed",
+                                None => agent.message_outcome.unwrap_or("unknown"),
+                            };
+                            agent.last_settle = Some(outcome.into());
                         } else {
                             agent.last_settle = Some("failed".into());
                         }
@@ -1625,6 +1678,16 @@ impl Hosted {
                         capped = over_cap_ids(&g);
                     }
                     "message_end" => {
+                        let message = &value["message"];
+                        if message["role"] == "assistant" {
+                            // The extension's rule for a turn it listens to.
+                            agent.message_outcome =
+                                message["stopReason"].as_str().map(|reason| match reason {
+                                    "error" => "failed",
+                                    "aborted" => "aborted",
+                                    _ => "completed",
+                                });
+                        }
                         if let Some(text) = assistant_text(&value) {
                             agent.last_text =
                                 proto::truncate_utf8_bytes(&text, proto::MAX_LAST_TEXT_BYTES);
@@ -1706,8 +1769,12 @@ impl Hosted {
             if agent.process == process {
                 agent.stderr.push_str(line);
                 agent.stderr.push('\n');
-                if agent.stderr.len() > 4000 {
-                    agent.stderr = agent.stderr.split_off(agent.stderr.len() - 4000);
+                if agent.stderr.len() > STDERR_KEPT {
+                    let mut at = agent.stderr.len() - STDERR_KEPT;
+                    while !agent.stderr.is_char_boundary(at) {
+                        at += 1;
+                    }
+                    agent.stderr.drain(..at);
                 }
             }
         }
@@ -1729,7 +1796,6 @@ impl Hosted {
             agent.unexited = false;
             agent.end = None;
             agent.end_due = None;
-            agent.winding_down = false;
             let parent = agent.parent_session.clone();
             if agent.park_scheduled || agent.residency == "parked" {
                 agent.residency = "parked".into();
@@ -1916,6 +1982,7 @@ async fn wait_pid_gone(pid: u32) {
     while task::pid_alive(pid) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // deferred: checking `pid` against the task that reaps it before it is signalled | impact: it was read before the wait; while its process is unreaped the number is that process's, but once reaped nothing here stops a reuse within the wait, and a new group led by that number would be killed | trigger: a report of an unrelated process group killed as a child was restarted or taken over
     if task::pid_alive(pid) {
         let _ = task::signal_group(pid, task::SIGKILL);
         let hard = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1967,6 +2034,7 @@ impl Agent {
             unanswered: HashSet::new(),
             last_text: String::new(),
             last_settle: None,
+            message_outcome: None,
             child_conn: None,
             watchers: HashSet::new(),
             stdin: None,
@@ -1978,18 +2046,9 @@ impl Agent {
             unexited: false,
             end: None,
             end_due: None,
-            winding_down: false,
             retired_conns: HashSet::new(),
             park_scheduled: false,
         }
-    }
-
-    /// Warm, or parked with its process still starting or in a turn.
-    fn is_at_work(&self) -> bool {
-        self.residency == "warm"
-            || self.winding_down
-            // A turn that began after the park.
-            || (self.unexited && matches!(self.activity.as_str(), "running" | "starting"))
     }
 
     /// Warm, or with a process that has not exited and had its output read.
@@ -2176,6 +2235,33 @@ impl Hosted {
             (Some(x), Some(y)) => x.run_id == y.run_id,
             _ => false,
         }
+    }
+}
+
+/// Held over a started process's handshake. A request dropped in it (an
+/// upgrade pauses requests) leaves nobody to finish the start, so the child is
+/// parked. A start that succeeded or failed is no longer `starting`.
+struct Handshake<'a> {
+    hosted: &'a Hosted,
+    child_id: &'a str,
+    process: u64,
+}
+
+impl Drop for Handshake<'_> {
+    fn drop(&mut self) {
+        {
+            let mut g = self.hosted.inner.lock().unwrap();
+            let Some(agent) = g
+                .agents
+                .get_mut(self.child_id)
+                .filter(|a| a.process == self.process && a.starting)
+            else {
+                return;
+            };
+            agent.starting = false;
+            agent.pinned = None;
+        }
+        let _ = self.hosted.park_inner(self.child_id, "abandoned");
     }
 }
 
@@ -2564,6 +2650,55 @@ mod process_tests {
         std::fs::remove_dir_all(&home).ok();
     }
 
+    #[test]
+    fn stderr_over_the_limit_is_cut_between_characters() {
+        let (home, hosted, mut sent) = warm_child("stderr", 5);
+        // Three bytes each: the last 4000 bytes begin inside one.
+        let line = format!("{}x", "\u{4e2d}".repeat(2000));
+        hosted.push_stderr("ch_a", 5, &line);
+        hosted.push_stderr("ch_a", 5, "after");
+
+        let kept = hosted.inner.lock().unwrap().agents["ch_a"].stderr.clone();
+        assert!(kept.len() <= STDERR_KEPT, "{} bytes", kept.len());
+        assert!(kept.ends_with("\u{4e2d}x\nafter\n"));
+        hosted.rpc_nowait("ch_a", 5, "abort");
+        assert!(sent.try_recv().unwrap().contains("abort"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A request dropped in the handshake, as an upgrade's pause drops it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_start_leaves_no_child_starting() {
+        let (home, hosted, _sent) = warm_child("dropped", 5);
+        let starting = hosted.spawn(
+            "parent",
+            "ch_b",
+            "run",
+            "name",
+            vec!["/bin/sleep".into(), "30".into()],
+            "/".into(),
+            HashMap::new(),
+            None,
+            Conversation::Unsaid,
+        );
+        let waited = tokio::time::timeout(Duration::from_millis(500), starting).await;
+        assert!(waited.is_err(), "the start ended by itself");
+
+        {
+            let g = hosted.inner.lock().unwrap();
+            let agent = &g.agents["ch_b"];
+            assert_eq!(agent.residency, "parked");
+            assert_eq!(agent.activity, "idle");
+            assert!(!agent.starting && agent.pinned.is_none());
+        }
+        // It does not read its stdin, so it is ended.
+        let pid = hosted.inner.lock().unwrap().agents["ch_b"].pid;
+        assert_eq!(hosted.end_all().await, ["ch_b"]);
+        assert!(!task::pid_alive(pid));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
     #[tokio::test]
     async fn a_start_is_refused_while_the_previous_process_cannot_be_ended() {
         let (home, hosted, _sent) = warm_child("stuck", 5);
@@ -2803,34 +2938,25 @@ mod process_tests {
     }
 
     #[test]
-    fn a_parked_child_counts_while_its_process_is_in_a_turn() {
-        let (home, hosted, _sent) = warm_child("winding", 5);
-        let process = |hosted: &Hosted| {
-            hosted
-                .inner
-                .lock()
-                .unwrap()
-                .agents
-                .get_mut("ch_a")
-                .unwrap()
-                .unexited = true;
-        };
-        process(&hosted);
+    fn a_parked_child_counts_until_its_process_has_exited() {
+        let (home, hosted, _sent) = warm_child("lingering", 5);
+        hosted
+            .inner
+            .lock()
+            .unwrap()
+            .agents
+            .get_mut("ch_a")
+            .unwrap()
+            .unexited = true;
         hosted.park("ch_a", "test").unwrap();
-        assert_eq!(hosted.warm_count(), 0, "parked idle, about to exit");
+        assert_eq!(hosted.live_count(), 1, "parked idle, not yet exited");
 
-        // A turn that starts after the park.
         hosted.on_line("ch_a", 5, r#"{"type":"agent_start"}"#);
-        assert_eq!(hosted.warm_count(), 1);
         hosted.on_line("ch_a", 5, r#"{"type":"agent_settled"}"#);
-        assert_eq!(hosted.warm_count(), 0, "the turn has ended");
+        assert_eq!(hosted.live_count(), 1, "its turn over, not yet exited");
 
-        hosted.on_line("ch_a", 5, r#"{"type":"agent_start"}"#);
-        hosted.park("ch_a", "test").unwrap();
-        hosted.park("ch_a", "test").unwrap();
-        assert_eq!(hosted.warm_count(), 1, "parked in a turn");
         hosted.on_exit("ch_a", 5, Some(0));
-        assert_eq!(hosted.warm_count(), 0, "exited");
+        assert_eq!(hosted.live_count(), 0, "exited");
         std::fs::remove_dir_all(&home).ok();
     }
 }

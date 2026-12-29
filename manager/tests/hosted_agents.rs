@@ -6,6 +6,8 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::process::CommandExt;
+use std::process::Stdio;
 use std::time::Duration;
 
 const FAKE_PI: &str = r#"
@@ -721,6 +723,61 @@ fn what_a_replaced_process_left_does_not_reach_the_new_one() {
     assert_eq!(settled["residency"], "warm", "{settled}");
 }
 
+/// Ends a turn as pi 1.0.0 does: how it ended is the stop reason of the last
+/// assistant message, and `agent_settled` is bare. The prompt's text is that
+/// stop reason; `silent` is a turn with no assistant message.
+const STOPPING_PI: &str = r#"
+import json, sys
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    rid, kind, text = msg.get("id"), msg.get("type"), msg.get("message")
+    data = {"disposition": "started"} if kind == "prompt" else {"isStreaming": False}
+    emit({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
+    if kind == "prompt":
+        emit({"type": "agent_start"})
+        if text != "silent":
+            emit({"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": text}})
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        emit({"type": "agent_settled"})
+"#;
+
+#[test]
+fn a_turn_is_recorded_as_its_last_assistant_message_ended() {
+    let home = Home::new("hosted-stop");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-stop");
+    fs::write(home.path.join("fake-pi.py"), STOPPING_PI).unwrap();
+    let turn = |conn: &mut Conn, child: &str, reason: &str, expected: &str| {
+        conn.request_ok(
+            json!({"type": "agent_input", "child_id": child, "op": "prompt",
+            "text": reason, "source": "parent"}),
+        );
+        let settled = poll_until(Duration::from_secs(10), || {
+            (looked_up(conn, child)["last_settle"] == expected).then_some(())
+        });
+        assert!(
+            settled.is_some(),
+            "{reason}: {} instead of {expected}",
+            looked_up(conn, child)
+        );
+    };
+    for (child, reason, expected) in [
+        ("ch_000000a1", "stop", "completed"),
+        ("ch_000000a2", "error", "failed"),
+        ("ch_000000a3", "aborted", "aborted"),
+        ("ch_000000a4", "silent", "unknown"),
+    ] {
+        spawn_fake(&home, &mut conn, child);
+        turn(&mut conn, child, reason, expected);
+    }
+    // One turn's ending is not taken for the next one's.
+    turn(&mut conn, "ch_000000a1", "silent", "unknown");
+}
+
 #[test]
 fn a_parked_turn_with_no_replacement_still_reports() {
     let home = Home::new("hosted-one-report");
@@ -742,12 +799,11 @@ fn a_parked_turn_with_no_replacement_still_reports() {
     .expect("the parked turn's result");
     assert_eq!(child["last_text"], "late from 1", "{child}");
     assert_eq!(child["residency"], "parked", "{child}");
-    assert!(
-        conn.events
-            .iter()
-            .any(|e| e.to_string().contains("late from 1")),
-        "the parent was not told"
-    );
+    // The event can follow the answer to the look that saw the result.
+    let told = conn.wait_event(Duration::from_secs(10), |e| {
+        e.to_string().contains("late from 1")
+    });
+    assert!(told.is_some(), "the parent was not told");
 }
 
 #[test]
@@ -1597,23 +1653,26 @@ fn typing_in_top_into_a_child_whose_conversation_is_lost_starts_no_empty_one() {
 
 /// A stand-in that does not finish when its stdin closes: it waits for the
 /// file `FAKE_RELEASE`. With `FAKE_SILENT` it never answers, so it stays
-/// starting; otherwise a prompt begins a turn that does not end.
+/// starting; otherwise a prompt begins a turn that does not end, unless
+/// `FAKE_PROMPT` says to answer it and announce no turn (`unannounced`), or
+/// not to answer it (`unanswered`).
 const LINGERING_PI: &str = r#"
 import json, os, sys, time
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 silent = os.environ.get("FAKE_SILENT") == "1"
+prompted = os.environ.get("FAKE_PROMPT")
 for raw in sys.stdin:
     msg = json.loads(raw)
-    if silent:
+    if silent or (msg.get("type") == "prompt" and prompted == "unanswered"):
         open(os.environ["FAKE_ASKED"], "w").close()
         continue
     emit({"type": "response", "id": msg.get("id"), "success": True,
           "data": {"isStreaming": False, "disposition": "started"}})
-    if msg.get("type") == "prompt":
+    if msg.get("type") == "prompt" and prompted != "unannounced":
         emit({"type": "agent_start"})
-deadline = time.time() + 30
+deadline = time.time() + 90
 while not os.path.exists(os.environ["FAKE_RELEASE"]) and time.time() < deadline:
     time.sleep(0.02)
 "#;
@@ -1643,15 +1702,18 @@ fn exits_only_once_the_process_is_done(home: &Home, daemon: &mut DaemonChild, co
         "the parent never disconnected"
     );
     // No idle countdown at all: a timer armed by the disconnect would be
-    // listed until it is stepped.
-    home.settle();
-    let clock = clock_request(&home.path, json!({"type": "clock_status"}));
-    let pending = clock["pending"].as_array().unwrap();
-    assert!(
-        pending.iter().all(|t| t["label"] != "idle"),
-        "counting down to an exit with a parked child still at work: {clock}"
-    );
-    assert!(daemon.try_wait().unwrap().is_none());
+    // listed until it is stepped. Nor after the idle time has gone by.
+    for step in [0, 6_000] {
+        home.advance_now(step);
+        home.settle();
+        let clock = clock_request(&home.path, json!({"type": "clock_status"}));
+        let pending = clock["pending"].as_array().unwrap();
+        assert!(
+            pending.iter().all(|t| t["label"] != "idle"),
+            "counting down to an exit with a parked child's process there: {clock}"
+        );
+        assert!(daemon.try_wait().unwrap().is_none());
+    }
     fs::write(home.path.join("release"), "").unwrap();
     assert!(
         poll_true(Duration::from_secs(10), || {
@@ -1698,4 +1760,350 @@ fn a_child_parked_while_starting_holds_off_the_idle_exit_until_its_process_is_do
     );
     conn.request_ok(json!({"type": "agent_park", "child_id": "ch_linger"}));
     exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+/// Start a lingering child with `FAKE_PROMPT` set to `prompted`.
+fn spawn_lingering(home: &Home, conn: &mut Conn, prompted: &str) -> Value {
+    let mut spawn = lingering_spawn(home, false);
+    spawn["env"]["FAKE_PROMPT"] = json!(prompted);
+    conn.request_ok(spawn)
+}
+
+/// The id `lingering_spawn` gives its child.
+const LINGERING: &str = "ch_linger";
+
+#[test]
+fn a_child_parked_before_its_turn_is_announced_holds_off_the_idle_exit() {
+    let home = Home::new("parked-unannounced");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    spawn_lingering(&home, &mut conn, "unannounced");
+    conn.request_ok(json!({
+        "type": "agent_input", "child_id": LINGERING, "op": "prompt",
+        "text": "hi", "source": "parent",
+    }));
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+#[test]
+fn a_child_parked_before_its_prompt_is_answered_holds_off_the_idle_exit() {
+    let home = Home::new("parked-unanswered");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    spawn_lingering(&home, &mut conn, "unanswered");
+    send_as(
+        &mut conn,
+        "asking",
+        json!({
+            "type": "agent_input", "child_id": LINGERING, "op": "prompt",
+            "text": "hi", "source": "parent",
+        }),
+    );
+    let asked = home.path.join("asked");
+    assert!(
+        poll_true(Duration::from_secs(10), || asked.exists()),
+        "the child never read its prompt"
+    );
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+#[test]
+fn a_parked_idle_child_holds_off_the_idle_exit_until_its_process_is_done() {
+    let home = Home::new("parked-idle");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    conn.request_ok(lingering_spawn(&home, false));
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    exits_only_once_the_process_is_done(&home, &mut daemon, conn);
+}
+
+/// The park's deadline bounds how long a process that stays holds off the
+/// idle exit.
+#[test]
+fn a_parked_child_that_never_exits_is_ended_and_the_daemon_idles_out() {
+    let home = Home::new("parked-stuck");
+    let mut daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-linger");
+    let spawned = conn.request_ok(lingering_spawn(&home, false));
+    let child = spawned["pid"].as_u64().unwrap() as u32;
+    conn.request_ok(json!({"type": "agent_park", "child_id": LINGERING}));
+    drop(conn);
+    let events = home.path.join("sessions/sess-linger/events.jsonl");
+    assert!(
+        poll_true(Duration::from_secs(10), || fs::read_to_string(&events)
+            .is_ok_and(|log| log.contains("session.disconnect"))),
+        "the parent never disconnected"
+    );
+
+    // Short of the deadline, which the first tick after the park sets.
+    for _ in 0..29 {
+        home.advance_now(1_000);
+        home.settle();
+    }
+    assert!(pid_running(child), "ended before its time");
+    let clock = clock_request(&home.path, json!({"type": "clock_status"}));
+    let pending = clock["pending"].as_array().unwrap();
+    assert!(
+        pending.iter().all(|t| t["label"] != "idle"),
+        "counting down to an exit with a parked child's process there: {clock}"
+    );
+    // Nor already on its way out: a daemon shutting down refuses a hello.
+    let mut again = home.connect();
+    let hello = again.hello_cli();
+    assert_eq!(hello["ok"], json!(true), "exiting under a process: {hello}");
+    drop(again);
+
+    assert!(
+        poll_true(Duration::from_secs(20), || {
+            if daemon.try_wait().unwrap().is_some() {
+                return true;
+            }
+            let _ = std::panic::catch_unwind(|| home.advance_now(1_000));
+            false
+        }),
+        "daemon did not idle out"
+    );
+    assert!(!pid_running(child), "left its process behind");
+}
+
+/// Says which launch it is on stderr. The first exits cleanly when its stdin
+/// closes; a later one fails at its first prompt.
+const COMPLAINING_PI: &str = r#"
+import json, os, sys
+first = not os.path.exists(os.environ["LAUNCHED"])
+open(os.environ["LAUNCHED"], "w").close()
+sys.stderr.write("from the %s process\n" % ("first" if first else "second"))
+sys.stderr.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "prompt":
+        sys.exit(3)
+    sys.stdout.write(json.dumps({"type": "response", "id": msg.get("id"), "success": True, "data": {}}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[test]
+fn a_failure_reports_only_its_own_processs_stderr() {
+    let home = Home::new("hosted-stderr");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-stderr");
+    let script = home.path.join("complaining-pi.py");
+    fs::write(&script, COMPLAINING_PI).unwrap();
+    let mut env = task_env();
+    env["LAUNCHED"] = json!(home.path.join("launched"));
+    let spawn = json!({
+        "type": "agent_spawn", "child_id": "ch_0000002a", "run_id": "run_hosted",
+        "name": "worker", "argv": ["python3", script], "cwd": "/tmp", "env": env,
+    });
+    conn.request_ok(spawn.clone());
+    conn.request_ok(json!({"type": "agent_park", "child_id": "ch_0000002a"}));
+    conn.request_ok(spawn);
+    input(&mut conn, "ch_0000002a", "prompt", "parent");
+
+    let events = home.path.join("sessions/sess-stderr/events.jsonl");
+    let error = poll_until(Duration::from_secs(5), || {
+        fs::read_to_string(&events)
+            .ok()?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["type"] == "agent.exit")
+            .map(|event| event["error"].as_str().unwrap_or_default().to_string())
+    })
+    .expect("the failed process's exit");
+    assert_eq!(error, "from the second process\n");
+}
+
+// Shells waiting for load: they have no process, so ending one signals nothing.
+
+/// A daemon with the load pinned far over its limit: one heavy shell runs,
+/// the next wait. It leads a process group of its own, as a detached daemon
+/// does, so that one that signalled its own group would not take the test run
+/// with it.
+fn start_loaded_daemon(home: &Home) -> DaemonChild {
+    // By host load alone, whatever the managed shells amount to.
+    fs::write(home.path.join("config.json"), r#"{"loadPolicy":"host"}"#).unwrap();
+    let child = famulus_command(BIN)
+        .arg("--home")
+        .arg(&home.path)
+        .arg("daemon")
+        .env(
+            "PI_FAMULUS_TEST_CLOCK",
+            if home.manual { "manual" } else { "" },
+        )
+        .env("PI_FAMULUS_TEST_OWNER", test_owner())
+        .env("PI_FAMULUS_TEST_LOAD", "100")
+        .env("PI_FAMULUS_TEST_NCPU", "4")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    let daemon = home.adopt(child);
+    assert!(
+        poll_true(Duration::from_secs(20), || {
+            home.pidfile_pid() == Some(daemon.id()) && Transport::connect(&home.path).is_ok()
+        }),
+        "the daemon did not come up"
+    );
+    daemon
+}
+
+fn shell_request(command: &str) -> Value {
+    json!({
+        "type": "start", "kind": "shell", "command": command, "cwd": "/tmp",
+        "env": task_env(), "run_in_background": true,
+    })
+}
+
+/// Start a lightweight shell that stays: it is never queued.
+fn running_shell(conn: &mut Conn) -> String {
+    let started = conn.request_ok(shell_request("tail -f /dev/null"));
+    assert!(started["pid"].as_u64().is_some_and(|p| p > 0), "{started}");
+    started["task_id"].as_str().unwrap().to_string()
+}
+
+/// Queue a shell that would create `marker` if it were ever started.
+fn queued_shell(conn: &mut Conn, mut request: Value, marker: &std::path::Path) -> String {
+    request["command"] = json!(format!("touch '{}'; sleep 300", marker.display()));
+    let started = conn.request_ok(request);
+    assert_eq!(started["queued"], json!(true), "{started}");
+    started["task_id"].as_str().unwrap().to_string()
+}
+
+/// A second connection that waits for `task` to end.
+fn waiter(home: &Home, task: &str) -> Conn {
+    let mut conn = home.connect();
+    conn.hello(json!({"type": "hello", "client_kind": "cli"}));
+    send_as(
+        &mut conn,
+        "waiting",
+        json!({"type": "wait", "task_id": task, "budget_ms": 60_000}),
+    );
+    // Answered after the wait was read.
+    conn.request_ok(json!({"type": "status"}));
+    conn
+}
+
+/// The task left the queue as stopped, and whoever waited for it was told.
+fn assert_cancelled(home: &Home, waiter: &mut Conn, task: &str, reason: &str) {
+    let ended = answer(waiter, "waiting");
+    assert_eq!(ended["done"], json!(true), "{ended}");
+    let record = home.record(task).expect("record");
+    assert_eq!(
+        (&record["status"], &record["end_reason"]),
+        (&json!("killed"), &json!(reason)),
+        "{record}"
+    );
+    assert_ne!(record["queued"], json!(true), "{record}");
+}
+
+/// Queue another shell behind whatever is left, then let the queue move:
+/// once that one runs, one queued before it would have run too.
+fn assert_never_started(home: &Home, conn: &mut Conn, running: &str, marker: &std::path::Path) {
+    let after = home.path.join("after");
+    queued_shell(conn, shell_request(""), &after);
+    conn.request_ok(json!({"type": "stop", "task_id": running}));
+    assert!(
+        poll_true(Duration::from_secs(10), || after.exists()),
+        "the queue did not move"
+    );
+    assert!(!marker.exists(), "the stopped shell was started");
+}
+
+fn expect_exit_event(conn: &mut Conn, task: &str) {
+    let told = conn.wait_event(Duration::from_secs(10), |v| {
+        v["event"] == "task_exited" && v["task_id"] == task
+    });
+    assert!(told.is_some(), "the session was not told of {task}");
+}
+
+#[test]
+fn a_session_shutdown_cancels_its_queued_shell() {
+    let home = Home::new("queued-session");
+    let _daemon = start_loaded_daemon(&home);
+    let mut other = home.connect();
+    other.hello_ext("sess-other");
+    let others = running_shell(&mut other);
+    let mut conn = home.connect();
+    conn.hello_ext("sess-gone");
+    running_shell(&mut conn);
+    let marker = home.path.join("ran");
+    let queued = queued_shell(&mut conn, shell_request(""), &marker);
+    let mut waiting = waiter(&home, &queued);
+
+    conn.request_ok(json!({"type": "shutdown_session"}));
+
+    // Still serving: a new session is taken and answered.
+    let mut fresh = home.connect();
+    fresh.hello_ext("sess-new");
+    fresh.request_ok(json!({"type": "status"}));
+    assert_cancelled(&home, &mut waiting, &queued, "session-end");
+    expect_exit_event(&mut conn, &queued);
+    assert_eq!(other.task(&others).unwrap()["status"], "running");
+    assert_never_started(&home, &mut other, &others, &marker);
+}
+
+#[test]
+fn a_failed_child_cancels_its_queued_shell() {
+    let home = Home::new("queued-child");
+    let _daemon = start_loaded_daemon(&home);
+    let mut conn = home.connect();
+    conn.hello_ext("sess-child");
+    let spawned = spawn_fake(&home, &mut conn, "ch_queued01");
+    let child_pid = spawned["pid"].as_u64().unwrap() as i32;
+    assert!(child_pid > 1, "{spawned}");
+    let running = running_shell(&mut conn);
+    let marker = home.path.join("ran");
+    let mut request = shell_request("");
+    request["origin"] =
+        json!({"via": "child-bash", "child_id": "ch_queued01", "run_id": "run_hosted"});
+    let queued = queued_shell(&mut conn, request, &marker);
+    let mut waiting = waiter(&home, &queued);
+
+    assert_eq!(unsafe { libc::kill(child_pid, libc::SIGKILL) }, 0);
+
+    assert_cancelled(&home, &mut waiting, &queued, "stopped:tool");
+    expect_exit_event(&mut conn, &queued);
+    assert_eq!(conn.task(&running).unwrap()["status"], "running");
+    assert_never_started(&home, &mut conn, &running, &marker);
+}
+
+#[test]
+fn a_manager_shutdown_cancels_the_queued_shells() {
+    let home = Home::new("queued-shutdown");
+    let mut daemon = start_loaded_daemon(&home);
+    let mut conn = home.connect();
+    conn.hello_ext("sess-down");
+    running_shell(&mut conn);
+    let marker = home.path.join("ran");
+    let queued = queued_shell(&mut conn, shell_request(""), &marker);
+    let mut waiting = waiter(&home, &queued);
+    let mut cli = home.connect();
+    cli.hello(json!({"type": "hello", "client_kind": "cli"}));
+
+    cli.request_ok(json!({"type": "shutdown"}));
+
+    assert_cancelled(&home, &mut waiting, &queued, "manager-shutdown");
+    let mut status = None;
+    assert!(
+        poll_true(Duration::from_secs(20), || {
+            status = daemon.try_wait().unwrap();
+            if status.is_none() && home.manual {
+                // The last step may find the daemon gone.
+                let _ = std::panic::catch_unwind(|| home.advance_now(1_000));
+            }
+            status.is_some()
+        }),
+        "the daemon did not exit"
+    );
+    assert!(status.unwrap().success(), "{status:?}");
+    assert!(!marker.exists(), "the stopped shell was started");
 }

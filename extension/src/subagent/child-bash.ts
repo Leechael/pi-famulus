@@ -100,6 +100,9 @@ function fullEnv(deps: ChildBashDeps): Record<string, string> {
     if (value !== undefined) env[key] = value;
   }
   Object.assign(env, deps.sessionEnv());
+  // With these, a `pi` the command starts takes itself for this child.
+  delete env.PI_FAMULUS_CHILD_ID;
+  delete env.PI_FAMULUS_CHILD_TOKEN;
   return env;
 }
 

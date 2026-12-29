@@ -75,6 +75,24 @@ describe("child bash (no-background variant)", () => {
     expect((result.details as { task_id?: string }).task_id).toBe("sh_test1234");
   });
 
+  it("gives the command the child's environment without the child's identity", async () => {
+    vi.stubEnv("PI_FAMULUS_CHILD_ID", "ch_test");
+    vi.stubEnv("PI_FAMULUS_CHILD_TOKEN", "token");
+    vi.stubEnv("PI_FAMULUS_CHILD_RUN", "run_test");
+    try {
+      const client = fakeClient();
+      await createChildBashTool(makeDeps(client)).execute("tc", { command: "echo hello" }, undefined, undefined, ctx);
+      const { env } = vi.mocked(client.start).mock.calls[0]![0];
+      expect(Object.keys(env)).not.toContain("PI_FAMULUS_CHILD_ID");
+      expect(Object.keys(env)).not.toContain("PI_FAMULUS_CHILD_TOKEN");
+      expect(env.PI_FAMULUS_CHILD_RUN).toBe("run_test");
+      expect(env.PI_SESSION_ID).toBe("parent-session");
+      expect(Object.keys(env)).toContain("PATH");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("keeps waiting on the same queued shell if admission looks like a null exit", async () => {
     const client = fakeClient();
     vi.mocked(client.start).mockResolvedValueOnce({ task_id: "sh_test1234", pid: 0 });

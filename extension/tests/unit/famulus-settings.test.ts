@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { readConfig, SETTINGS_SECTIONS, setConfigValue, writeConfigText } from "../../src/tui/famulus-settings";
+import { parseInput, readConfig, SETTINGS_SECTIONS, setConfigValue, writeConfigText } from "../../src/tui/famulus-settings";
 import { makeTempDir } from "./intercom-harness";
 
 it("prunes an empty mesh when clearing the listen address, but keeps configured peers", () => {
@@ -52,4 +52,17 @@ it("lists every retention setting with its default and when a change applies", (
     ["parkedAgentRetention", "24h", restart],
     ["subagentSessionRetention", "60d", restart],
   ]);
+});
+
+it("takes no conversation retention under a day, and only there", () => {
+  const specs = SETTINGS_SECTIONS.flatMap((section) => section.specs);
+  const spec = (key: string) => specs.find((s) => s.path.join(".") === key)!;
+  const sessions = spec("subagentSessionRetention");
+  for (const text of ["0s", "86399s", "1439m", "23h", "0d"]) {
+    expect(parseInput(sessions, text)).toEqual({ error: "Enter at least 1d." });
+  }
+  for (const text of ["86400s", "1440m", "24h", "1d"]) expect(parseInput(sessions, text)).toEqual({ value: text });
+  expect(parseInput(sessions, "")).toEqual({ value: undefined });
+  expect(sessions.description).toContain("at least 1d");
+  expect(parseInput(spec("finishedAgentRetention"), "0s")).toEqual({ value: "0s" });
 });

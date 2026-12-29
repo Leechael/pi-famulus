@@ -137,7 +137,8 @@ pub(super) async fn sweep_before_idle_exit(state: Shared) {
             .await;
     }
     sweeping(&state, move |state| {
-        crate::gc::log_linked(&state.lock().unwrap().home.clone());
+        let home = state.lock().unwrap().home.clone();
+        crate::gc::log_linked(&home);
         run_session_gc(state, keep.gone, keep.empty, IDLE_SWEEP_MAX_SESSIONS);
         run_session_migration(state, IDLE_SWEEP_MAX_MOVES);
         run_archive_gc(state, keep.archive, IDLE_SWEEP_MAX_ARCHIVED);
@@ -158,6 +159,7 @@ fn run_session_migration(state: &Shared, limit: usize) {
 
 /// One step of the migration ([`session_migration::Hold`]), under the state
 /// lock and a pass.
+// deferred: listing the archive once per pass outside the lock and re-checking the destination before each move | impact: with a very large archive and a few old files still waiting, each sweep holds the state lock for the time one listing takes | trigger: a report of requests stalling once a minute on a home with a large archive
 fn migration_hold(
     state: &Shared,
     step: &mut dyn FnMut(&crate::hosted::Hosted, &HashSet<String>),
@@ -192,7 +194,10 @@ fn run_archive_gc(state: &Shared, retention_ms: u64, limit: usize) {
 /// Delete those of `found` that nothing keeps, a pass for each batch.
 fn remove_conversations(state: &Shared, home: &Path, found: &[PathBuf], retention_ms: u64) {
     let mut removed = Vec::new();
-    for batch in found.chunks(ARCHIVE_BATCH) {
+    for (i, batch) in found.chunks(ARCHIVE_BATCH).enumerate() {
+        if i > 0 {
+            crate::gc::pause_between_batches();
+        }
         let done = {
             let st = state.lock().unwrap();
             let Some(_pass) = removals_allowed(&st) else {
@@ -251,7 +256,8 @@ pub(super) fn spawn_sweeps(state: &Shared) {
                 break;
             }
             sweeping(&state, move |state| {
-                crate::gc::log_linked(&state.lock().unwrap().home.clone());
+                let home = state.lock().unwrap().home.clone();
+                crate::gc::log_linked(&home);
                 prune_claims(&state.lock().unwrap());
                 run_session_gc(state, keep.gone, keep.empty, usize::MAX);
                 run_session_migration(state, MIGRATION_BATCH);
@@ -287,7 +293,6 @@ const TASK_FORGET_BATCH: usize = 256;
 struct ExpiredTask {
     task_id: String,
     session_id: String,
-    output_path: String,
 }
 
 /// The finished tasks to retire: those that ended `retention_ms` ago, then the
@@ -333,7 +338,6 @@ fn expired_finished_tasks<'a>(
         .map(|r| ExpiredTask {
             task_id: r.task_id.clone(),
             session_id: r.session_id.clone(),
-            output_path: r.output_path.clone(),
         })
         .collect()
 }
@@ -365,7 +369,9 @@ fn remove_tasks(state: &Shared, home: &Path, candidates: Vec<ExpiredTask>) {
             let Some(_pass) = pass(state) else {
                 return false;
             };
-            let output = PathBuf::from(&r.output_path);
+            // Named from this home, never by the record's stored path: a
+            // copied home's records name the other home's files.
+            let output = registry::task_output_path(home, &r.session_id, &r.task_id);
             remove_file_if_present(&crate::task::stderr_path_for(&output))
                 && remove_file_if_present(&output)
                 && remove_file_if_present(&registry::task_json_path(
@@ -379,7 +385,10 @@ fn remove_tasks(state: &Shared, home: &Path, candidates: Vec<ExpiredTask>) {
     if removed.is_empty() {
         return;
     }
-    for batch in removed.chunks(TASK_FORGET_BATCH) {
+    for (i, batch) in removed.chunks(TASK_FORGET_BATCH).enumerate() {
+        if i > 0 {
+            crate::gc::pause_between_batches();
+        }
         let mut st = state.lock().unwrap();
         for id in batch {
             st.registry.tasks.remove(id);
@@ -395,6 +404,9 @@ fn remove_tasks(state: &Shared, home: &Path, candidates: Vec<ExpiredTask>) {
     );
 }
 
+/// Old prompts looked at between two pauses: each takes the locks by itself.
+const ORPHAN_PROMPT_BATCH: usize = 64;
+
 /// Drop the control records past `retention_ms` or over the caps. With no
 /// retention, only the caps: as a child is parked or exits.
 pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
@@ -404,6 +416,11 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
     };
     let mut removed = Vec::new();
     while let Some(_pass) = pass(state) {
+        // Not without a retention: that call is made on the async runtime, as
+        // one child is parked, and has one batch.
+        if retention_ms.is_some() && !removed.is_empty() {
+            crate::gc::pause_between_batches();
+        }
         let batch = hosted.reclaim_records(retention_ms);
         if batch.is_empty() {
             break;
@@ -413,6 +430,7 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
     // The walk of the prompts is left to the sweeps.
     if retention_ms.is_some() {
         let prompts = std::fs::read_dir(home.join("agents").join("prompts"));
+        let mut looked = 0usize;
         for entry in prompts.into_iter().flatten().flatten() {
             let path = entry.path();
             let id = path.file_stem().and_then(|s| s.to_str());
@@ -421,6 +439,10 @@ pub(super) fn run_record_gc(state: &Shared, retention_ms: Option<u64>) {
             };
             if !crate::gc::prompt_is_old(&path) {
                 continue;
+            }
+            looked += 1;
+            if looked.is_multiple_of(ORPHAN_PROMPT_BATCH) {
+                crate::gc::pause_between_batches();
             }
             if let Some(_pass) = pass(state) {
                 hosted.remove_orphan_prompt(id);
@@ -477,12 +499,14 @@ fn keep_sessions(st: &DaemonState) -> HashSet<String> {
 /// A pi outside this lock may write between those looks and the rename, so the
 /// directory is looked at once more where it then is, and put back if an owner
 /// appeared or the records changed. One that cannot be put back stays in the
-/// trash, not to be emptied, and is added to `stranded`.
+/// trash, not to be emptied, and is added to `stranded`. Why a directory could
+/// not be moved there at all is added to `unmoved`.
 fn commit_session_removals(
     st: &mut DaemonState,
     batch: &[crate::gc::Candidate],
     since: u64,
     stranded: &mut Vec<PathBuf>,
+    unmoved: &mut Vec<std::io::Error>,
 ) -> Vec<String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     #[cfg(test)]
@@ -491,6 +515,7 @@ fn commit_session_removals(
     let Some(_pass) = removals_allowed(st).filter(|_| !crate::gc::is_link(&trash)) else {
         return Vec::new();
     };
+    // deferred: the hosted lock is taken for this look and let go before the renames of the batch, so a child started from the CLI for a disconnected session in between can have its session directory removed | impact: that session's records and events are lost, not the child's conversation | trigger: a report of a session directory lost while its child was being opened from `top`
     let keep = keep_sessions(st);
     let mut removed = Vec::new();
     for c in batch {
@@ -516,7 +541,8 @@ fn commit_session_removals(
         let name = format!("{}-{seq}", now_ms());
         // Held: another sweep may be emptying the trash.
         let held = trash.join(format!("{}{}-{name}", crate::gc::HELD_PREFIX, c.sid));
-        if std::fs::rename(&c.path, &held).is_err() {
+        if let Err(e) = std::fs::rename(&c.path, &held) {
+            unmoved.push(e);
             continue;
         }
         #[cfg(test)]
@@ -565,14 +591,28 @@ pub(super) fn run_session_gc(
     let _ = std::fs::create_dir_all(crate::gc::trash_dir(&home));
     let mut removed = Vec::new();
     let mut stranded = Vec::new();
-    for batch in found.chunks(SESSION_COMMIT_BATCH) {
+    let mut unmoved = Vec::new();
+    for (i, batch) in found.chunks(SESSION_COMMIT_BATCH).enumerate() {
+        if i > 0 {
+            crate::gc::pause_between_batches();
+        }
         let mut st = state.lock().unwrap();
         removed.extend(commit_session_removals(
             &mut st,
             batch,
             since,
             &mut stranded,
+            &mut unmoved,
         ));
+    }
+    if let Some(first) = unmoved.first() {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: {} session directories could not be moved to the trash: {first}",
+                unmoved.len()
+            ),
+        );
     }
     for held in stranded {
         lifecycle::log_line(
@@ -706,6 +746,27 @@ mod tests {
     const HOUR: u64 = 3_600_000;
 
     #[test]
+    fn a_conversation_retention_below_a_day_is_not_taken() {
+        let fx = Fixture::new("short-archive");
+        let read = |value: &str| {
+            let config = format!(r#"{{"subagentSessionRetention":"{value}"}}"#);
+            std::fs::write(fx.home.join("config.json"), config).unwrap();
+            Retentions::read(&fx.home).archive
+        };
+        for value in ["60", "2m", "23h"] {
+            let default = crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS;
+            assert_eq!(read(value), default, "{value}");
+        }
+        for (value, ms) in [
+            ("1d", 24 * HOUR),
+            ("24h", 24 * HOUR),
+            ("60d", 60 * 24 * HOUR),
+        ] {
+            assert_eq!(read(value), ms, "{value}");
+        }
+    }
+
+    #[test]
     fn finished_tasks_beyond_the_caps_go_oldest_first() {
         let fx = Fixture::new("task-caps");
         // 520 in one session, which its own cap brings to 500; with the four
@@ -730,6 +791,36 @@ mod tests {
         assert!(!fx.has_task("sh_0_0099"));
         assert!(fx.has_task("sh_0_0100"));
         assert_eq!(fx.state.lock().unwrap().registry.tasks.len(), 2_000);
+    }
+
+    /// A home copied from another one holds records that still name the
+    /// other's files.
+    #[test]
+    fn a_task_is_removed_from_this_home_whatever_its_record_names() {
+        let fx = Fixture::new("task-copied");
+        fx.task("s", "sh_1", 25 * HOUR);
+        let other = fx.home.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let named = other.join("sh_1.output");
+        let theirs = [crate::task::stderr_path_for(&named), named.clone()];
+        for path in &theirs {
+            std::fs::write(path, "theirs").unwrap();
+        }
+        fx.state
+            .lock()
+            .unwrap()
+            .registry
+            .tasks
+            .get_mut("sh_1")
+            .unwrap()
+            .record
+            .output_path = named.to_string_lossy().into_owned();
+        run_task_gc(&fx.state, 24 * HOUR);
+        assert!(!fx.has_task("sh_1"));
+        for path in &theirs {
+            assert!(path.exists(), "removed {}", path.display());
+        }
+        assert_eq!(fx.task_files("s"), 0);
     }
 
     const MINUTE: u64 = 60_000;
@@ -814,6 +905,7 @@ mod tests {
                 &mut self.state.lock().unwrap(),
                 found,
                 since,
+                &mut Vec::new(),
                 &mut Vec::new(),
             )
         }
@@ -1060,6 +1152,30 @@ mod tests {
         assert!(fx.dir("s").join("agents/ch_2.json").exists());
     }
 
+    /// The mutex is not fair, so a sweep that takes it again at once would
+    /// keep a waiting request out until its last batch.
+    #[test]
+    fn a_waiting_request_gets_in_between_two_batches_of_a_sweep() {
+        const BATCHES: usize = 16;
+        let fx = Fixture::new("batch-gap");
+        for i in 0..BATCHES * SESSION_COMMIT_BATCH {
+            fx.empty_session(&format!("s{i}"), HOUR);
+        }
+        let state = fx.state.clone();
+        // How many batches were committed when it first got in after one.
+        let waiter = std::thread::spawn(move || loop {
+            let committed = state.lock().unwrap().gc_batches.len();
+            if committed > 0 {
+                return committed;
+            }
+        });
+
+        fx.sweep();
+
+        let committed = waiter.join().unwrap();
+        assert!(committed < BATCHES, "kept out until batch {committed}");
+    }
+
     #[test]
     fn a_directory_that_cannot_be_put_back_is_left_in_the_trash() {
         let fx = Fixture::new("stranded");
@@ -1080,6 +1196,37 @@ mod tests {
         assert!(held[0].join("tasks/sh_1.output").exists());
         let log = std::fs::read_to_string(fx.home.join("manager.log")).unwrap();
         assert!(log.contains("left in the trash"), "{log}");
+    }
+
+    #[test]
+    fn sessions_that_cannot_be_moved_are_logged_once_a_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: a plain query.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory modes
+        }
+        let fx = Fixture::new("unmovable");
+        for sid in ["a", "b", "c"] {
+            fx.session(sid, 25 * HOUR);
+        }
+        let mode = |mode: u32| {
+            let sessions = fx.home.join("sessions");
+            std::fs::set_permissions(sessions, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o500);
+        fx.sweep();
+        mode(0o700);
+
+        assert_eq!(fx.sessions(), ["a", "b", "c"]);
+        let log = std::fs::read_to_string(fx.home.join("manager.log")).unwrap_or_default();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("could not be moved"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let said = "gc: 3 session directories could not be moved to the trash: ";
+        assert!(lines[0].contains(said), "{log}");
+        assert!(lines[0].contains("denied"), "{log}");
     }
 
     #[test]
@@ -1728,11 +1875,12 @@ mod tests {
         closing.await.unwrap();
     }
 
-    /// The step outlasts the time the quiesce has: the upgrade is given up
-    /// with no connection closed, so there is no grace and sweeps run.
+    /// The step outlasts the time the quiesce has: the upgrade is given up,
+    /// and after the grace for the reconnects sweeps run again.
     #[tokio::test]
     async fn an_upgrade_that_cannot_close_the_gate_leaves_the_daemon_serving() {
         let fx = Fixture::new("gate-timeout");
+        fx.state.lock().unwrap().clock = crate::clock::Clock::manual_for_test();
         let _step = pass(&fx.state).unwrap();
         let ready = crate::handover::Ready {
             exe: fx.home.join("next"),
@@ -1746,6 +1894,8 @@ mod tests {
 
         assert!(error.starts_with("quiesce timed out"), "{error}");
         assert!(!fx.state.lock().unwrap().upgrading);
+        assert!(pass(&fx.state).is_none());
+        end_grace(&fx).await;
         assert!(pass(&fx.state).is_some());
     }
 
@@ -1797,6 +1947,63 @@ mod tests {
             .unwrap();
         maybe_arm_idle_timer(&fx.state);
         step_until("the idle exit", |st| st.shutdown).await;
+    }
+
+    /// What is expired is made only after the sweep of a start, so that only
+    /// the periodic one can remove it. The claim is looked at on a tick with
+    /// nothing in the archive to remove: a removal there drops such a claim too.
+    #[tokio::test]
+    async fn the_periodic_tick_runs_every_cleanup() {
+        let fx = Fixture::new("tick");
+        let clock = crate::clock::Clock::manual_for_test();
+        fx.state.lock().unwrap().clock = clock.clone();
+        let manual = clock.manual().unwrap();
+        // One with time left: a timer that has fired is listed until its
+        // sleeper has run.
+        let waiting_for_a_tick = || async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let armed = || {
+                let pending = manual.status().pending;
+                pending.iter().any(|t| t.label == "gc" && t.due_in_ms > 0)
+            };
+            while !armed() {
+                assert!(std::time::Instant::now() < deadline, "no tick armed");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        spawn_sweeps(&fx.state);
+        waiting_for_a_tick().await;
+
+        let archive = fx.home.join("agents/sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        let fresh = "2026-01-01_ch_eeeeeeee.jsonl";
+        std::fs::write(archive.join(fresh), "x").unwrap();
+        record(&fx.home, "ch_00000001", "p", 25 * HOUR);
+        record(&fx.home, "ch_00000002", "p", HOUR);
+        // Claims are kept as resolved paths; the temporary directory may be reached through a link.
+        let home = std::fs::canonicalize(&fx.home).unwrap();
+        let here = home.join("here.jsonl");
+        std::fs::write(&here, "x").unwrap();
+        let claims = serde_json::to_vec(&[home.join("gone.jsonl"), here.clone()]).unwrap();
+        std::fs::write(fx.home.join("claimed-sessions.json"), claims).unwrap();
+        // The records and claims as the daemon holds them.
+        let (notices, _rx) = tokio::sync::mpsc::unbounded_channel();
+        fx.state.lock().unwrap().hosted = crate::hosted::Hosted::new(fx.home.clone(), notices);
+
+        manual.advance(crate::gc::FIRST_SWEEP_MAX_MS);
+        waiting_for_a_tick().await;
+
+        assert_eq!(fx.records(), ["ch_00000002"]);
+        let claimed = std::fs::read(fx.home.join("claimed-sessions.json")).unwrap();
+        let claimed: Vec<PathBuf> = serde_json::from_slice(&claimed).unwrap();
+        assert_eq!(claimed, [here]);
+
+        std::fs::write(archive.join(EXPIRED), "x").unwrap();
+        set_age(&archive.join(EXPIRED), 61 * 24 * HOUR);
+        manual.advance(crate::gc::interval_ms(24 * HOUR));
+        waiting_for_a_tick().await;
+
+        assert_eq!(names(&archive), [fresh]);
     }
 
     const OLD: &str = "2026-01-01_ch_00000000.jsonl";

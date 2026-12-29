@@ -17,6 +17,8 @@ export interface SettingSpec {
   default: string;
   description: string;
   values?: string[];
+  /** The shortest duration the daemon takes. */
+  minSeconds?: number;
 }
 
 export interface SettingsSection {
@@ -91,7 +93,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       { path: ["finishedTaskRetention"], kind: "duration", default: "24h", description: "How long finished task records and output are kept.", applies: RESTART },
       { path: ["parkedAgentRetention"], kind: "duration", default: "24h", description: "How long a parked hosted child's control record is kept.", applies: RESTART },
       { path: ["finishedAgentRetention"], kind: "duration", default: "24h", description: "How long finished subagent records and transcripts are kept. Read by the extension.", applies: LIVE },
-      { path: ["subagentSessionRetention"], kind: "duration", default: "60d", description: "How long a hosted child's conversation file is kept in the archive after its last write.", applies: RESTART },
+      { path: ["subagentSessionRetention"], kind: "duration", default: "60d", minSeconds: 86_400, description: "How long a hosted child's conversation file is kept in the archive after its last write (at least 1d).", applies: RESTART },
       int(["hosted", "parentDisconnectGraceMs"], "0", "How long a crashed parent may stay gone before running hosted children are aborted (ms). 0 aborts immediately."),
       int(["logMaxBytes"], "16777216", "Rotate manager.log and events.jsonl when a file reaches this many bytes. 0 disables rotation."),
       int(["logMaxFiles"], "4", "How many log files to keep, including the current one."),
@@ -218,8 +220,12 @@ export function parseInput(spec: SettingSpec, text: string): { value: unknown } 
   switch (spec.kind) {
     case "int":
       return /^\d+$/.test(trimmed) ? { value: Number(trimmed) } : { error: "Enter a whole number, or nothing for the default." };
-    case "duration":
-      return /^\d+[smhd]$/.test(trimmed) ? { value: trimmed } : { error: "Enter a duration such as 30m, 24h, 7d or 0s." };
+    case "duration": {
+      const match = /^(\d+)([smhd])$/.exec(trimmed);
+      if (!match) return { error: "Enter a duration such as 30m, 24h, 7d or 0s." };
+      const seconds = Number(match[1]) * { s: 1, m: 60, h: 3600, d: 86_400 }[match[2] as "s" | "m" | "h" | "d"];
+      return seconds >= (spec.minSeconds ?? 0) ? { value: trimmed } : { error: "Enter at least 1d." };
+    }
     case "bool":
       return trimmed === "true" || trimmed === "false" ? { value: trimmed === "true" } : { error: "Enter true or false." };
     case "enum":

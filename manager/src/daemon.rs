@@ -964,7 +964,7 @@ fn begin_shutdown(
 
 pub(crate) fn valid_session_id(s: &str) -> bool {
     // Session ids become directory names; keep them path-safe.
-    !s.is_empty()
+    !matches!(s, "" | "." | "..")
         && s.len() <= 128
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -1724,7 +1724,7 @@ fn idle_exit_blocked(st: &DaemonState) -> bool {
         || st.upgrading
         || st.hold_idle
         || st.conns.values().any(|c| c.role != ConnRole::Child)
-        || st.hosted.warm_count() > 0
+        || st.hosted.live_count() > 0
 }
 
 /// §3.2: arm the 5s idle timer when the last parent/cli connection went away
@@ -2971,6 +2971,10 @@ fn enqueue_shell(state: &Shared, q: QueuedShell) -> Result<(), ProtoError> {
 fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<StartOk, ProtoError> {
     let home = {
         let st = state.lock().unwrap();
+        // Stopped after it was taken from the queue.
+        if cancelled(&st, &q.task_id) {
+            return Ok(not_started(q.task_id));
+        }
         if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
             return Err(ProtoError::new(E_BAD_REQUEST, "script lease revoked"));
         }
@@ -3027,6 +3031,17 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     }
     {
         let mut st = state.lock().unwrap();
+        if cancelled(&st, &q.task_id) {
+            // Stopped while it was being spawned. The record just written
+            // says it runs: put the stop back.
+            let _ = task::signal_group(pid, task::SIGKILL);
+            #[cfg(windows)]
+            crate::sys::drop_job(pid, parts.job_generation);
+            if let Some(e) = st.registry.tasks.get(&q.task_id) {
+                let _ = registry::persist_record(&home, &e.record);
+            }
+            return Ok(not_started(q.task_id));
+        }
         if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
             // Lease was revoked while spawning: kill the new process group immediately
             // so late arrivals never escape revocation.
@@ -3106,12 +3121,31 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     })
 }
 
+/// Whether `task_id` was queued and has been ended since: only a task that
+/// waited has an entry before it is spawned.
+fn cancelled(st: &DaemonState, task_id: &str) -> bool {
+    st.registry
+        .tasks
+        .get(task_id)
+        .is_some_and(|e| !e.record.queued)
+}
+
+fn not_started(task_id: String) -> StartOk {
+    StartOk {
+        task_id,
+        pid: 0,
+        queued: false,
+        nice: 0,
+    }
+}
+
 fn drain_load_queue(state: &Shared) {
     maybe_auto_renice(state);
     loop {
         let next = {
             let mut st = state.lock().unwrap();
-            if st.load_queue.is_empty() {
+            // Nothing starts once a shutdown is decided: it ends the queue.
+            if st.load_queue.is_empty() || st.shutdown {
                 None
             } else {
                 Some(st.load_queue.pop_front().unwrap())
@@ -3138,7 +3172,9 @@ fn drain_load_queue(state: &Shared) {
         match load_decision(state, q.kind, &q.command) {
             crate::load::Admit::Queue => {
                 let mut st = state.lock().unwrap();
-                st.load_queue.push_front(q);
+                if !cancelled(&st, &q.task_id) {
+                    st.load_queue.push_front(q);
+                }
                 return;
             }
             crate::load::Admit::Run { nice } => {
@@ -3180,12 +3216,58 @@ fn queued_exit_event(state: &Shared, task_id: &str) -> Option<EventKind> {
     })
 }
 
+/// Ends a shell that waits for load: it has no process to signal, leaves the
+/// queue, is never started, and its waiters wake. `false` when `task_id` is
+/// not such a shell. [`tell_cancelled`] tells the session of it, once the
+/// state lock is let go.
+fn cancel_queued(st: &mut DaemonState, task_id: &str, end_reason: &str) -> bool {
+    let Some(e) = st.registry.tasks.get_mut(task_id) else {
+        return false;
+    };
+    if !e.record.queued {
+        return false;
+    }
+    e.request_kill(end_reason);
+    e.record.queued = false;
+    e.record.status = TaskStatus::Killed;
+    e.record.ended_at = Some(now_ms());
+    e.record.end_reason = Some(end_reason.into());
+    let _ = e.status_tx.send(TaskStatus::Killed);
+    let _ = registry::persist_record(&st.home, &e.record);
+    st.load_queue.retain(|q| q.task_id != task_id);
+    true
+}
+
+fn tell_cancelled(state: &Shared, sid: &str, task_id: &str) {
+    let Some(event) = queued_exit_event(state, task_id) else {
+        return;
+    };
+    let home = state.lock().unwrap().home.clone();
+    crate::events::emit(
+        &home,
+        Some(sid),
+        "task.exit",
+        Some(task_id),
+        serde_json::json!({"status": "killed", "end_reason": event_end_reason(&event)}),
+    );
+    send_event_to_session(state, sid, event);
+}
+
+/// The queued tasks of a session, or of those `of` picks: from the registry,
+/// which has one the queue has handed to a spawn.
+fn queued_tasks(st: &DaemonState, of: impl Fn(&TaskRecord) -> bool) -> Vec<(String, String)> {
+    st.registry
+        .tasks
+        .values()
+        .filter(|e| e.record.queued && of(&e.record))
+        .map(|e| (e.record.task_id.clone(), e.record.session_id.clone()))
+        .collect()
+}
+
 fn finalize_queued_shells_for_session(st: &mut DaemonState, sid: &str, end_reason: &str) {
-    let queued_ids: Vec<String> = st
-        .load_queue
-        .iter()
-        .filter(|q| q.session_id == sid)
-        .map(|q| q.task_id.clone())
+    let queued_ids: Vec<String> = queued_tasks(st, |r| r.session_id == sid)
+        .into_iter()
+        .map(|(task_id, _)| task_id)
         .collect();
     st.load_queue.retain(|q| q.session_id != sid);
     let now = now_ms();
@@ -3291,6 +3373,10 @@ fn fail_queued_shell(state: &Shared, task_id: &str, session_id: &str, error: &st
         let Some(e) = st.registry.tasks.get_mut(task_id) else {
             return;
         };
+        // Stopped meanwhile: that stands.
+        if !e.record.queued {
+            return;
+        }
         e.record.queued = false;
         e.record.status = TaskStatus::Failed;
         e.record.ended_at = Some(now);
@@ -3615,21 +3701,13 @@ fn handle_stop(
                 });
             }
             let queued = e.record.queued;
-            e.request_kill(&end_reason_for_stop(reason));
-            let pid = e.record.pid;
-            let sid = e.record.session_id.clone();
-            if queued {
-                e.record.queued = false;
-                e.record.status = TaskStatus::Killed;
-                e.record.ended_at = Some(now_ms());
-                e.record.end_reason = Some(end_reason_for_stop(reason));
-                let _ = e.status_tx.send(TaskStatus::Killed);
-                let _ = registry::persist_record(&home, &e.record);
+            if !queued {
+                e.request_kill(&end_reason_for_stop(reason));
             }
-            (pid, sid, queued)
+            (e.record.pid, e.record.session_id.clone(), queued)
         };
         if queued {
-            st.load_queue.retain(|q| q.task_id != task_id);
+            cancel_queued(&mut st, task_id, &end_reason_for_stop(reason));
         }
         (pid, home, sid, queued)
     };
@@ -3641,20 +3719,8 @@ fn handle_stop(
         serde_json::json!({ "reason": reason.unwrap_or("tool") }),
     );
     if queued || pid == 0 {
-        // No process yet: finalize as killed without signalling pid 0.
-        if let Some(event) = queued_exit_event(state, task_id) {
-            crate::events::emit(
-                &home,
-                Some(&sid),
-                "task.exit",
-                Some(task_id),
-                serde_json::json!({
-                    "status": "killed",
-                    "end_reason": event_end_reason(&event),
-                }),
-            );
-            send_event_to_session(state, &sid, event);
-        }
+        // No process yet: nothing to signal.
+        tell_cancelled(state, &sid, task_id);
         return Ok(StopOk {
             already_ended: None,
         });
@@ -3693,12 +3759,12 @@ fn handle_revoke_script_lease(
         let home = st.home.clone();
         record_revoked_lease(&mut st, &sid, lease_id);
 
-        let queued_ids: Vec<String> = st
-            .load_queue
-            .iter()
-            .filter(|q| q.session_id == sid && q.script_lease.as_deref() == Some(lease_id))
-            .map(|q| q.task_id.clone())
-            .collect();
+        let queued_ids: Vec<String> = queued_tasks(&st, |r| {
+            r.session_id == sid && r.script_lease.as_deref() == Some(lease_id)
+        })
+        .into_iter()
+        .map(|(task_id, _)| task_id)
+        .collect();
         st.load_queue
             .retain(|q| !(q.session_id == sid && q.script_lease.as_deref() == Some(lease_id)));
 
@@ -3760,8 +3826,8 @@ fn handle_revoke_script_lease(
 /// not keep running with nobody reading their output.
 /// With `before`, only the shells started before then: those of a process of
 /// the child that has since been replaced.
-fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
-    let victims: Vec<(String, u32, String)> = {
+pub(crate) fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
+    let victims: Vec<(String, u32, String, bool)> = {
         let mut st = state.lock().unwrap();
         let mut victims = Vec::new();
         for e in st.registry.tasks.values_mut() {
@@ -3779,11 +3845,17 @@ fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
                 e.record.task_id.clone(),
                 e.record.pid,
                 e.record.session_id.clone(),
+                e.record.queued,
             ));
+        }
+        for (task_id, _, _, queued) in &victims {
+            if *queued {
+                cancel_queued(&mut st, task_id, "stopped:tool");
+            }
         }
         victims
     };
-    for (task_id, pid, sid) in victims {
+    for (task_id, pid, sid, queued) in victims {
         let home = state.lock().unwrap().home.clone();
         crate::events::emit(
             &home,
@@ -3792,6 +3864,10 @@ fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
             Some(&task_id),
             serde_json::json!({ "reason": "tool", "child_id": child_id }),
         );
+        if queued {
+            tell_cancelled(state, &sid, &task_id);
+            continue;
+        }
         let _ = task::signal_group(pid, task::SIGTERM);
         spawn_kill_reaper(state, &task_id, pid);
     }
@@ -4180,7 +4256,13 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
                 if running {
                     e.request_kill(end_reason::SESSION_END);
                 }
-                v.push((e.record.task_id.clone(), e.record.pid, running));
+                let queued = e.record.queued;
+                v.push((e.record.task_id.clone(), e.record.pid, running, queued));
+            }
+        }
+        for (task_id, _, _, queued) in &v {
+            if *queued {
+                cancel_queued(&mut st, task_id, end_reason::SESSION_END);
             }
         }
         if let Some(session) = st.sessions.get_mut(&sid) {
@@ -4188,7 +4270,7 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
         }
         (v, st.home.clone(), sid)
     };
-    for (tid, pid, running) in &victims {
+    for (tid, pid, running, queued) in &victims {
         if *running {
             crate::events::emit(
                 &home,
@@ -4198,14 +4280,18 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
                 serde_json::json!({ "reason": "session-end" }),
             );
         }
+        if *queued {
+            tell_cancelled(state, &sid, tid);
+            continue;
+        }
         let _ = task::signal_group(*pid, task::SIGTERM);
         spawn_kill_reaper(state, tid, *pid);
     }
     Ok(ShutdownSessionOk {
         stopped: victims
             .into_iter()
-            .filter(|(_, _, running)| *running)
-            .map(|(t, _, _)| t)
+            .filter(|(_, _, running, _)| *running)
+            .map(|(t, ..)| t)
             .collect(),
     })
 }
@@ -5902,6 +5988,19 @@ async fn graceful_shutdown(state: &Shared) {
     let home = state.lock().unwrap().home.clone();
     lifecycle::log_line(&home, "graceful shutdown: terminating running tasks");
 
+    // Queued shells first: they have no process.
+    let queued = {
+        let mut st = state.lock().unwrap();
+        let queued = queued_tasks(&st, |_| true);
+        for (task_id, _) in &queued {
+            cancel_queued(&mut st, task_id, end_reason::MANAGER_SHUTDOWN);
+        }
+        queued
+    };
+    for (task_id, sid) in &queued {
+        tell_cancelled(state, sid, task_id);
+    }
+
     // 0) Look at leftover groups as they are now, not as the last group
     //    poll saw them: a group that has emptied needs no SIGTERM and must
     //    not hold shutdown in the grace (under the manual test clock the
@@ -6004,6 +6103,7 @@ async fn graceful_shutdown(state: &Shared) {
             }
         }
     }
+    let running = running + queued.len();
     if running > 0 {
         lifecycle::log_line(
             &home,
@@ -6046,6 +6146,9 @@ mod tests {
         assert!(valid_session_id("abc-DEF_123.x"));
         assert!(!valid_session_id(""));
         assert!(!valid_session_id("../escape"));
+        assert!(!valid_session_id("."));
+        assert!(!valid_session_id(".."));
+        assert!(valid_session_id("..."));
         assert!(!valid_session_id("a/b"));
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id(&"x".repeat(200)));
@@ -7829,6 +7932,50 @@ for raw in sys.stdin:
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The queue hands a shell to a spawn outside the state lock, where a
+    /// stop can still find it queued: it must not start after that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_stopped_after_it_left_the_queue_is_not_started() {
+        let (home, state) = echo_home("left-queue");
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, _rx) = mpsc::channel(256);
+        install_test_session(&state, tx, writer);
+        std::fs::write(home.join("config.json"), r#"{"loadPolicy":"host"}"#).unwrap();
+        let marker = home.join("ran");
+        let queued = QueuedShell {
+            task_id: "sh_left".into(),
+            session_id: "sess".into(),
+            conn_id: 1,
+            kind: TaskKind::Shell,
+            command: format!("touch '{}'", marker.display()),
+            cwd: "/tmp".into(),
+            env: std::env::vars().collect(),
+            timeout_ms: None,
+            origin: None,
+            key: None,
+            label: None,
+            shell: None,
+            script_lease: None,
+            out_path: home.join("out"),
+            queued_at_ms: 1,
+        };
+        enqueue_shell(&state, queued).unwrap();
+        let taken = state.lock().unwrap().load_queue.pop_front().unwrap();
+        handle_stop(&state, 1, "sh_left", None).unwrap();
+
+        let started = spawn_queued_shell(&state, taken, 0).unwrap();
+
+        assert_eq!(started.pid, 0, "a stopped shell was spawned");
+        let record = state.lock().unwrap().registry.tasks["sh_left"]
+            .record
+            .clone();
+        assert_eq!(record.status, TaskStatus::Killed);
+        let on_disk = registry::load_all_records(&home);
+        assert_eq!(on_disk[0].status, TaskStatus::Killed);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A failure delivered after the child was started again stops the shells
     /// of the failed process, not the replacement's.
     #[cfg(unix)]
@@ -8091,6 +8238,201 @@ for raw in sys.stdin:
         assert!(!crate::handover::file_path(&home).exists());
         state.lock().unwrap().hold_idle = false;
         idle_exit_arms_again(&state).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A task that prints after `go` appears more than its pipe holds: it can
+    /// only exit while somebody reads it.
+    #[cfg(unix)]
+    async fn start_a_task_that_waits_for_go(
+        home: &Path,
+        state: &Shared,
+    ) -> (tokio::net::UnixStream, String) {
+        use tokio::io::AsyncReadExt;
+        let listener = crate::ipc::bind(home).await.unwrap();
+        let socket = crate::lifecycle::socket_path(home);
+        let mut client = tokio::net::UnixStream::connect(socket).await.unwrap();
+        tokio::spawn(handle_conn(state.clone(), listener.accept().await.unwrap()));
+        let hello = serde_json::json!({"v": 1, "id": "hello", "type": "hello",
+            "client_kind": "extension", "session_id": "s", "pi_pid": std::process::id()});
+        send_frame(&mut client, hello).await;
+        let length = client.read_u32().await.unwrap();
+        client
+            .read_exact(&mut vec![0; length as usize])
+            .await
+            .unwrap();
+        // It gives up after a while, so that a failing test leaves none behind.
+        let command = "echo before; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep 0.05; \
+             i=$((i+1)); done; echo after; head -c 200000 /dev/zero | tr '\\0' x; echo; echo last";
+        let start = serde_json::json!({"v": 1, "id": "start", "type": "start", "kind": "shell",
+            "command": command, "cwd": home, "env": {"PATH": "/usr/bin:/bin"}});
+        send_frame(&mut client, start).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let printed = {
+                let st = state.lock().unwrap();
+                st.registry.tasks.iter().find_map(|(id, e)| {
+                    (e.output.lock().unwrap().total_size >= 7).then(|| id.clone())
+                })
+            };
+            if let Some(id) = printed {
+                return (client, id);
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing printed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Run an upgrade that times out, then let the task go on: it must finish
+    /// with all it printed.
+    #[cfg(unix)]
+    async fn time_out_an_upgrade_then_finish(home: &Path, state: &Shared, task_id: &str) {
+        ready_upgrade(state);
+        let ready = crate::handover::claim(state).unwrap();
+        let file = some_fd(home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let error = crate::handover::perform(state, fd, fd, ready).await;
+        assert!(error.starts_with("quiesce timed out"), "{error}");
+
+        std::fs::write(home.join("go"), "").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (status, path) = {
+                let st = state.lock().unwrap();
+                let record = &st.registry.tasks[task_id].record;
+                (record.status, record.output_path.clone())
+            };
+            let output = std::fs::read(path).unwrap_or_default();
+            if status == TaskStatus::Completed && output.ends_with(b"\nlast\n") {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{status:?} with {} bytes read",
+                output.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_is_still_read_after_an_upgrade_times_out_at_the_gate() {
+        let (home, state) = upgrading_daemon("gate-read");
+        let (_client, task_id) = start_a_task_that_waits_for_go(&home, &state).await;
+        // A removal under way, which the gate cannot close around.
+        let gate = state.lock().unwrap().gate.clone();
+        let _step = gate.read_owned().await;
+        time_out_an_upgrade_then_finish(&home, &state, &task_id).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_is_still_read_after_an_upgrade_cannot_end_a_child() {
+        let (home, state) = upgrading_daemon("child-read");
+        let (_client, task_id) = start_a_task_that_waits_for_go(&home, &state).await;
+        let hosted = state.lock().unwrap().hosted.clone();
+        hosted.insert_warm_for_test("ch_stuck", "p");
+        // Nothing will report its exit, and there is nothing to signal it by.
+        hosted.set_pid_for_test("ch_stuck", std::process::id());
+        time_out_an_upgrade_then_finish(&home, &state, &task_id).await;
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The new image would know nothing of a process left running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upgrade_is_abandoned_while_a_childs_process_cannot_be_ended() {
+        let (home, state) = upgrading_daemon("unending");
+        let hosted = state.lock().unwrap().hosted.clone();
+        hosted.insert_warm_for_test("ch_stuck", "p");
+        // Nothing will report its exit, and there is nothing to signal it by.
+        hosted.set_pid_for_test("ch_stuck", std::process::id());
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        let file = some_fd(&home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+
+        let error = crate::handover::perform(&state, fd, fd, ready).await;
+
+        assert!(error.starts_with("quiesce timed out"), "{error}");
+        assert!(!state.lock().unwrap().upgrading, "not serving");
+        assert!(!crate::handover::file_path(&home).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    async fn send_frame(client: &mut tokio::net::UnixStream, body: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let body = serde_json::to_vec(&body).unwrap();
+        client.write_u32(body.len() as u32).await.unwrap();
+        client.write_all(&body).await.unwrap();
+    }
+
+    /// The pause drops the requests under way and those that follow, so a
+    /// quiesce that times out must not leave their connection open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upgrade_that_times_out_leaves_no_dropped_request_waiting() {
+        use tokio::io::AsyncReadExt;
+        let (home, state) = upgrading_daemon("q");
+        let listener = crate::ipc::bind(&home).await.unwrap();
+        let socket = crate::lifecycle::socket_path(&home);
+        let mut client = tokio::net::UnixStream::connect(socket).await.unwrap();
+        tokio::spawn(handle_conn(state.clone(), listener.accept().await.unwrap()));
+        let hello = serde_json::json!({"v": 1, "id": "hello", "type": "hello",
+            "client_kind": "extension", "session_id": "s", "pi_pid": std::process::id()});
+        send_frame(&mut client, hello).await;
+        let length = client.read_u32().await.unwrap();
+        client
+            .read_exact(&mut vec![0; length as usize])
+            .await
+            .unwrap();
+        // Before the pause: a start whose process never answers.
+        let spawn = serde_json::json!({"v": 1, "id": "before", "type": "agent_spawn",
+            "child_id": "ch_q", "run_id": "r", "name": "n",
+            "argv": ["/bin/sleep", "30"], "cwd": "/", "env": {}});
+        send_frame(&mut client, spawn).await;
+        let hosted = state.lock().unwrap().hosted.clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while hosted.process_of("ch_q").is_none() {
+            assert!(std::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A removal under way, which the gate cannot close around.
+        let gate = state.lock().unwrap().gate.clone();
+        let step = gate.read_owned().await;
+        ready_upgrade(&state);
+        let ready = crate::handover::claim(&state).unwrap();
+        let file = some_fd(&home);
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let performing = crate::handover::perform(&state, fd, fd, ready);
+        let during = async {
+            while !state.lock().unwrap().upgrading {
+                tokio::task::yield_now().await;
+            }
+            let list = serde_json::json!({"v": 1, "id": "during", "type": "list"});
+            send_frame(&mut client, list).await;
+        };
+
+        let (error, ()) = tokio::join!(performing, during);
+        drop(step);
+
+        assert!(error.starts_with("quiesce timed out"), "{error}");
+        let mut left = Vec::new();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut left)).await;
+        let answered = String::from_utf8_lossy(&left);
+        assert!(
+            closed.is_ok() || (answered.contains("\"before\"") && answered.contains("\"during\"")),
+            "left waiting on a live connection: {answered}"
+        );
+        let child = hosted.lookup(Some("ch_q"), None).unwrap();
+        assert_eq!(child.activity, "idle");
+        assert_eq!(child.residency, "parked");
+        assert!(state.lock().unwrap().hold_idle, "no time to reconnect in");
+        hosted.end_all().await;
         let _ = std::fs::remove_dir_all(&home);
     }
 

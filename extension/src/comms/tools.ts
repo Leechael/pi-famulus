@@ -259,8 +259,10 @@ export function createAgentMessageTool(
       let target: ChildRef | undefined;
       try {
         target = resolveChildRef(host, params.to);
-        if (!target && !isChild && action === "send" && host.recoverChild) {
-          await host.recoverChild(params.to);
+        // A send needs the child's handle, which a child taken over finished lacks.
+        const id = target?.childId ?? params.to;
+        if (!isChild && action === "send" && !host.getChild(id) && host.recoverChild) {
+          await host.recoverChild(id);
           target = resolveChildRef(host, params.to);
         }
       } catch (err) {

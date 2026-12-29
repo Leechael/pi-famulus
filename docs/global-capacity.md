@@ -70,6 +70,12 @@ admitted (it can still be reniced).
 **Monitor exemption:** `monitor` tasks are never queued behind `maxLoad` and do
 not count toward managed shell load.
 
+**Ending a queued shell:** a queued shell has no process. `stop`, the shutdown
+of its session, the failure of the hosted subagent that owns it, and the
+daemon's own shutdown cancel it: it leaves the queue, ends `killed`, and never
+starts. An in-place upgrade does not carry the queue over; a shell queued at
+the switch stays listed as queued until it is stopped.
+
 `status` and `pi-famulus top` report effective load, configured/effective
 `maxLoad`, active `loadPolicy`, calibrated host CPU / `loadavg(1m)`, managed
 task load, ncpu, and running / queued / reniced shell counts. Task rows show
