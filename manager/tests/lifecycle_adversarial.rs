@@ -1866,6 +1866,8 @@ fn c2_hello_validation() {
         json!({"type":"hello","client_kind":"extension","session_id":"s"}),
         json!({"type":"hello","client_kind":"extension","session_id":"../x","pi_pid":1}),
         json!({"type":"hello","client_kind":"extension","session_id":"","pi_pid":1}),
+        json!({"type":"hello","client_kind":"extension","session_id":".","pi_pid":1}),
+        json!({"type":"hello","client_kind":"extension","session_id":"..","pi_pid":1}),
     ] {
         let mut c = home.connect();
         let r = c.request(bad.clone());

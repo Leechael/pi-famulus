@@ -964,7 +964,7 @@ fn begin_shutdown(
 
 pub(crate) fn valid_session_id(s: &str) -> bool {
     // Session ids become directory names; keep them path-safe.
-    !s.is_empty()
+    !matches!(s, "" | "." | "..")
         && s.len() <= 128
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -6046,6 +6046,9 @@ mod tests {
         assert!(valid_session_id("abc-DEF_123.x"));
         assert!(!valid_session_id(""));
         assert!(!valid_session_id("../escape"));
+        assert!(!valid_session_id("."));
+        assert!(!valid_session_id(".."));
+        assert!(valid_session_id("..."));
         assert!(!valid_session_id("a/b"));
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id(&"x".repeat(200)));
