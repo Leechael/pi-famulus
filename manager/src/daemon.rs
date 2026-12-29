@@ -2971,6 +2971,10 @@ fn enqueue_shell(state: &Shared, q: QueuedShell) -> Result<(), ProtoError> {
 fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<StartOk, ProtoError> {
     let home = {
         let st = state.lock().unwrap();
+        // Stopped after it was taken from the queue.
+        if cancelled(&st, &q.task_id) {
+            return Ok(not_started(q.task_id));
+        }
         if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
             return Err(ProtoError::new(E_BAD_REQUEST, "script lease revoked"));
         }
@@ -3027,6 +3031,17 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     }
     {
         let mut st = state.lock().unwrap();
+        if cancelled(&st, &q.task_id) {
+            // Stopped while it was being spawned. The record just written
+            // says it runs: put the stop back.
+            let _ = task::signal_group(pid, task::SIGKILL);
+            #[cfg(windows)]
+            crate::sys::drop_job(pid, parts.job_generation);
+            if let Some(e) = st.registry.tasks.get(&q.task_id) {
+                let _ = registry::persist_record(&home, &e.record);
+            }
+            return Ok(not_started(q.task_id));
+        }
         if is_lease_revoked(&st, &q.session_id, q.script_lease.as_deref()) {
             // Lease was revoked while spawning: kill the new process group immediately
             // so late arrivals never escape revocation.
@@ -3106,12 +3121,31 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
     })
 }
 
+/// Whether `task_id` was queued and has been ended since: only a task that
+/// waited has an entry before it is spawned.
+fn cancelled(st: &DaemonState, task_id: &str) -> bool {
+    st.registry
+        .tasks
+        .get(task_id)
+        .is_some_and(|e| !e.record.queued)
+}
+
+fn not_started(task_id: String) -> StartOk {
+    StartOk {
+        task_id,
+        pid: 0,
+        queued: false,
+        nice: 0,
+    }
+}
+
 fn drain_load_queue(state: &Shared) {
     maybe_auto_renice(state);
     loop {
         let next = {
             let mut st = state.lock().unwrap();
-            if st.load_queue.is_empty() {
+            // Nothing starts once a shutdown is decided: it ends the queue.
+            if st.load_queue.is_empty() || st.shutdown {
                 None
             } else {
                 Some(st.load_queue.pop_front().unwrap())
@@ -3138,7 +3172,9 @@ fn drain_load_queue(state: &Shared) {
         match load_decision(state, q.kind, &q.command) {
             crate::load::Admit::Queue => {
                 let mut st = state.lock().unwrap();
-                st.load_queue.push_front(q);
+                if !cancelled(&st, &q.task_id) {
+                    st.load_queue.push_front(q);
+                }
                 return;
             }
             crate::load::Admit::Run { nice } => {
@@ -3180,12 +3216,58 @@ fn queued_exit_event(state: &Shared, task_id: &str) -> Option<EventKind> {
     })
 }
 
+/// Ends a shell that waits for load: it has no process to signal, leaves the
+/// queue, is never started, and its waiters wake. `false` when `task_id` is
+/// not such a shell. [`tell_cancelled`] tells the session of it, once the
+/// state lock is let go.
+fn cancel_queued(st: &mut DaemonState, task_id: &str, end_reason: &str) -> bool {
+    let Some(e) = st.registry.tasks.get_mut(task_id) else {
+        return false;
+    };
+    if !e.record.queued {
+        return false;
+    }
+    e.request_kill(end_reason);
+    e.record.queued = false;
+    e.record.status = TaskStatus::Killed;
+    e.record.ended_at = Some(now_ms());
+    e.record.end_reason = Some(end_reason.into());
+    let _ = e.status_tx.send(TaskStatus::Killed);
+    let _ = registry::persist_record(&st.home, &e.record);
+    st.load_queue.retain(|q| q.task_id != task_id);
+    true
+}
+
+fn tell_cancelled(state: &Shared, sid: &str, task_id: &str) {
+    let Some(event) = queued_exit_event(state, task_id) else {
+        return;
+    };
+    let home = state.lock().unwrap().home.clone();
+    crate::events::emit(
+        &home,
+        Some(sid),
+        "task.exit",
+        Some(task_id),
+        serde_json::json!({"status": "killed", "end_reason": event_end_reason(&event)}),
+    );
+    send_event_to_session(state, sid, event);
+}
+
+/// The queued tasks of a session, or of those `of` picks: from the registry,
+/// which has one the queue has handed to a spawn.
+fn queued_tasks(st: &DaemonState, of: impl Fn(&TaskRecord) -> bool) -> Vec<(String, String)> {
+    st.registry
+        .tasks
+        .values()
+        .filter(|e| e.record.queued && of(&e.record))
+        .map(|e| (e.record.task_id.clone(), e.record.session_id.clone()))
+        .collect()
+}
+
 fn finalize_queued_shells_for_session(st: &mut DaemonState, sid: &str, end_reason: &str) {
-    let queued_ids: Vec<String> = st
-        .load_queue
-        .iter()
-        .filter(|q| q.session_id == sid)
-        .map(|q| q.task_id.clone())
+    let queued_ids: Vec<String> = queued_tasks(st, |r| r.session_id == sid)
+        .into_iter()
+        .map(|(task_id, _)| task_id)
         .collect();
     st.load_queue.retain(|q| q.session_id != sid);
     let now = now_ms();
@@ -3291,6 +3373,10 @@ fn fail_queued_shell(state: &Shared, task_id: &str, session_id: &str, error: &st
         let Some(e) = st.registry.tasks.get_mut(task_id) else {
             return;
         };
+        // Stopped meanwhile: that stands.
+        if !e.record.queued {
+            return;
+        }
         e.record.queued = false;
         e.record.status = TaskStatus::Failed;
         e.record.ended_at = Some(now);
@@ -3615,21 +3701,13 @@ fn handle_stop(
                 });
             }
             let queued = e.record.queued;
-            e.request_kill(&end_reason_for_stop(reason));
-            let pid = e.record.pid;
-            let sid = e.record.session_id.clone();
-            if queued {
-                e.record.queued = false;
-                e.record.status = TaskStatus::Killed;
-                e.record.ended_at = Some(now_ms());
-                e.record.end_reason = Some(end_reason_for_stop(reason));
-                let _ = e.status_tx.send(TaskStatus::Killed);
-                let _ = registry::persist_record(&home, &e.record);
+            if !queued {
+                e.request_kill(&end_reason_for_stop(reason));
             }
-            (pid, sid, queued)
+            (e.record.pid, e.record.session_id.clone(), queued)
         };
         if queued {
-            st.load_queue.retain(|q| q.task_id != task_id);
+            cancel_queued(&mut st, task_id, &end_reason_for_stop(reason));
         }
         (pid, home, sid, queued)
     };
@@ -3641,20 +3719,8 @@ fn handle_stop(
         serde_json::json!({ "reason": reason.unwrap_or("tool") }),
     );
     if queued || pid == 0 {
-        // No process yet: finalize as killed without signalling pid 0.
-        if let Some(event) = queued_exit_event(state, task_id) {
-            crate::events::emit(
-                &home,
-                Some(&sid),
-                "task.exit",
-                Some(task_id),
-                serde_json::json!({
-                    "status": "killed",
-                    "end_reason": event_end_reason(&event),
-                }),
-            );
-            send_event_to_session(state, &sid, event);
-        }
+        // No process yet: nothing to signal.
+        tell_cancelled(state, &sid, task_id);
         return Ok(StopOk {
             already_ended: None,
         });
@@ -3693,12 +3759,12 @@ fn handle_revoke_script_lease(
         let home = st.home.clone();
         record_revoked_lease(&mut st, &sid, lease_id);
 
-        let queued_ids: Vec<String> = st
-            .load_queue
-            .iter()
-            .filter(|q| q.session_id == sid && q.script_lease.as_deref() == Some(lease_id))
-            .map(|q| q.task_id.clone())
-            .collect();
+        let queued_ids: Vec<String> = queued_tasks(&st, |r| {
+            r.session_id == sid && r.script_lease.as_deref() == Some(lease_id)
+        })
+        .into_iter()
+        .map(|(task_id, _)| task_id)
+        .collect();
         st.load_queue
             .retain(|q| !(q.session_id == sid && q.script_lease.as_deref() == Some(lease_id)));
 
@@ -3761,7 +3827,7 @@ fn handle_revoke_script_lease(
 /// With `before`, only the shells started before then: those of a process of
 /// the child that has since been replaced.
 pub(crate) fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
-    let victims: Vec<(String, u32, String)> = {
+    let victims: Vec<(String, u32, String, bool)> = {
         let mut st = state.lock().unwrap();
         let mut victims = Vec::new();
         for e in st.registry.tasks.values_mut() {
@@ -3779,11 +3845,17 @@ pub(crate) fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<
                 e.record.task_id.clone(),
                 e.record.pid,
                 e.record.session_id.clone(),
+                e.record.queued,
             ));
+        }
+        for (task_id, _, _, queued) in &victims {
+            if *queued {
+                cancel_queued(&mut st, task_id, "stopped:tool");
+            }
         }
         victims
     };
-    for (task_id, pid, sid) in victims {
+    for (task_id, pid, sid, queued) in victims {
         let home = state.lock().unwrap().home.clone();
         crate::events::emit(
             &home,
@@ -3792,6 +3864,10 @@ pub(crate) fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<
             Some(&task_id),
             serde_json::json!({ "reason": "tool", "child_id": child_id }),
         );
+        if queued {
+            tell_cancelled(state, &sid, &task_id);
+            continue;
+        }
         let _ = task::signal_group(pid, task::SIGTERM);
         spawn_kill_reaper(state, &task_id, pid);
     }
@@ -4180,7 +4256,13 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
                 if running {
                     e.request_kill(end_reason::SESSION_END);
                 }
-                v.push((e.record.task_id.clone(), e.record.pid, running));
+                let queued = e.record.queued;
+                v.push((e.record.task_id.clone(), e.record.pid, running, queued));
+            }
+        }
+        for (task_id, _, _, queued) in &v {
+            if *queued {
+                cancel_queued(&mut st, task_id, end_reason::SESSION_END);
             }
         }
         if let Some(session) = st.sessions.get_mut(&sid) {
@@ -4188,7 +4270,7 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
         }
         (v, st.home.clone(), sid)
     };
-    for (tid, pid, running) in &victims {
+    for (tid, pid, running, queued) in &victims {
         if *running {
             crate::events::emit(
                 &home,
@@ -4198,14 +4280,18 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
                 serde_json::json!({ "reason": "session-end" }),
             );
         }
+        if *queued {
+            tell_cancelled(state, &sid, tid);
+            continue;
+        }
         let _ = task::signal_group(*pid, task::SIGTERM);
         spawn_kill_reaper(state, tid, *pid);
     }
     Ok(ShutdownSessionOk {
         stopped: victims
             .into_iter()
-            .filter(|(_, _, running)| *running)
-            .map(|(t, _, _)| t)
+            .filter(|(_, _, running, _)| *running)
+            .map(|(t, ..)| t)
             .collect(),
     })
 }
@@ -5902,6 +5988,19 @@ async fn graceful_shutdown(state: &Shared) {
     let home = state.lock().unwrap().home.clone();
     lifecycle::log_line(&home, "graceful shutdown: terminating running tasks");
 
+    // Queued shells first: they have no process.
+    let queued = {
+        let mut st = state.lock().unwrap();
+        let queued = queued_tasks(&st, |_| true);
+        for (task_id, _) in &queued {
+            cancel_queued(&mut st, task_id, end_reason::MANAGER_SHUTDOWN);
+        }
+        queued
+    };
+    for (task_id, sid) in &queued {
+        tell_cancelled(state, sid, task_id);
+    }
+
     // 0) Look at leftover groups as they are now, not as the last group
     //    poll saw them: a group that has emptied needs no SIGTERM and must
     //    not hold shutdown in the grace (under the manual test clock the
@@ -6004,6 +6103,7 @@ async fn graceful_shutdown(state: &Shared) {
             }
         }
     }
+    let running = running + queued.len();
     if running > 0 {
         lifecycle::log_line(
             &home,
@@ -7829,6 +7929,50 @@ for raw in sys.stdin:
             "an old settle was delivered: {frames:?}"
         );
         hosted.park(id, "test").unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The queue hands a shell to a spawn outside the state lock, where a
+    /// stop can still find it queued: it must not start after that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_stopped_after_it_left_the_queue_is_not_started() {
+        let (home, state) = echo_home("left-queue");
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, _rx) = mpsc::channel(256);
+        install_test_session(&state, tx, writer);
+        std::fs::write(home.join("config.json"), r#"{"loadPolicy":"host"}"#).unwrap();
+        let marker = home.join("ran");
+        let queued = QueuedShell {
+            task_id: "sh_left".into(),
+            session_id: "sess".into(),
+            conn_id: 1,
+            kind: TaskKind::Shell,
+            command: format!("touch '{}'", marker.display()),
+            cwd: "/tmp".into(),
+            env: std::env::vars().collect(),
+            timeout_ms: None,
+            origin: None,
+            key: None,
+            label: None,
+            shell: None,
+            script_lease: None,
+            out_path: home.join("out"),
+            queued_at_ms: 1,
+        };
+        enqueue_shell(&state, queued).unwrap();
+        let taken = state.lock().unwrap().load_queue.pop_front().unwrap();
+        handle_stop(&state, 1, "sh_left", None).unwrap();
+
+        let started = spawn_queued_shell(&state, taken, 0).unwrap();
+
+        assert_eq!(started.pid, 0, "a stopped shell was spawned");
+        let record = state.lock().unwrap().registry.tasks["sh_left"]
+            .record
+            .clone();
+        assert_eq!(record.status, TaskStatus::Killed);
+        let on_disk = registry::load_all_records(&home);
+        assert_eq!(on_disk[0].status, TaskStatus::Killed);
         let _ = std::fs::remove_dir_all(&home);
     }
 

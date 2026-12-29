@@ -6,6 +6,8 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::process::CommandExt;
+use std::process::Stdio;
 use std::time::Duration;
 
 const FAKE_PI: &str = r#"
@@ -1746,4 +1748,192 @@ fn a_failure_reports_only_its_own_processs_stderr() {
     })
     .expect("the failed process's exit");
     assert_eq!(error, "from the second process\n");
+}
+
+// Shells waiting for load: they have no process, so ending one signals nothing.
+
+/// A daemon with the load pinned far over its limit: one heavy shell runs,
+/// the next wait. It leads a process group of its own, as a detached daemon
+/// does, so that one that signalled its own group would not take the test run
+/// with it.
+fn start_loaded_daemon(home: &Home) -> DaemonChild {
+    // By host load alone, whatever the managed shells amount to.
+    fs::write(home.path.join("config.json"), r#"{"loadPolicy":"host"}"#).unwrap();
+    let child = famulus_command(BIN)
+        .arg("--home")
+        .arg(&home.path)
+        .arg("daemon")
+        .env(
+            "PI_FAMULUS_TEST_CLOCK",
+            if home.manual { "manual" } else { "" },
+        )
+        .env("PI_FAMULUS_TEST_OWNER", test_owner())
+        .env("PI_FAMULUS_TEST_LOAD", "100")
+        .env("PI_FAMULUS_TEST_NCPU", "4")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    let daemon = home.adopt(child);
+    assert!(
+        poll_true(Duration::from_secs(20), || {
+            home.pidfile_pid() == Some(daemon.id()) && Transport::connect(&home.path).is_ok()
+        }),
+        "the daemon did not come up"
+    );
+    daemon
+}
+
+fn shell_request(command: &str) -> Value {
+    json!({
+        "type": "start", "kind": "shell", "command": command, "cwd": "/tmp",
+        "env": task_env(), "run_in_background": true,
+    })
+}
+
+/// Start a lightweight shell that stays: it is never queued.
+fn running_shell(conn: &mut Conn) -> String {
+    let started = conn.request_ok(shell_request("tail -f /dev/null"));
+    assert!(started["pid"].as_u64().is_some_and(|p| p > 0), "{started}");
+    started["task_id"].as_str().unwrap().to_string()
+}
+
+/// Queue a shell that would create `marker` if it were ever started.
+fn queued_shell(conn: &mut Conn, mut request: Value, marker: &std::path::Path) -> String {
+    request["command"] = json!(format!("touch '{}'; sleep 300", marker.display()));
+    let started = conn.request_ok(request);
+    assert_eq!(started["queued"], json!(true), "{started}");
+    started["task_id"].as_str().unwrap().to_string()
+}
+
+/// A second connection that waits for `task` to end.
+fn waiter(home: &Home, task: &str) -> Conn {
+    let mut conn = home.connect();
+    conn.hello(json!({"type": "hello", "client_kind": "cli"}));
+    send_as(
+        &mut conn,
+        "waiting",
+        json!({"type": "wait", "task_id": task, "budget_ms": 60_000}),
+    );
+    // Answered after the wait was read.
+    conn.request_ok(json!({"type": "status"}));
+    conn
+}
+
+/// The task left the queue as stopped, and whoever waited for it was told.
+fn assert_cancelled(home: &Home, waiter: &mut Conn, task: &str, reason: &str) {
+    let ended = answer(waiter, "waiting");
+    assert_eq!(ended["done"], json!(true), "{ended}");
+    let record = home.record(task).expect("record");
+    assert_eq!(
+        (&record["status"], &record["end_reason"]),
+        (&json!("killed"), &json!(reason)),
+        "{record}"
+    );
+    assert_ne!(record["queued"], json!(true), "{record}");
+}
+
+/// Queue another shell behind whatever is left, then let the queue move:
+/// once that one runs, one queued before it would have run too.
+fn assert_never_started(home: &Home, conn: &mut Conn, running: &str, marker: &std::path::Path) {
+    let after = home.path.join("after");
+    queued_shell(conn, shell_request(""), &after);
+    conn.request_ok(json!({"type": "stop", "task_id": running}));
+    assert!(
+        poll_true(Duration::from_secs(10), || after.exists()),
+        "the queue did not move"
+    );
+    assert!(!marker.exists(), "the stopped shell was started");
+}
+
+fn expect_exit_event(conn: &mut Conn, task: &str) {
+    let told = conn.wait_event(Duration::from_secs(10), |v| {
+        v["event"] == "task_exited" && v["task_id"] == task
+    });
+    assert!(told.is_some(), "the session was not told of {task}");
+}
+
+#[test]
+fn a_session_shutdown_cancels_its_queued_shell() {
+    let home = Home::new("queued-session");
+    let _daemon = start_loaded_daemon(&home);
+    let mut other = home.connect();
+    other.hello_ext("sess-other");
+    let others = running_shell(&mut other);
+    let mut conn = home.connect();
+    conn.hello_ext("sess-gone");
+    running_shell(&mut conn);
+    let marker = home.path.join("ran");
+    let queued = queued_shell(&mut conn, shell_request(""), &marker);
+    let mut waiting = waiter(&home, &queued);
+
+    conn.request_ok(json!({"type": "shutdown_session"}));
+
+    // Still serving: a new session is taken and answered.
+    let mut fresh = home.connect();
+    fresh.hello_ext("sess-new");
+    fresh.request_ok(json!({"type": "status"}));
+    assert_cancelled(&home, &mut waiting, &queued, "session-end");
+    expect_exit_event(&mut conn, &queued);
+    assert_eq!(other.task(&others).unwrap()["status"], "running");
+    assert_never_started(&home, &mut other, &others, &marker);
+}
+
+#[test]
+fn a_failed_child_cancels_its_queued_shell() {
+    let home = Home::new("queued-child");
+    let _daemon = start_loaded_daemon(&home);
+    let mut conn = home.connect();
+    conn.hello_ext("sess-child");
+    let spawned = spawn_fake(&home, &mut conn, "ch_queued01");
+    let child_pid = spawned["pid"].as_u64().unwrap() as i32;
+    assert!(child_pid > 1, "{spawned}");
+    let running = running_shell(&mut conn);
+    let marker = home.path.join("ran");
+    let mut request = shell_request("");
+    request["origin"] =
+        json!({"via": "child-bash", "child_id": "ch_queued01", "run_id": "run_hosted"});
+    let queued = queued_shell(&mut conn, request, &marker);
+    let mut waiting = waiter(&home, &queued);
+
+    assert_eq!(unsafe { libc::kill(child_pid, libc::SIGKILL) }, 0);
+
+    assert_cancelled(&home, &mut waiting, &queued, "stopped:tool");
+    expect_exit_event(&mut conn, &queued);
+    assert_eq!(conn.task(&running).unwrap()["status"], "running");
+    assert_never_started(&home, &mut conn, &running, &marker);
+}
+
+#[test]
+fn a_manager_shutdown_cancels_the_queued_shells() {
+    let home = Home::new("queued-shutdown");
+    let mut daemon = start_loaded_daemon(&home);
+    let mut conn = home.connect();
+    conn.hello_ext("sess-down");
+    running_shell(&mut conn);
+    let marker = home.path.join("ran");
+    let queued = queued_shell(&mut conn, shell_request(""), &marker);
+    let mut waiting = waiter(&home, &queued);
+    let mut cli = home.connect();
+    cli.hello(json!({"type": "hello", "client_kind": "cli"}));
+
+    cli.request_ok(json!({"type": "shutdown"}));
+
+    assert_cancelled(&home, &mut waiting, &queued, "manager-shutdown");
+    let mut status = None;
+    assert!(
+        poll_true(Duration::from_secs(20), || {
+            status = daemon.try_wait().unwrap();
+            if status.is_none() && home.manual {
+                // The last step may find the daemon gone.
+                let _ = std::panic::catch_unwind(|| home.advance_now(1_000));
+            }
+            status.is_some()
+        }),
+        "the daemon did not exit"
+    );
+    assert!(status.unwrap().success(), "{status:?}");
+    assert!(!marker.exists(), "the stopped shell was started");
 }
