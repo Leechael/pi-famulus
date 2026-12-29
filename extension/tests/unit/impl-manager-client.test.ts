@@ -150,6 +150,14 @@ async function startFakeManager(home: string): Promise<FakeManager> {
         }
         return { v: 1, id: msg.id, ok: true, tasks };
       }
+      case "agent_spawn":
+      case "agent_input": {
+        // A text or name that names an error code is refused with it.
+        const code = String(msg.type === "agent_input" ? msg.text : msg.name);
+        return code.startsWith("E_")
+          ? { v: 1, id: msg.id, ok: false, error: { code, message: "refused" } }
+          : { v: 1, id: msg.id, ok: true };
+      }
       case "status":
         return {
           v: 1, id: msg.id, ok: true, sessions: [], generation: 2,
@@ -727,12 +735,44 @@ describe("ManagerClient (integration, fake manager)", () => {
     await client.connect();
     const reconnected = new Promise<void>((resolve) => client.onReconnect(resolve));
     fake.dropNext("agent_input");
-    await expect(outcomeOf(client.agentInput("ch_00000001", "prompt", "go on"))).resolves
+    await expect(outcomeOf(client.agentInput("ch_00000001", "prompt", "go on", "parent", "required"))).resolves
       .toEqual({ error: "pi-famulus connection lost" });
     await reconnected;
     await client.list(true);
     expect(writtenTypes().filter((type) => type === "agent_input")).toHaveLength(1);
   }, 10000);
+
+  it("writes what a request assumes of a child's conversation, and the file a resume reopens", async () => {
+    fake.setProtocol(6);
+    await client.connect();
+    const spawn = { childId: "ch_00000001", runId: "run_1", name: "worker", argv: ["pi"], cwd: "/", env: {} };
+
+    await client.agentSpawn({ ...spawn, conversation: "required", sessionFile: "/s/a.jsonl" });
+    await client.agentSpawn({ ...spawn, conversation: "fresh" });
+    await client.agentInput("ch_00000001", "prompt", "go on", "parent", "required");
+
+    const sent = fake.received.filter((message) => message.type === "agent_spawn" || message.type === "agent_input");
+    expect(sent.map((message) => [message.conversation, message.session_file])).toEqual([
+      ["required", "/s/a.jsonl"],
+      ["fresh", undefined],
+      ["required", undefined],
+    ]);
+    expect(sent[1]).not.toHaveProperty("session_file");
+  });
+
+  it("says that nothing was delivered when the daemon refuses what a request assumed", async () => {
+    fake.setProtocol(6);
+    await client.connect();
+    const spawn = { childId: "ch_00000001", runId: "run_1", argv: ["pi"], cwd: "/", env: {} };
+
+    for (const code of ["E_NO_SESSION", "E_SESSION_EXISTS"]) {
+      const told = { code, message: expect.stringContaining("nothing was delivered to subagent ch_00000001") };
+      await expect(client.agentInput("ch_00000001", "prompt", code, "parent", "required")).rejects.toMatchObject(told);
+      await expect(client.agentSpawn({ ...spawn, name: code, conversation: "fresh" })).rejects.toMatchObject(told);
+    }
+    await expect(client.agentInput("ch_00000001", "prompt", "E_FORBIDDEN", "parent", "required"))
+      .rejects.toMatchObject({ code: "E_FORBIDDEN", message: "refused" });
+  });
 
   it("marks itself unavailable when the manager is unreachable", async () => {
     await fake.close();

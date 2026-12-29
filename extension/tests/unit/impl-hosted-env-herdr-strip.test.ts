@@ -54,6 +54,7 @@ describe("hosted child environment", () => {
       runId: "run_env",
       name: "worker",
       prompt: "unused",
+      conversation: "fresh",
       timeoutMs: 10_000,
       depth: 1,
       agent: { name: "worker", description: "", systemPrompt: "", source: "user" },

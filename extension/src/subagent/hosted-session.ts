@@ -13,8 +13,10 @@ import type {
   ChildSessionAdapter,
   ChildSessionEvent,
   ChildTokenUsage,
+  Conversation,
   CreateSessionFn,
 } from "./types";
+import { ConversationGoneError, findSessionFile } from "./revival";
 
 export interface HostedSessionDeps extends PiRuntimeDeps {
   getClient: () => ManagerClient | null;
@@ -63,10 +65,9 @@ interface ActiveTurn {
   joinedRun: boolean;
 }
 
-export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
-  return async (req) => {
-    // Already listening to the running child; a spawn could start a second run.
-    if (req.session) return req.session;
+/** Start the child's process, for its first turn or again. */
+function spawnerFor(deps: HostedSessionDeps, req: ChildRunRequest) {
+  return async (conversation: Conversation, sessionFile: string | undefined) => {
     const client = deps.getClient();
     if (!client || !(await client.ensureAvailable())) {
       throw new Error("pi-famulus daemon is not connected; a subagent needs it to run pi --mode rpc.");
@@ -89,7 +90,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     const argv = [
       ...pi.argv,
       "--mode", "rpc",
-      "--session-id", req.childId,
+      ...(sessionFile ? ["--session", sessionFile] : ["--session-id", req.childId]),
       "--name", `${req.agent.name}: ${req.name}`,
       ...inherited,
       ...(alreadyLoadsUs ? [] : ["-e", deps.extensionEntry]),
@@ -116,17 +117,45 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       argv,
       cwd,
       env,
+      conversation,
+      sessionFile,
     });
-    const warning = model.warning;
     await client.agentWatch(req.childId);
-    const session = new HostedRpcSession(client, req.childId, {
-      warning,
+    return {
+      client,
+      spawned,
+      warning: model.warning,
       resolvedModel: model.model ? `${model.model.provider}/${model.model.id}` : undefined,
       effectiveThinkingLevel: typeof thinking === "string" ? thinking : undefined,
-      sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : undefined,
+    };
+  };
+}
+
+export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
+  return async (req) => {
+    const spawn = spawnerFor(deps, req);
+    // The daemon may forget a parked child; its next prompt starts it again.
+    const respawn = async (conversation: Conversation, known: string | undefined): Promise<void> => {
+      let sessionFile: string | undefined;
+      if (conversation === "required") {
+        sessionFile = findSessionFile(deps.getHome(), req.childId, deps.getCwd(), known);
+        if (!sessionFile) throw new ConversationGoneError(req.childId);
+      }
+      await spawn(conversation, sessionFile);
+    };
+    // Already listening to the running child; a spawn could start a second run.
+    if (req.session) {
+      if (req.session instanceof HostedRpcSession) req.session.respawn = respawn;
+      return req.session;
+    }
+    const { client, spawned, ...model } = await spawn(req.conversation ?? "required", req.sessionFile);
+    const session = new HostedRpcSession(client, req.childId, {
+      ...model,
+      sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : req.sessionFile,
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
       activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
     });
+    session.respawn = respawn;
     return session;
   };
 }
@@ -184,6 +213,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   /** The daemon's account of that run, when a reconnect found it over; null: unknown child. */
   private liveEnd: Record<string, unknown> | null | undefined;
   private offReconnect: (() => void) | undefined;
+  respawn?: (conversation: Conversation, sessionFile: string | undefined) => Promise<void>;
 
   constructor(
     private readonly client: ManagerClient,
@@ -209,7 +239,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     return { ...this.hostingView, ...(this.liveTurn ? { following: true } : {}) };
   }
 
-  async prompt(text: string): Promise<void> {
+  async prompt(text: string, conversation: Conversation): Promise<void> {
     this.liveTurn = null;
     // A run already in flight is not ours: a user/UI attach or a sibling drove
     // it. Steering delivers this prompt into that run, and its settle is this
@@ -221,12 +251,20 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (this.activeTurn) this.finishTurn(this.activeTurn);
     const turn = this.beginTurn(joinedRun);
     try {
-      const response = await this.client.agentInput(
+      const send = () => this.client.agentInput(
         this.childId,
         joinedRun ? "prompt_steer" : "prompt",
         text,
         "parent",
+        conversation,
       );
+      const response = await send().catch(async (err: unknown) => {
+        // Nothing arrived: the daemon dropped the record of this child.
+        const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+        if (code !== "E_NOT_FOUND" || message !== "unknown child" || !this.respawn) throw err;
+        await this.respawn(conversation, this.hostingView.sessionFile);
+        return send();
+      });
       this.acceptPrompt(turn, response);
     } catch (err) {
       this.finishTurn(turn);
@@ -236,16 +274,16 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async steer(text: string): Promise<void> {
-    await this.client.agentInput(this.childId, "prompt_steer", text, "parent");
+    await this.client.agentInput(this.childId, "prompt_steer", text, "parent", "required");
   }
 
   async followUp(text: string): Promise<void> {
-    await this.client.agentInput(this.childId, "prompt_follow", text, "parent");
+    await this.client.agentInput(this.childId, "prompt_follow", text, "parent", "required");
   }
 
   async abort(): Promise<void> {
     try {
-      await this.client.agentInput(this.childId, "abort", "", "parent");
+      await this.client.agentInput(this.childId, "abort", "", "parent", "required");
     } finally {
       // The abort response is sent after the child became idle, so the turn can
       // end now; its `agent_settled` is already drained or no longer relevant.

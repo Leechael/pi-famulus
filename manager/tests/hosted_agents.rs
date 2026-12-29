@@ -506,3 +506,1091 @@ fn a_parent_that_does_not_reconnect_aborts_after_grace() {
     );
     drop(supervisor);
 }
+
+/// A fake pi whose progress the test gates with files named after the child.
+/// Every process appends its pid, and whether the one before it was still
+/// running, to `<id>.launches`.
+///
+/// `<id>.hold` keeps a turn open. `<id>.linger` keeps the process running
+/// after its stdin closes, until `<id>.go-<n>` (n: the launch) appears; it
+/// then ends its turn and exits. `<id>.refuse-state` and `<id>.refuse-prompt`
+/// refuse those requests.
+const GATED_PI: &str = r#"
+import json, sys, os, time
+gates = os.environ["GATE_DIR"]
+child = os.environ["PI_FAMULUS_CHILD_ID"]
+def path(name):
+    return os.path.join(gates, child + "." + name)
+def running(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+try:
+    launches = open(path("launches")).read().split("\n")
+except OSError:
+    launches = []
+launches = [line for line in launches if line]
+nth = len(launches) + 1
+before = int(running(int(launches[-1].split()[0]))) if launches else 0
+with open(path("launches"), "a") as f:
+    f.write("%d %d\n" % (os.getpid(), before))
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def say(text):
+    emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    rid, kind = msg.get("id"), msg.get("type")
+    refused = os.path.exists(path("refuse-state" if kind == "get_state" else "refuse-prompt")) and kind in ("get_state", "prompt")
+    data = {}
+    if kind == "get_state":
+        data = {"sessionFile": path("jsonl"), "isStreaming": False}
+    emit({"type": "response", "id": rid, "command": kind, "success": not refused, "data": data})
+    if kind == "prompt" and not refused:
+        emit({"type": "agent_start"})
+        if not os.path.exists(path("hold")):
+            say("reply %d" % nth)
+            emit({"type": "agent_settled", "aborted": False})
+if os.path.exists(path("linger")) or os.path.exists(path("refuse-state")):
+    deadline = time.time() + 60
+    while not os.path.exists(path("go-%d" % nth)) and time.time() < deadline:
+        time.sleep(0.02)
+    say("late from %d" % nth)
+    emit({"type": "agent_settled", "aborted": False})
+"#;
+
+fn gate(home: &Home, child_id: &str, name: &str) {
+    fs::write(home.path.join(format!("{child_id}.{name}")), "").unwrap();
+}
+
+fn gated_spawn(home: &Home, child_id: &str) -> Value {
+    let script = home.path.join("gated-pi.py");
+    if !script.exists() {
+        fs::write(&script, GATED_PI).unwrap();
+    }
+    let mut env = task_env();
+    env["GATE_DIR"] = json!(home.path);
+    json!({
+        "type": "agent_spawn",
+        "child_id": child_id,
+        "run_id": "run_hosted",
+        "name": "worker",
+        "argv": ["python3", script],
+        "cwd": "/tmp",
+        "env": env,
+    })
+}
+
+/// Send without waiting for the answer; `Conn::wait_id` takes it.
+fn send_as(conn: &mut Conn, id: &str, mut request: Value) {
+    request["v"] = json!(1);
+    request["id"] = json!(id);
+    conn.send(&request);
+}
+
+fn answer(conn: &mut Conn, id: &str) -> Value {
+    let reply = conn
+        .wait_id(id, Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("no answer to {id}"));
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    reply
+}
+
+/// The processes started for a child: pid, and whether the previous one was
+/// still running then.
+fn launches(home: &Home, child_id: &str) -> Vec<(u32, bool)> {
+    fs::read_to_string(home.path.join(format!("{child_id}.launches")))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let mut parts = line.split(' ');
+            let pid = parts.next().unwrap().parse().unwrap();
+            (pid, parts.next() == Some("1"))
+        })
+        .collect()
+}
+
+fn input(conn: &mut Conn, child_id: &str, op: &str, source: &str) -> Value {
+    conn.request(json!({
+        "type": "agent_input",
+        "child_id": child_id,
+        "op": op,
+        "text": "go",
+        "source": source,
+    }))
+}
+
+fn looked_up(conn: &mut Conn, child_id: &str) -> Value {
+    conn.request_ok(json!({"type": "hosted_lookup", "session_id": child_id}))["hosted"].clone()
+}
+
+/// A child whose process is parked and does not exit until it is told to.
+fn parked_lingering(home: &Home, conn: &mut Conn, child_id: &str) {
+    gate(home, child_id, "linger");
+    conn.request_ok(gated_spawn(home, child_id));
+    conn.request_ok(json!({"type": "agent_park", "child_id": child_id}));
+}
+
+#[test]
+fn a_start_waits_for_the_previous_process_to_exit() {
+    let home = Home::new("hosted-one-wait");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000a");
+
+    send_as(&mut conn, "again", gated_spawn(&home, "ch_0000000a"));
+    // Long enough for a start that does not wait to have run.
+    std::thread::sleep(Duration::from_secs(1));
+    gate(&home, "ch_0000000a", "go-1");
+    let started = answer(&mut conn, "again");
+
+    assert_eq!(started["residency"], "warm", "{started}");
+    let launched = launches(&home, "ch_0000000a");
+    assert_eq!(launched.len(), 2, "{launched:?}");
+    assert!(!launched[1].1, "two processes of one child at once");
+}
+
+#[test]
+fn a_process_that_does_not_exit_is_ended_before_the_next() {
+    let home = Home::new("hosted-one-end");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000b");
+
+    send_as(&mut conn, "again", gated_spawn(&home, "ch_0000000b"));
+    let started = answer(&mut conn, "again");
+
+    assert_eq!(started["residency"], "warm", "{started}");
+    let launched = launches(&home, "ch_0000000b");
+    assert_eq!(launched.len(), 2, "{launched:?}");
+    assert!(!launched[1].1, "two processes of one child at once");
+    assert!(
+        !pid_running(launched[0].0),
+        "the old process is still running"
+    );
+}
+
+#[test]
+fn two_starts_of_one_child_make_one_process() {
+    let home = Home::new("hosted-one-twice");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000c");
+
+    send_as(&mut conn, "first", gated_spawn(&home, "ch_0000000c"));
+    send_as(&mut conn, "second", gated_spawn(&home, "ch_0000000c"));
+    std::thread::sleep(Duration::from_secs(1));
+    gate(&home, "ch_0000000c", "go-1");
+    answer(&mut conn, "first");
+    answer(&mut conn, "second");
+
+    // The launch is written by the fake itself, a moment after the answer of
+    // a start that found the child already starting.
+    let prompted = input(&mut conn, "ch_0000000c", "prompt", "parent");
+    assert_eq!(prompted["ok"], json!(true), "{prompted}");
+    let launched = launches(&home, "ch_0000000c");
+    assert_eq!(launched.len(), 2, "{launched:?}");
+    assert!(!launched[1].1, "two processes of one child at once");
+}
+
+#[test]
+fn what_a_replaced_process_left_does_not_reach_the_new_one() {
+    let home = Home::new("hosted-one-leftover");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    parked_lingering(&home, &mut conn, "ch_0000000d");
+
+    send_as(&mut conn, "again", gated_spawn(&home, "ch_0000000d"));
+    gate(&home, "ch_0000000d", "go-1");
+    answer(&mut conn, "again");
+    let prompted = input(&mut conn, "ch_0000000d", "prompt", "parent");
+
+    assert_eq!(prompted["ok"], json!(true), "stdin closed: {prompted}");
+    let settled = poll_until(Duration::from_secs(5), || {
+        let child = looked_up(&mut conn, "ch_0000000d");
+        (child["last_text"] == "reply 2").then_some(child)
+    })
+    .expect("the new process's reply");
+    assert_eq!(settled["residency"], "warm", "{settled}");
+}
+
+#[test]
+fn a_parked_turn_with_no_replacement_still_reports() {
+    let home = Home::new("hosted-one-report");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    let id = "ch_0000000e";
+    gate(&home, id, "hold");
+    gate(&home, id, "linger");
+    conn.request_ok(gated_spawn(&home, id));
+    input(&mut conn, id, "prompt", "parent");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    gate(&home, id, "go-1");
+
+    let child = poll_until(Duration::from_secs(5), || {
+        let child = looked_up(&mut conn, id);
+        (child["last_settle"] == "completed").then_some(child)
+    })
+    .expect("the parked turn's result");
+    assert_eq!(child["last_text"], "late from 1", "{child}");
+    assert_eq!(child["residency"], "parked", "{child}");
+    assert!(
+        conn.events
+            .iter()
+            .any(|e| e.to_string().contains("late from 1")),
+        "the parent was not told"
+    );
+}
+
+#[test]
+fn a_start_that_fails_ends_its_own_process_and_no_other() {
+    let home = Home::new("hosted-one-failed");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-one");
+    conn.request_ok(gated_spawn(&home, "ch_0000000f"));
+    // Refuses the first state request, then ignores its closed stdin.
+    gate(&home, "ch_00000010", "refuse-state");
+
+    let refused = conn.request(gated_spawn(&home, "ch_00000010"));
+
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    let failed = launches(&home, "ch_00000010")[0].0;
+    assert!(
+        poll_true(Duration::from_secs(5), || !pid_running(failed)),
+        "the process of the failed start is still running"
+    );
+    let child = looked_up(&mut conn, "ch_00000010");
+    assert_eq!(child["activity"], "failed", "{child}");
+    assert_eq!(child["residency"], "none", "{child}");
+    assert!(pid_running(launches(&home, "ch_0000000f")[0].0));
+}
+
+#[test]
+fn a_parked_child_still_in_its_turn_keeps_the_daemon() {
+    let home = Home::new("hosted-one-winding");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-winding");
+    let id = "ch_00000011";
+    gate(&home, id, "hold");
+    gate(&home, id, "linger");
+    conn.request_ok(gated_spawn(&home, id));
+    input(&mut conn, id, "prompt", "parent");
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+    drop(conn);
+    let gone = poll_until(Duration::from_secs(5), || {
+        let log = fs::read_to_string(home.path.join("sessions/sess-winding/events.jsonl")).ok()?;
+        log.contains("session.disconnect").then_some(())
+    });
+    assert!(gone.is_some(), "parent disconnect was never recorded");
+    // Past the 5s idle grace on the daemon's own clock.
+    for _ in 0..3 {
+        home.settle();
+        home.advance_now(6_000);
+    }
+    home.settle();
+    let mut again = home.connect();
+    let hello = again.hello_cli();
+    assert_eq!(
+        hello["ok"],
+        json!(true),
+        "daemon exited under a turn: {hello}"
+    );
+    gate(&home, id, "go-1");
+}
+
+#[test]
+fn a_look_or_a_refused_prompt_attaches_no_user() {
+    let home = Home::new("hosted-one-look");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-look");
+    let id = "ch_00000012";
+    conn.request_ok(gated_spawn(&home, id));
+    for op in [
+        "get_entries",
+        "get_state",
+        "get_session_stats",
+        "abort",
+        "clear_queue",
+    ] {
+        let reply = input(&mut conn, id, op, "user");
+        assert_eq!(reply["driver"], "parent", "{op}: {reply}");
+        assert_eq!(looked_up(&mut conn, id)["driver"], "parent", "{op}");
+    }
+    gate(&home, id, "refuse-prompt");
+    let refused = input(&mut conn, id, "prompt", "user");
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert_eq!(looked_up(&mut conn, id)["driver"], "parent");
+
+    fs::remove_file(home.path.join(format!("{id}.refuse-prompt"))).unwrap();
+    let taken = input(&mut conn, id, "prompt", "user");
+    assert_eq!(taken["driver"], "user", "{taken}");
+    assert_eq!(looked_up(&mut conn, id)["driver"], "user");
+}
+
+/// The children `status` holds as alive.
+fn alive_children(conn: &mut Conn) -> Value {
+    conn.request_ok(json!({"type": "status", "include_sessions": false}))["warm_agents"].clone()
+}
+
+#[test]
+fn a_parked_process_that_does_not_exit_is_ended_after_30s() {
+    let home = Home::new("hosted-one-stuck");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-stuck");
+    let id = "ch_00000013";
+    parked_lingering(&home, &mut conn, id);
+    let pid = launches(&home, id)[0].0;
+    // Two ticks of the daemon's own clock: the park is seen by then.
+    home.advance("agent-retention", 250);
+    home.advance("agent-retention", 250);
+    home.advance("agent-retention", 250);
+    home.advance_now(29_000);
+    home.settle();
+    assert!(pid_running(pid), "ended before its 30 seconds");
+    assert_eq!(alive_children(&mut conn), json!([id]));
+
+    home.advance_now(1_000);
+    home.settle();
+
+    assert!(
+        poll_true(Duration::from_secs(5), || !pid_running(pid)),
+        "the parked process is still there"
+    );
+    let gone = poll_true(Duration::from_secs(5), || {
+        alive_children(&mut conn) == json!([])
+    });
+    assert!(gone, "still counted as alive");
+}
+
+/// Start `child` as the fake pi would be, for `run`, with `flags`.
+fn spawn_of_run(home: &Home, conn: &mut Conn, child: &str, run: &str, flags: &[&str]) -> Value {
+    let script = home.path.join("fake-pi.py");
+    fs::write(&script, FAKE_PI).unwrap();
+    let mut env = task_env();
+    env["FAKE_SESSION_FILE"] = json!(home.path.join(format!("{child}.jsonl")));
+    let mut argv = vec!["python3".to_string(), script.display().to_string()];
+    argv.extend(flags.iter().map(|f| f.to_string()));
+    conn.request(
+        json!({"type": "agent_spawn", "child_id": child, "run_id": run,
+        "name": "worker", "argv": argv, "cwd": "/tmp", "env": env}),
+    )
+}
+
+#[test]
+fn a_child_of_one_run_is_not_started_for_another() {
+    let home = Home::new("hosted-other-run");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-run");
+    let child = "ch_0b000001";
+    spawn_fake(&home, &mut conn, child);
+
+    for parked in [false, true] {
+        if parked {
+            conn.request_ok(json!({"type": "agent_park", "child_id": child}));
+        }
+        let refused = spawn_of_run(&home, &mut conn, child, "run_other", &[]);
+        assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    }
+    let seen = looked_up(&mut conn, child);
+    assert_eq!(seen["residency"], "parked", "{seen}");
+}
+
+/// A pi of a user's that has a file open, taking no child: not an extension.
+fn open_in_a_users_pi(home: &Home, file: &std::path::Path) -> Conn {
+    let mut pi = home.connect();
+    pi.hello(
+        json!({"type": "hello", "client_kind": "cli", "session_id": "sess-user-cli",
+        "pi_pid": std::process::id(), "session_file": file}),
+    );
+    pi
+}
+
+#[test]
+fn a_file_open_in_a_users_pi_is_not_given_a_second_writer() {
+    let home = Home::new("hosted-open-file");
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-open");
+    // Not written yet: pi names its file before it writes it.
+    let named = home.path.join("named.jsonl");
+    let child = "ch_0b000002";
+    let _named = open_in_a_users_pi(&home, &named);
+    let resume = ["--mode", "rpc", "--session", named.to_str().unwrap()];
+    let refused = spawn_of_run(&home, &mut conn, child, "r", &resume);
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+    assert_eq!(looked_up(&mut conn, child), Value::Null);
+
+    // The archived file of the child, which pi opens by its id.
+    let child = "ch_0b000003";
+    let archive = home.path.join("agents/sessions");
+    fs::create_dir_all(&archive).unwrap();
+    let archived = archive.join(format!("2026-01-01_{child}.jsonl"));
+    fs::write(&archived, "the conversation").unwrap();
+    let _archived = open_in_a_users_pi(&home, &archived);
+    let by_id = ["--mode", "rpc", "--session-id", child];
+    let refused = spawn_of_run(&home, &mut conn, child, "r", &by_id);
+    assert_eq!(refused["error"]["code"], "E_FORBIDDEN", "{refused}");
+}
+
+// --- what a request assumes of the child's conversation ---
+
+/// A fake pi that keeps its conversation as pi does and logs what it is given:
+/// its arguments per launch to `<id>.argv`, every prompt to `<id>.got`.
+///
+/// The prompt `refuse` is refused, `accept` taken with no turn, and `hold` is
+/// answered once `<id>.go` exists. With `<id>.linger` it does not exit on its
+/// closed stdin until `<id>.go` exists.
+const TALKING_PI: &str = r#"
+import json, sys, os, glob, time
+args = sys.argv[1:]
+gates = os.environ["GATE_DIR"]
+child = os.environ["PI_FAMULUS_CHILD_ID"]
+def path(name):
+    return os.path.join(gates, child + "." + name)
+def flag(name):
+    return args[args.index(name) + 1] if name in args else None
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def wait_go():
+    deadline = time.time() + 60
+    while not os.path.exists(path("go")) and time.time() < deadline:
+        time.sleep(0.02)
+with open(path("argv"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+session = flag("--session")
+if session is None:
+    where = flag("--session-dir") or os.path.join(gates, "own")
+    os.makedirs(where, exist_ok=True)
+    found = glob.glob(os.path.join(where, "*_" + child + ".jsonl"))
+    session = found[0] if found else os.path.join(where, "2026_" + child + ".jsonl")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    rid, kind, text = msg.get("id"), msg.get("type"), msg.get("message")
+    data = {}
+    if kind == "get_state":
+        data = {"sessionFile": session, "sessionId": child, "isStreaming": False}
+    elif kind == "prompt":
+        with open(path("got"), "a") as f:
+            f.write(text + "\n")
+        if text == "hold":
+            wait_go()
+    ok = text != "refuse"
+    emit({"type": "response", "id": rid, "command": kind, "success": ok, "data": data})
+    if kind == "prompt" and ok and text != "accept":
+        emit({"type": "agent_start"})
+        with open(session, "a") as f:
+            f.write(json.dumps(text) + "\n")
+        emit({"type": "agent_settled", "aborted": False})
+if os.path.exists(path("linger")):
+    wait_go()
+"#;
+
+const SAID: [Option<&str>; 3] = [Some("required"), Some("fresh"), None];
+
+/// The arguments the extension starts a new child with.
+fn new_child(id: &str) -> [&str; 4] {
+    ["--mode", "rpc", "--session-id", id]
+}
+
+fn spawn_request(
+    home: &Home,
+    child: &str,
+    flags: &[&str],
+    session_file: Option<&std::path::Path>,
+    conversation: Option<&str>,
+) -> Value {
+    let script = home.path.join("talking-pi.py");
+    fs::write(&script, TALKING_PI).unwrap();
+    let mut env = task_env();
+    env["GATE_DIR"] = json!(home.path);
+    let mut argv = vec!["python3".to_string(), script.display().to_string()];
+    argv.extend(flags.iter().map(|f| f.to_string()));
+    let mut request = json!({"type": "agent_spawn", "child_id": child, "run_id": "r",
+        "name": "worker", "argv": argv, "cwd": "/tmp", "env": env});
+    if let Some(file) = session_file {
+        request["session_file"] = json!(file);
+    }
+    if let Some(conversation) = conversation {
+        request["conversation"] = json!(conversation);
+    }
+    request
+}
+
+fn start(
+    home: &Home,
+    conn: &mut Conn,
+    child: &str,
+    flags: &[&str],
+    conversation: Option<&str>,
+) -> Value {
+    conn.request(spawn_request(home, child, flags, None, conversation))
+}
+
+/// An `agent_spawn` resuming `file` as the extension asks for it.
+fn resume(
+    home: &Home,
+    conn: &mut Conn,
+    child: &str,
+    file: &std::path::Path,
+    conversation: Option<&str>,
+) -> Value {
+    let flags = ["--mode", "rpc", "--session", file.to_str().unwrap()];
+    conn.request(spawn_request(home, child, &flags, Some(file), conversation))
+}
+
+fn input_request(child: &str, op: &str, text: &str, conversation: Option<&str>) -> Value {
+    let mut request = json!({"type": "agent_input", "child_id": child, "op": op,
+        "text": text, "source": "parent"});
+    if let Some(conversation) = conversation {
+        request["conversation"] = json!(conversation);
+    }
+    request
+}
+
+fn say(conn: &mut Conn, child: &str, text: &str, conversation: Option<&str>) -> Value {
+    conn.request(input_request(child, "prompt", text, conversation))
+}
+
+fn code(reply: &Value) -> &str {
+    reply["error"]["code"].as_str().unwrap_or("accepted")
+}
+
+fn lines(home: &Home, name: String) -> Vec<String> {
+    fs::read_to_string(home.path.join(name))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The arguments of each pi started for `child`.
+fn started(home: &Home, child: &str) -> Vec<Vec<String>> {
+    lines(home, format!("{child}.argv"))
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The prompts the pis of `child` were given.
+fn got(home: &Home, child: &str) -> Vec<String> {
+    lines(home, format!("{child}.got"))
+}
+
+fn archive_of(home: &Home) -> std::path::PathBuf {
+    home.path.join("agents/sessions")
+}
+
+/// Where a new conversation of `child` is written.
+fn archived_file(home: &Home, child: &str) -> std::path::PathBuf {
+    archive_of(home).join(format!("2026_{child}.jsonl"))
+}
+
+fn fresh_args(home: &Home, child: &str) -> Vec<String> {
+    let archive = archive_of(home).display().to_string();
+    [
+        "--mode",
+        "rpc",
+        "--session-dir",
+        &archive,
+        "--session-id",
+        child,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn resume_args(file: &std::path::Path) -> Vec<String> {
+    ["--mode", "rpc", "--session", file.to_str().unwrap()]
+        .map(String::from)
+        .to_vec()
+}
+
+/// The control record but for what the exit of a parked process stamps.
+fn record(home: &Home, child: &str) -> Value {
+    let path = home.path.join(format!("agents/{child}.json"));
+    let Ok(bytes) = fs::read(path) else {
+        return Value::Null;
+    };
+    let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+    record.as_object_mut().unwrap().remove("idle_since");
+    record
+}
+
+/// Park, and wait for the process to have gone.
+fn park(conn: &mut Conn, child: &str) {
+    conn.request_ok(json!({"type": "agent_park", "child_id": child}));
+    poll_until(Duration::from_secs(10), || {
+        let alive = alive_children(conn);
+        let alive = alive.as_array().expect("warm_agents");
+        (!alive.iter().any(|id| id == child)).then_some(())
+    })
+    .expect("the process exits");
+}
+
+/// A daemon, and a parent connected to it.
+fn talking(name: &str) -> (Home, DaemonChild, Conn) {
+    let home = Home::new(name);
+    let daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-talk");
+    (home, daemon, conn)
+}
+
+/// A parked child with a conversation, and its file.
+fn parked_with_conversation(home: &Home, conn: &mut Conn, child: &str) -> std::path::PathBuf {
+    let reply = start(home, conn, child, &new_child(child), Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    let reply = say(conn, child, "task", Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    let file = archived_file(home, child);
+    poll_until(Duration::from_secs(10), || file.exists().then_some(())).expect("written");
+    park(conn, child);
+    file
+}
+
+#[test]
+fn a_spawn_of_a_child_that_is_not_running_is_as_its_conversation_allows() {
+    let (home, _daemon, mut conn) = talking("conv-spawn-stopped");
+
+    // Nothing to go on from: nothing is started and nothing recorded.
+    let id = "ch_0c000001";
+    let reply = start(&home, &mut conn, id, &new_child(id), Some("required"));
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    assert!(started(&home, id).is_empty());
+    assert_eq!(looked_up(&mut conn, id), Value::Null);
+
+    // An empty file is no conversation: the task goes to a new one, and what
+    // was named is not passed on.
+    let id = "ch_0c000002";
+    let empty = home.path.join("empty.jsonl");
+    fs::write(&empty, "").unwrap();
+    let reply = resume(&home, &mut conn, id, &empty, Some("required"));
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    let reply = resume(&home, &mut conn, id, &empty, Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id), [fresh_args(&home, id)]);
+
+    // A file with content is opened by `required` and refused to `fresh`.
+    let id = "ch_0c000003";
+    let file = home.path.join("talk.jsonl");
+    fs::write(&file, "conversation\n").unwrap();
+    let reply = resume(&home, &mut conn, id, &file, Some("fresh"));
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+    assert!(started(&home, id).is_empty());
+    // Named by `session_file` alone, and by a command naming nothing.
+    let by_field = spawn_request(&home, id, &new_child(id), Some(&file), Some("required"));
+    let reply = conn.request(by_field);
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id), [resume_args(&file)]);
+
+    // The archive has a conversation under the child's id, named by nobody.
+    let id = "ch_0c000004";
+    fs::create_dir_all(archive_of(&home)).unwrap();
+    fs::write(archived_file(&home, id), "conversation\n").unwrap();
+    let reply = start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+    assert!(started(&home, id).is_empty());
+}
+
+#[test]
+fn a_spawn_of_a_running_child_is_answered_as_its_conversation_allows() {
+    let (home, _daemon, mut conn) = talking("conv-spawn-running");
+    let id = "ch_0c000005";
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+
+    // Its process has been given nothing.
+    let reply = start(&home, &mut conn, id, &new_child(id), Some("required"));
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    let reply = start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+
+    say(&mut conn, id, "task", Some("fresh"));
+    let reply = start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+    // No file is named, and none is needed.
+    let reply = start(&home, &mut conn, id, &["--mode", "rpc"], Some("required"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(reply["residency"], "warm", "{reply}");
+    let reply = start(&home, &mut conn, id, &new_child(id), None);
+    assert_eq!(code(&reply), "accepted", "{reply}");
+
+    let mut other = home.connect();
+    other.hello_ext("sess-other");
+    for conversation in SAID {
+        let reply = start(&home, &mut other, id, &new_child(id), conversation);
+        assert_eq!(code(&reply), "E_FORBIDDEN", "{reply}");
+    }
+    assert_eq!(started(&home, id).len(), 1);
+}
+
+#[test]
+fn an_input_reaches_a_running_child_only_if_its_conversation_is_as_assumed() {
+    let (home, _daemon, mut conn) = talking("conv-input-running");
+    let id = "ch_0c000006";
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    let before = record(&home, id);
+
+    let reply = say(&mut conn, id, "steer", Some("required"));
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    assert_eq!(record(&home, id), before);
+    assert!(got(&home, id).is_empty(), "delivered");
+
+    let reply = say(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    let reply = say(&mut conn, id, "task again", Some("fresh"));
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+    let reply = say(&mut conn, id, "more", Some("required"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    let reply = say(&mut conn, id, "old", None);
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(got(&home, id), ["task", "more", "old"]);
+}
+
+#[test]
+fn an_input_starts_a_parked_child_as_its_conversation_allows() {
+    let (home, _daemon, mut conn) = talking("conv-input-parked");
+    let id = "ch_0c000007";
+    let file = parked_with_conversation(&home, &mut conn, id);
+    let before = record(&home, id);
+
+    let reply = say(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+    assert_eq!(record(&home, id), before);
+    assert_eq!(started(&home, id).len(), 1);
+
+    let reply = say(&mut conn, id, "more", Some("required"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id)[1], resume_args(&file));
+
+    // One that never had a conversation.
+    let id = "ch_0c000008";
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    park(&mut conn, id);
+    let before = record(&home, id);
+    let reply = say(&mut conn, id, "steer", Some("required"));
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    assert_eq!(record(&home, id), before);
+    assert_eq!(started(&home, id).len(), 1);
+    let reply = say(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id)[1], fresh_args(&home, id));
+}
+
+#[test]
+fn nothing_follows_a_first_input_pi_has_not_answered() {
+    let (home, _daemon, mut conn) = talking("conv-unanswered");
+    let id = "ch_0c000009";
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    send_as(
+        &mut conn,
+        "first",
+        input_request(id, "prompt", "hold", Some("fresh")),
+    );
+    poll_until(Duration::from_secs(10), || {
+        (got(&home, id) == ["hold"]).then_some(())
+    })
+    .expect("sent");
+
+    let reply = say(&mut conn, id, "steer", Some("required"));
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    let reply = say(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+
+    gate(&home, id, "go");
+    answer(&mut conn, "first");
+    let reply = say(&mut conn, id, "more", Some("required"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(got(&home, id), ["hold", "more"]);
+}
+
+#[test]
+fn a_refused_input_leaves_the_process_as_it_was_and_an_accepted_one_does_not() {
+    let (home, _daemon, mut conn) = talking("conv-refused");
+    let id = "ch_0c00000a";
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+
+    let reply = say(&mut conn, id, "refuse", Some("fresh"));
+    assert_eq!(code(&reply), "E_BAD_REQUEST", "{reply}");
+    let reply = say(&mut conn, id, "steer", Some("required"));
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    // Taken, with no turn.
+    let reply = say(&mut conn, id, "accept", Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    let reply = say(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+    let reply = say(&mut conn, id, "more", Some("required"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+}
+
+#[test]
+fn only_what_adds_to_the_conversation_is_held_to_the_field() {
+    let (home, _daemon, mut conn) = talking("conv-ops");
+    let id = "ch_0c00000b";
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    let adds = ["prompt", "prompt_steer", "prompt_follow", "something_new"];
+    let looks = [
+        "abort",
+        "clear_queue",
+        "get_state",
+        "get_entries",
+        "get_last_assistant_text",
+        "get_session_stats",
+        "set_steering_mode",
+    ];
+    let ask = |conn: &mut Conn, op: &str, conversation: &str| {
+        conn.request(input_request(id, op, "x", Some(conversation)))
+    };
+
+    for op in adds {
+        let reply = ask(&mut conn, op, "required");
+        assert_eq!(code(&reply), "E_NO_SESSION", "{op}: {reply}");
+    }
+    for op in looks {
+        for conversation in ["required", "fresh"] {
+            let reply = ask(&mut conn, op, conversation);
+            assert_eq!(code(&reply), "accepted", "{op} {conversation}: {reply}");
+        }
+    }
+    say(&mut conn, id, "task", Some("fresh"));
+    for op in adds {
+        let reply = ask(&mut conn, op, "fresh");
+        assert_eq!(code(&reply), "E_SESSION_EXISTS", "{op}: {reply}");
+    }
+}
+
+#[test]
+fn what_cannot_be_looked_at_proves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, _daemon, mut conn) = talking("conv-unknown-file");
+    let id = "ch_0c00000c";
+    let file = parked_with_conversation(&home, &mut conn, id);
+    let refused = |conn: &mut Conn| {
+        let before = record(&home, id);
+        for (conversation, wanted) in [("required", "E_NO_SESSION"), ("fresh", "E_SESSION_EXISTS")]
+        {
+            let reply = resume(&home, conn, id, &file, Some(conversation));
+            assert_eq!(code(&reply), wanted, "{reply}");
+            assert!(reply.to_string().contains("cannot tell"), "{reply}");
+            let reply = say(conn, id, "task", Some(conversation));
+            assert_eq!(code(&reply), wanted, "{reply}");
+        }
+        assert_eq!(record(&home, id), before);
+        assert_eq!(started(&home, id).len(), 1);
+    };
+
+    // Not a regular file.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    refused(&mut conn);
+
+    // SAFETY: reads the caller's id.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    // Not to be looked at: the same names, in a directory that is closed.
+    fs::remove_dir(&file).unwrap();
+    let closed = home.path.join("closed");
+    fs::create_dir(&closed).unwrap();
+    std::os::unix::fs::symlink(closed.join("a.jsonl"), &file).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o0)).unwrap();
+    refused(&mut conn);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_file_open_in_a_users_pi_is_refused_before_anything_changes() {
+    let (home, _daemon, mut conn) = talking("conv-open");
+    // A parked child that never replied: its recorded file holds nothing and
+    // would be dropped by a fresh start.
+    let id = "ch_0c00000d";
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    park(&mut conn, id);
+    let file = archived_file(&home, id);
+    let _users = open_in_a_users_pi(&home, &file);
+    let before = record(&home, id);
+    assert_eq!(before["session_file"], json!(file));
+
+    for conversation in SAID {
+        let reply = resume(&home, &mut conn, id, &file, conversation);
+        assert_eq!(code(&reply), "E_FORBIDDEN", "{reply}");
+        let reply = start(&home, &mut conn, id, &new_child(id), conversation);
+        assert_eq!(code(&reply), "E_FORBIDDEN", "{reply}");
+        let reply = say(&mut conn, id, "task", conversation);
+        assert_eq!(code(&reply), "E_FORBIDDEN", "{reply}");
+    }
+    // Named by `session_file` alone.
+    let other = home.path.join("other.jsonl");
+    let _also = open_in_a_users_pi(&home, &other);
+    let new = "ch_0c00000e";
+    let request = spawn_request(&home, new, &new_child(new), Some(&other), Some("fresh"));
+    let reply = conn.request(request);
+    assert_eq!(code(&reply), "E_FORBIDDEN", "{reply}");
+
+    assert_eq!(record(&home, id), before);
+    assert_eq!(started(&home, id).len(), 1);
+    assert!(started(&home, new).is_empty());
+}
+
+#[test]
+fn two_different_conversations_are_not_chosen_between() {
+    let (home, _daemon, mut conn) = talking("conv-two");
+    let one = home.path.join("one.jsonl");
+    let two = home.path.join("two.jsonl");
+    fs::write(&one, "one\n").unwrap();
+    fs::write(&two, "two\n").unwrap();
+
+    // `session_file` against `--session`.
+    let id = "ch_0c00000f";
+    let flags = ["--mode", "rpc", "--session", two.to_str().unwrap()];
+    for conversation in ["required", "fresh"] {
+        let request = spawn_request(&home, id, &flags, Some(&one), Some(conversation));
+        let reply = conn.request(request);
+        assert_eq!(code(&reply), "E_BAD_REQUEST", "{reply}");
+    }
+    assert!(started(&home, id).is_empty());
+
+    // The record against the request.
+    let id = "ch_0c000010";
+    let recorded = parked_with_conversation(&home, &mut conn, id);
+    let before = record(&home, id);
+    let reply = resume(&home, &mut conn, id, &one, Some("required"));
+    assert_eq!(code(&reply), "E_BAD_REQUEST", "{reply}");
+    assert_eq!(record(&home, id), before);
+    assert_eq!(started(&home, id).len(), 1);
+
+    // A name that holds nothing is no second conversation.
+    let nowhere = home.path.join("nowhere.jsonl");
+    let reply = resume(&home, &mut conn, id, &nowhere, Some("required"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id)[1], resume_args(&recorded));
+
+    // Where a file was and where migration put it are one conversation.
+    park(&mut conn, id);
+    let was = home.path.join(recorded.file_name().unwrap());
+    let reply = resume(&home, &mut conn, id, &was, Some("required"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id)[2], resume_args(&recorded));
+}
+
+/// What is chosen is chosen again after the wait for the previous process.
+#[test]
+fn a_conversation_found_after_the_wait_refuses_a_fresh_start() {
+    let (home, _daemon, mut conn) = talking("conv-wait");
+    let id = "ch_0c000011";
+    gate(&home, id, "linger");
+    start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    conn.request_ok(json!({"type": "agent_park", "child_id": id}));
+
+    send_as(
+        &mut conn,
+        "again",
+        spawn_request(&home, id, &new_child(id), None, Some("fresh")),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    fs::create_dir_all(archive_of(&home)).unwrap();
+    fs::write(archived_file(&home, id), "written while it went\n").unwrap();
+    gate(&home, id, "go");
+
+    let reply = conn
+        .wait_id("again", Duration::from_secs(20))
+        .expect("no answer");
+    assert_eq!(code(&reply), "E_SESSION_EXISTS", "{reply}");
+    assert_eq!(started(&home, id).len(), 1);
+}
+
+#[test]
+fn what_the_extension_relies_on() {
+    let (home, _daemon, mut conn) = talking("conv-extension");
+    let reply = say(&mut conn, "ch_0c0000ff", "hi", Some("required"));
+    assert_eq!(code(&reply), "E_NOT_FOUND", "{reply}");
+    assert_eq!(reply["error"]["message"], "unknown child", "{reply}");
+
+    let id = "ch_0c000012";
+    let reply = start(&home, &mut conn, id, &new_child(id), Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    let seen = looked_up(&mut conn, id);
+    assert_eq!(seen["residency"], "warm", "{seen}");
+    assert_eq!(seen["session_file"], json!(archived_file(&home, id)));
+    let reply = say(&mut conn, id, "task", Some("fresh"));
+    assert_eq!(code(&reply), "accepted", "{reply}");
+}
+
+#[test]
+fn an_unknown_conversation_value_is_refused() {
+    let (home, _daemon, mut conn) = talking("conv-value");
+    let id = "ch_0c000013";
+    for value in ["resume", "", "Fresh"] {
+        let reply = start(&home, &mut conn, id, &new_child(id), Some(value));
+        assert_eq!(code(&reply), "E_BAD_REQUEST", "{reply}");
+    }
+    assert!(started(&home, id).is_empty());
+    start(&home, &mut conn, id, &new_child(id), None);
+    for op in ["prompt", "abort"] {
+        let reply = conn.request(input_request(id, op, "x", Some("resume")));
+        assert_eq!(code(&reply), "E_BAD_REQUEST", "{reply}");
+    }
+    assert!(got(&home, id).is_empty());
+}
+
+/// A caller that states nothing is served as before the field: what it names
+/// goes to pi as sent, there or not.
+#[test]
+fn a_request_without_the_field_is_started_as_before_it() {
+    let (home, _daemon, mut conn) = talking("conv-unsaid");
+    let id = "ch_0c000014";
+    let lost = home.path.join("lost.jsonl");
+    let reply = resume(&home, &mut conn, id, &lost, None);
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id), [resume_args(&lost)]);
+    let reply = say(&mut conn, id, "task", None);
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    park(&mut conn, id);
+    fs::remove_file(&lost).unwrap();
+    let reply = say(&mut conn, id, "more", None);
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    assert_eq!(started(&home, id)[1], resume_args(&lost));
+}
+
+/// What `pi-famulus top` sends when a user types, or looks.
+fn from_top(conn: &mut Conn, child: &str, op: &str) -> Value {
+    let request = pi_famulus::top::live::input_request(String::new(), child, op, "typed");
+    conn.request(serde_json::to_value(request).unwrap())
+}
+
+#[test]
+fn typing_in_top_into_a_child_whose_conversation_is_lost_starts_no_empty_one() {
+    let (home, _daemon, mut conn) = talking("conv-top");
+    let id = "ch_0c000015";
+    let file = parked_with_conversation(&home, &mut conn, id);
+    fs::remove_file(file).unwrap();
+    let mut top = home.connect();
+    top.hello_cli();
+
+    let reply = from_top(&mut top, id, "prompt");
+    assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    assert_eq!(started(&home, id).len(), 1);
+
+    // As the view opens: its reads start the child, stating nothing, and what
+    // is typed then still has no conversation to reach.
+    let reply = from_top(&mut top, id, "get_state");
+    assert_eq!(code(&reply), "accepted", "{reply}");
+    for op in ["prompt", "prompt_steer", "prompt_follow"] {
+        let reply = from_top(&mut top, id, op);
+        assert_eq!(code(&reply), "E_NO_SESSION", "{reply}");
+    }
+    assert_eq!(got(&home, id), ["task"]);
+}

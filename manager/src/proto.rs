@@ -34,6 +34,10 @@ pub const E_BAD_REQUEST: &str = "E_BAD_REQUEST";
 pub const E_VERSION: &str = "E_VERSION";
 pub const E_SESSION_REQUIRED: &str = "E_SESSION_REQUIRED";
 pub const E_FORBIDDEN: &str = "E_FORBIDDEN";
+/// The child has no conversation for text that goes on from one.
+pub const E_NO_SESSION: &str = "E_NO_SESSION";
+/// The child has, or may have, a conversation, for text that assumes none.
+pub const E_SESSION_EXISTS: &str = "E_SESSION_EXISTS";
 pub const E_INTERNAL: &str = "E_INTERNAL";
 /// `E_INTERNAL` message for requests (hello included) during graceful
 /// shutdown. Clients wait for that manager to exit, then spawn a successor.
@@ -477,6 +481,14 @@ pub enum RequestKind {
         cwd: String,
         #[serde(default)]
         env: HashMap<String, String>,
+        /// The conversation file the caller means, which it also names as
+        /// `--session` in `argv`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_file: Option<String>,
+        /// `required` | `fresh`: what the text to come assumes of the child's
+        /// conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
     },
     /// Write one RPC command to a hosted subagent. Respawns a parked one.
     AgentInput {
@@ -490,6 +502,10 @@ pub enum RequestKind {
         source: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<String>,
+        /// `required` | `fresh`: what `text` assumes of the child's
+        /// conversation. Only an op that adds to it is held to this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<String>,
     },
     AgentWatch {
         child_id: String,

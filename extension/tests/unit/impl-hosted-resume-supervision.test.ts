@@ -65,8 +65,8 @@ function wrapInput(
   hook: (op: string, childId: string) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void,
 ): void {
   const input = ext.manager.agentInput.bind(ext.manager);
-  ext.manager.agentInput = async (child, op, text, source) => {
-    const response = await input(child, op, text, source);
+  ext.manager.agentInput = async (child, op, text, source, conversation) => {
+    const response = await input(child, op, text, source, conversation);
     const patch = await hook(op, child);
     return patch ? { ...response, ...patch } : response;
   };
@@ -264,8 +264,8 @@ describe("resuming a parked hosted child keeps the new turn supervised", () => {
     try {
       // Fast completion: every lifecycle record can precede the RPC response.
       const input = ext.manager.agentInput.bind(ext.manager);
-      ext.manager.agentInput = async (child, op, text, source) => {
-        const response = await input(child, op, text, source);
+      ext.manager.agentInput = async (child, op, text, source, conversation) => {
+        const response = await input(child, op, text, source, conversation);
         if (op === "prompt") {
           ext.manager.finish(child, { content: [{ type: "text", text: "finished before ack" }], stopReason: "stop" });
         }
@@ -384,12 +384,12 @@ describe("resuming a parked hosted child keeps the new turn supervised", () => {
       const childId = await interruptedChild(ext);
       const before = wakeDetails(ext.pi.sent, "subagent-done").length;
       const input = ext.manager.agentInput.bind(ext.manager);
-      ext.manager.agentInput = async (child, op, text, source) => {
+      ext.manager.agentInput = async (child, op, text, source, conversation) => {
         if (op === "prompt") {
-          await input(child, op, text, source);
+          await input(child, op, text, source, conversation);
           throw new Error("hosted pi did not answer");
         }
-        return input(child, op, text, source);
+        return input(child, op, text, source, conversation);
       };
       await resume(ext, childId);
       await until(() => doneChildren(ext, before).length === 1, "the rejected resumed turn");

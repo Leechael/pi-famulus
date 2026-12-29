@@ -101,8 +101,8 @@ export async function openAttachView(ctx: ExtensionContext, client: ManagerClien
   await client.agentWatch(childId).catch((err: unknown) => {
     throw new Error(err instanceof Error ? err.message : String(err));
   });
-  const seeded = await client.agentInput(childId, "get_entries", "", "parent").catch(() => null);
-  const state = await client.agentInput(childId, "get_state", "", "parent").catch(() => null);
+  const seeded = await client.agentInput(childId, "get_entries", "", "parent", "required").catch(() => null);
+  const state = await client.agentInput(childId, "get_state", "", "parent", "required").catch(() => null);
   const lines: string[] = [`attached to ${childId}`, ""];
   lines.push(...linesFromEntries(seeded?.entries));
   let input = "";
@@ -164,7 +164,7 @@ export async function openAttachView(ctx: ExtensionContext, client: ManagerClien
             if (!text.trim()) return;
             lines.push(`you: ${text}`);
             const op = activity === "running" ? "prompt_steer" : "prompt";
-            void client.agentInput(childId, op, text, "user").catch((err: unknown) => {
+            void client.agentInput(childId, op, text, "user", "required").catch((err: unknown) => {
               lines.push(err instanceof Error ? err.message : String(err));
               requestRender?.();
             });

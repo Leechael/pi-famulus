@@ -28,6 +28,7 @@ import type {
   ChildStatus,
   ChildTokenUsage,
   ChildWallUsage,
+  ComposedPrompt,
   DisposableChildHandle,
 } from "./types";
 
@@ -139,6 +140,8 @@ interface InternalChild {
   model?: string;
   status: ChildStatus;
   prompt?: string;
+  /** The whole task, when this process launched the child. */
+  task?: string;
   preamble?: string;
   result?: ChildResult;
   startedAt: number;
@@ -518,6 +521,7 @@ export class SubagentRegistry implements RunRegistry {
     child.shouldStart = opts?.shouldStart;
     child.workKind = req.workKind ?? child.workKind ?? "other";
     child.prompt = req.taskPrompt ?? req.prompt;
+    child.task = child.prompt;
     child.preamble = req.agent.systemPrompt || undefined;
     child.model = req.model ?? req.agent.model;
 
@@ -634,7 +638,7 @@ export class SubagentRegistry implements RunRegistry {
    */
   async resumeChild(
     childId: string,
-    message: string,
+    message: string | ComposedPrompt,
     opts: { timeoutMs?: number } = {},
   ): Promise<{ queuedBehind: number | null }> {
     const child = this.children.get(childId);
@@ -722,6 +726,11 @@ export class SubagentRegistry implements RunRegistry {
       }
       this.onEvict?.(child.childId);
     }
+  }
+
+  /** The task as the child was launched with it; unknown for one read from disk. */
+  taskOf(childId: string): string | undefined {
+    return this.children.get(childId)?.task;
   }
 
   /** Current generation's result promise for a child (post-resume aware). */

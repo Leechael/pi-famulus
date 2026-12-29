@@ -3,6 +3,7 @@
 
 use super::claims::{self, canonical};
 use super::{session_migration, Hosted, Inner};
+use crate::proto::{ProtoError, E_FORBIDDEN};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -62,6 +63,43 @@ fn open_by_users(g: &Inner) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// The refusal of a start while a user's pi has open a file it could write:
+/// any of `names`, where it is or under the same name in the archive, or an
+/// archived file of the child, which pi opens by the child's id. Whether or not
+/// the file is there yet: one file has one writer.
+pub(super) fn refuse_if_open(
+    g: &Inner,
+    child_id: &str,
+    cwd: &str,
+    names: &[Option<&str>],
+) -> Result<(), ProtoError> {
+    let archive = archive_dir(&g.home);
+    let open = open_by_users(g);
+    let named = names.iter().flatten().flat_map(|name| {
+        let own = Path::new(cwd).join(name);
+        let moved = own.file_name().map(|base| archive.join(base));
+        [Some(own), moved].into_iter().flatten()
+    });
+    let mine = open
+        .iter()
+        .find(|file| child_id_of(file) == Some(child_id) && in_archive(&g.home, file))
+        .cloned();
+    match named
+        .map(|file| canonical(&file))
+        .find(|file| open.contains(file))
+        .or(mine)
+    {
+        Some(file) => Err(ProtoError::new(
+            E_FORBIDDEN,
+            format!(
+                "{} is open in a user's pi; ask the user or wait",
+                file.display()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn sync_claims(g: &mut Inner, prune: bool) -> Result<(), String> {
     let open = open_by_users(g);
     g.claims.sync(&open, prune)
@@ -91,7 +129,8 @@ pub(super) fn in_use(g: &mut Inner) -> Result<InUse, String> {
         used.open.insert(real(&o.file)?);
     }
     for agent in g.agents.values() {
-        for file in [&agent.session_file, &agent.pinned].into_iter().flatten() {
+        let named = agent.session_file.iter().chain(&agent.pinned);
+        for file in named.chain(&agent.awaited) {
             let file = real(&Path::new(&agent.cwd).join(file))?;
             used.referenced
                 .entry(file)
@@ -149,10 +188,32 @@ pub(super) fn with_session_dir(mut argv: Vec<String>, archive: &Path) -> Vec<Str
     argv
 }
 
+/// `argv` with pi's own flags for where the conversation is replaced by
+/// `flags`.
+pub(super) fn with_session_flags(argv: &[String], flags: &[&str]) -> Vec<String> {
+    let mut argv = argv.to_vec();
+    let mut first = None;
+    for name in ["--session", "--session-dir", "--session-id"] {
+        while let Some(at) = flag_at(&argv, name) {
+            let end = match argv[at].contains('=') {
+                true => at + 1,
+                false => (at + 2).min(argv.len()),
+            };
+            argv.drain(at..end);
+            first = Some(first.map_or(at, |f: usize| f.min(at)));
+        }
+    }
+    let at = first
+        .unwrap_or_else(|| pi_args(&argv).end)
+        .min(pi_args(&argv).end);
+    argv.splice(at..at, flags.iter().map(|f| f.to_string()));
+    argv
+}
+
 /// Whether the pi started for `child_id` belongs in the archive: its
 /// conversation is there, or it has none anywhere. `recorded` is what the
 /// control record names; `known`, that there is a record.
-// deferred: a child whose record is gone and whose file was never moved nor claimed (a link, a duplicate), once the migration has finished and forgotten its directory | impact: it is started on a new, empty conversation | trigger: the `conversation` contract and resume by path, where the caller names the file and states that it is required
+// deferred: a caller that states no `conversation`, for a child whose record is gone and whose file was never moved nor claimed (a link, a duplicate), once the migration has finished and forgotten its directory | impact: it is started on a new, empty conversation | trigger: reports from such callers; one that states `required` is refused instead
 pub(super) fn keeps_in_archive(
     home: &Path,
     claimed: &BTreeSet<PathBuf>,

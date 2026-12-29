@@ -1242,6 +1242,37 @@ mod tests {
         );
     }
 
+    /// Parked, its process not yet exited and read: neither its age nor a cap
+    /// takes the record.
+    #[test]
+    fn the_record_of_a_parked_child_with_a_process_stays() {
+        let fx = with_records("record-unexited", |home| {
+            for i in 0..=64u64 {
+                record(home, &format!("ch_{i:03}"), "p", HOUR + i * 1_000);
+            }
+            for i in 0..=192u64 {
+                record(
+                    home,
+                    &format!("ch_q{i:03}"),
+                    &format!("q{}", i / 60),
+                    HOUR / 2,
+                );
+            }
+        });
+        // The longest parked: first to go by the parent's cap and the global one.
+        fx.state
+            .lock()
+            .unwrap()
+            .hosted
+            .set_pid_for_test("ch_064", std::process::id());
+        run_record_gc(&fx.state, None);
+        let records = fx.records();
+        assert_eq!(records.len(), 257, "{records:?}");
+        assert!(records.contains(&"ch_064".to_string()), "taken by a cap");
+        run_record_gc(&fx.state, Some(0));
+        assert_eq!(fx.records(), ["ch_064"], "taken by age");
+    }
+
     #[test]
     fn no_record_is_removed_while_removals_are_held() {
         let fx = with_records("record-held", |home| {

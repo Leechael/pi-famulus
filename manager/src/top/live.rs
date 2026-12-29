@@ -16,7 +16,10 @@ use tokio::sync::mpsc;
 #[derive(Debug)]
 pub enum LiveCmd {
     /// `prompt`, `prompt_steer`, `prompt_follow`, or `abort` (clear the queue, then abort).
-    Send { op: String, text: String },
+    Send {
+        op: String,
+        text: String,
+    },
     Stop,
 }
 
@@ -33,7 +36,10 @@ pub enum LiveMsg {
         residency: String,
         cache: String,
     },
-    Meta { model: String, context: String },
+    Meta {
+        model: String,
+        context: String,
+    },
     /// Text pulled out of the steer / follow-up queues by Esc Esc.
     Restored(String),
     Error(String),
@@ -41,7 +47,12 @@ pub enum LiveMsg {
     Disconnected(String),
 }
 
-pub async fn run(home: PathBuf, child_id: String, tx: mpsc::UnboundedSender<LiveMsg>, mut cmds: mpsc::UnboundedReceiver<LiveCmd>) {
+pub async fn run(
+    home: PathBuf,
+    child_id: String,
+    tx: mpsc::UnboundedSender<LiveMsg>,
+    mut cmds: mpsc::UnboundedReceiver<LiveCmd>,
+) {
     if let Err(e) = session(home, &child_id, &tx, &mut cmds).await {
         let _ = tx.send(LiveMsg::Disconnected(e));
     }
@@ -53,12 +64,17 @@ async fn session(
     tx: &mpsc::UnboundedSender<LiveMsg>,
     cmds: &mut mpsc::UnboundedReceiver<LiveCmd>,
 ) -> Result<(), String> {
-    let mut conn = tokio::time::timeout(Duration::from_secs(5), client::connect_existing(&home, &HelloMode::Cli))
-        .await
-        .map_err(|_| "pi-famulus did not answer".to_string())?
-        .map_err(|_| "pi-famulus is not running".to_string())?;
+    let mut conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        client::connect_existing(&home, &HelloMode::Cli),
+    )
+    .await
+    .map_err(|_| "pi-famulus did not answer".to_string())?
+    .map_err(|_| "pi-famulus is not running".to_string())?;
     let _: serde_json::Value = conn
-        .roundtrip(RequestKind::AgentWatch { child_id: child_id.to_string() })
+        .roundtrip(RequestKind::AgentWatch {
+            child_id: child_id.to_string(),
+        })
         .await?;
     let (mut rd, mut wr) = conn.into_halves();
     let (frame_tx, mut frames) = mpsc::unbounded_channel();
@@ -146,6 +162,25 @@ async fn session(
     }
 }
 
+/// The `agent_input` this view sends for a user. A prompt typed into a child
+/// goes on from the conversation the user sees there; a read or an abort
+/// assumes nothing.
+pub fn input_request(id: String, child_id: &str, op: &str, text: &str) -> Request {
+    let adds = matches!(op, "prompt" | "prompt_steer" | "prompt_follow");
+    Request {
+        v: Some(PROTO_VERSION),
+        id,
+        kind: RequestKind::AgentInput {
+            conversation: adds.then(|| "required".to_string()),
+            child_id: child_id.to_string(),
+            op: op.to_string(),
+            text: text.to_string(),
+            source: "user".into(),
+            since: None,
+        },
+    }
+}
+
 async fn send_input(
     wr: &mut tokio::io::WriteHalf<interprocess::local_socket::tokio::Stream>,
     child_id: &str,
@@ -153,25 +188,19 @@ async fn send_input(
     text: &str,
 ) -> Result<(String, String), String> {
     let id = proto::new_request_id();
-    let req = Request {
-        v: Some(PROTO_VERSION),
-        id: id.clone(),
-        kind: RequestKind::AgentInput {
-            child_id: child_id.to_string(),
-            op: op.to_string(),
-            text: text.to_string(),
-            source: "user".into(),
-            since: None,
-        },
-    };
-    write_frame(wr, &proto::encode(&req)).await.map_err(|e| format!("send: {e}"))?;
+    let req = input_request(id.clone(), child_id, op, text);
+    write_frame(wr, &proto::encode(&req))
+        .await
+        .map_err(|e| format!("send: {e}"))?;
     Ok((id, op.to_string()))
 }
 
 fn apply_response(tx: &mpsc::UnboundedSender<LiveMsg>, op: &str, value: &Value) {
     match op {
         "get_entries" => {
-            let _ = tx.send(LiveMsg::Turns(turns_from_entries(&value["data"]["entries"])));
+            let _ = tx.send(LiveMsg::Turns(turns_from_entries(
+                &value["data"]["entries"],
+            )));
         }
         "get_state" => {
             let model = value["data"]["model"].as_object().map(|m| {
@@ -182,17 +211,35 @@ fn apply_response(tx: &mpsc::UnboundedSender<LiveMsg>, op: &str, value: &Value) 
                 )
             });
             if let Some(model) = model {
-                let _ = tx.send(LiveMsg::Meta { model, context: String::new() });
+                let _ = tx.send(LiveMsg::Meta {
+                    model,
+                    context: String::new(),
+                });
             }
-            let activity = if value["data"]["isStreaming"].as_bool() == Some(true) { "running" } else { "idle" };
-            let _ = tx.send(LiveMsg::State { activity: activity.into(), residency: String::new(), cache: String::new() });
+            let activity = if value["data"]["isStreaming"].as_bool() == Some(true) {
+                "running"
+            } else {
+                "idle"
+            };
+            let _ = tx.send(LiveMsg::State {
+                activity: activity.into(),
+                residency: String::new(),
+                cache: String::new(),
+            });
         }
         "get_session_stats" => {
-            let pct = value["data"]["contextUsage"]["percent"].as_f64().or_else(|| {
-                value["data"]["contextUsage"]["percent"].as_u64().map(|n| n as f64)
-            });
+            let pct = value["data"]["contextUsage"]["percent"]
+                .as_f64()
+                .or_else(|| {
+                    value["data"]["contextUsage"]["percent"]
+                        .as_u64()
+                        .map(|n| n as f64)
+                });
             let context = pct.map(|p| format!("ctx {p:.0}%")).unwrap_or_default();
-            let _ = tx.send(LiveMsg::Meta { model: String::new(), context });
+            let _ = tx.send(LiveMsg::Meta {
+                model: String::new(),
+                context,
+            });
         }
         "clear_queue" => {
             let steering = texts(&value["data"]["steering"]);
@@ -212,12 +259,24 @@ fn apply_event(tx: &mpsc::UnboundedSender<LiveMsg>, value: &Value) {
             if let Some(ms) = value.get("cache_lifetime_ms").and_then(|v| v.as_u64()) {
                 cache = format!("{cache} · {}s lifetime", ms / 1000);
             }
-            if let Some(version) = value.get("pi_version").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(version) = value
+                .get("pi_version")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 cache = format!("{cache} · pi {version}");
             }
             let _ = tx.send(LiveMsg::State {
-                activity: value.get("activity").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                residency: value.get("residency").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                activity: value
+                    .get("activity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                residency: value
+                    .get("residency")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 cache,
             });
         }
@@ -233,10 +292,18 @@ fn apply_record(tx: &mpsc::UnboundedSender<LiveMsg>, record: &Value) {
     let kind = record.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
         "agent_start" => {
-            let _ = tx.send(LiveMsg::State { activity: "running".into(), residency: String::new(), cache: String::new() });
+            let _ = tx.send(LiveMsg::State {
+                activity: "running".into(),
+                residency: String::new(),
+                cache: String::new(),
+            });
         }
         "agent_settled" => {
-            let _ = tx.send(LiveMsg::State { activity: "idle".into(), residency: String::new(), cache: String::new() });
+            let _ = tx.send(LiveMsg::State {
+                activity: "idle".into(),
+                residency: String::new(),
+                cache: String::new(),
+            });
         }
         "message_update" => {
             let event = record.get("assistantMessageEvent");
@@ -257,8 +324,12 @@ fn apply_record(tx: &mpsc::UnboundedSender<LiveMsg>, record: &Value) {
         "message_end" => {
             if let Some(text) = message_text(&record["message"]) {
                 match record["message"]["role"].as_str() {
-                    Some("assistant") => { let _ = tx.send(LiveMsg::Assistant(text)); }
-                    Some("user") => { let _ = tx.send(LiveMsg::User(text)); }
+                    Some("assistant") => {
+                        let _ = tx.send(LiveMsg::Assistant(text));
+                    }
+                    Some("user") => {
+                        let _ = tx.send(LiveMsg::User(text));
+                    }
                     _ => {}
                 }
             }
@@ -268,12 +339,16 @@ fn apply_record(tx: &mpsc::UnboundedSender<LiveMsg>, record: &Value) {
 }
 
 pub fn turns_from_entries(entries: &Value) -> Vec<TranscriptTurn> {
-    let Some(list) = entries.as_array() else { return Vec::new() };
+    let Some(list) = entries.as_array() else {
+        return Vec::new();
+    };
     let mut turns = Vec::new();
     for entry in list {
         let message = entry.get("message").unwrap_or(entry);
         let role = message.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        let Some(text) = message_text(message) else { continue };
+        let Some(text) = message_text(message) else {
+            continue;
+        };
         if text.is_empty() {
             continue;
         }
@@ -285,11 +360,18 @@ pub fn turns_from_entries(entries: &Value) -> Vec<TranscriptTurn> {
         };
         turns.push(TranscriptTurn {
             role: turn_role.into(),
-            tool: message.get("toolName").or_else(|| message.get("name")).and_then(|v| v.as_str()).map(|s| s.to_string()),
+            tool: message
+                .get("toolName")
+                .or_else(|| message.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
             args: None,
             text,
             ts: None,
-            error: message.get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
+            error: message
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         });
     }
     turns
@@ -300,12 +382,23 @@ fn message_text(message: &Value) -> Option<String> {
         return Some(text.to_string());
     }
     let content = message.get("content")?.as_array()?;
-    let text: String = content.iter().filter_map(|c| c.get("text").and_then(|t| t.as_str())).collect();
+    let text: String = content
+        .iter()
+        .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
+        .collect();
     Some(text)
 }
 
 fn texts(value: &Value) -> Vec<String> {
-    value.as_array().map(|items| items.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default()
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -317,7 +410,9 @@ impl Drop for AbortOnDrop {
 }
 
 fn cache_label(expires_at: Option<u64>) -> String {
-    let Some(at) = expires_at else { return "cache ?".into() };
+    let Some(at) = expires_at else {
+        return "cache ?".into();
+    };
     let now = proto::now_ms();
     if at <= now {
         return "cache expired".into();
@@ -334,6 +429,23 @@ fn cache_label(expires_at: Option<u64>) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_typed_prompt_states_that_it_needs_the_conversation() {
+        let sent = |op| serde_json::to_value(input_request("i".into(), "ch_a", op, "x")).unwrap();
+        for op in ["prompt", "prompt_steer", "prompt_follow"] {
+            assert_eq!(sent(op)["conversation"], "required", "{op}");
+        }
+        for op in [
+            "abort",
+            "clear_queue",
+            "get_state",
+            "get_entries",
+            "get_session_stats",
+        ] {
+            assert_eq!(sent(op).get("conversation"), None, "{op}");
+        }
+    }
 
     #[test]
     fn entries_become_user_and_assistant_turns() {

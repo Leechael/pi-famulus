@@ -6,6 +6,7 @@
  * concrete SubagentRegistry.handle() lookup.
  */
 import type { SubagentRegistry } from "../subagent/registry";
+import type { ComposedPrompt } from "../subagent/types";
 import { FAMULUS_WAKE_CUSTOM_TYPE } from "../wake";
 
 import type { CommsHost } from "./types";
@@ -18,6 +19,10 @@ export interface RegistryHostDeps {
   } | null;
   /** The subagent tool registers this so a send-to-idle turn wakes the parent. */
   onResumeAccepted?: (childId: string) => void;
+  /** What an ended child must receive for a message; throws when it must not take a turn. */
+  composeTurn?: (childId: string, message: string) => Promise<ComposedPrompt>;
+  /** Take up a child this session has only on disk. */
+  recoverChild?: (childIdOrName: string) => Promise<void>;
 }
 
 
@@ -72,10 +77,13 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
       });
     },
 
+    recoverChild: async (childIdOrName) => deps.recoverChild?.(childIdOrName),
+
     async resumeChild(childId: string, message: string) {
       const registry = deps.getRegistry();
       if (!registry) throw new Error("subagent system is not initialized");
-      const accepted = await registry.resumeChild(childId, message);
+      const prompt = await deps.composeTurn?.(childId, message) ?? message;
+      const accepted = await registry.resumeChild(childId, prompt);
       deps.onResumeAccepted?.(childId);
       return accepted;
     },

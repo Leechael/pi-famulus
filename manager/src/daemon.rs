@@ -3,6 +3,7 @@
 //! the anti-zombie lifecycle — zero active connections for 5s -> graceful
 //! shutdown (SIGTERM all task groups -> 2s -> SIGKILL -> clean socket/pid).
 
+use crate::hosted::Conversation;
 use crate::lifecycle::{self, Claim};
 use crate::proto::*;
 use crate::registry::{self, Access, Registry, TaskEntry};
@@ -1604,9 +1605,14 @@ fn start_agent_loops(state: &Shared) {
         let state = state.clone();
         tokio::spawn(async move {
             while let Some(notice) = rx.recv().await {
-                {
+                // News of a process that has been replaced is not passed on.
+                let replaced = {
                     let mut st = state.lock().unwrap();
                     release_settled_sibling_permit(&mut st, &notice);
+                    st.hosted.replaced_since(&notice)
+                };
+                if replaced.is_none() {
+                    let st = state.lock().unwrap();
                     let mut targets = Vec::new();
                     if let Some(session) = st.sessions.get(&notice.parent_session) {
                         if let Some(conn_id) = session.conn_id {
@@ -1624,7 +1630,7 @@ fn start_agent_loops(state: &Shared) {
                             let _ = conn.tx.try_send(encode_event(&notice.event));
                         }
                     }
-                };
+                }
                 // The caps hold as soon as a child is parked or exits.
                 if matches!(
                     &notice.event,
@@ -1636,7 +1642,7 @@ fn start_agent_loops(state: &Shared) {
                     &notice.event,
                     EventKind::AgentState { activity, .. } if activity == "failed"
                 ) {
-                    stop_child_bash_of(&state, &notice.child_id);
+                    stop_child_bash_of(&state, &notice.child_id, replaced);
                 }
             }
         });
@@ -1886,32 +1892,45 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             argv,
             cwd,
             env,
-        } => match parent_session(&state, conn_id) {
-            Ok(parent) => {
-                let hosted = {
-                    let st = state.lock().unwrap();
-                    st.hosted.clone()
-                };
-                respond(
-                    &tx,
-                    &id,
-                    hosted
-                        .spawn(&parent, &child_id, &run_id, &name, argv, cwd, env)
-                        .await,
-                )
-                .await
+            session_file,
+            conversation,
+        } => {
+            let asked = parent_session(&state, conn_id)
+                .and_then(|parent| Ok((parent, Conversation::parse(conversation.as_deref())?)));
+            match asked {
+                Ok((parent, conversation)) => {
+                    let hosted = {
+                        let st = state.lock().unwrap();
+                        st.hosted.clone()
+                    };
+                    let spawned = hosted.spawn(
+                        &parent,
+                        &child_id,
+                        &run_id,
+                        &name,
+                        argv,
+                        cwd,
+                        env,
+                        session_file,
+                        conversation,
+                    );
+                    respond(&tx, &id, spawned.await).await
+                }
+                Err(e) => respond(&tx, &id, Err::<serde_json::Value, _>(e)).await,
             }
-            Err(e) => respond(&tx, &id, Err::<serde_json::Value, _>(e)).await,
-        },
+        }
         RequestKind::AgentInput {
             child_id,
             op,
             text,
             source,
             since,
-        } => match authorize_agent(&state, conn_id, &child_id, true) {
+            conversation,
+        } => match authorize_agent(&state, conn_id, &child_id, true)
+            .and_then(|()| Conversation::parse(conversation.as_deref()))
+        {
             Err(e) => respond(&tx, &id, Err::<serde_json::Value, _>(e)).await,
-            Ok(()) => {
+            Ok(conversation) => {
                 let hosted = {
                     let st = state.lock().unwrap();
                     st.hosted.clone()
@@ -1925,7 +1944,14 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
                     &tx,
                     &id,
                     hosted
-                        .rpc(&child_id, &op, &text, &source, since.as_deref())
+                        .rpc(
+                            &child_id,
+                            &op,
+                            &text,
+                            &source,
+                            since.as_deref(),
+                            conversation,
+                        )
                         .await,
                 )
                 .await
@@ -1960,10 +1986,14 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
                     st.hosted.clone(),
                 )
             };
-            match hosted
-                .comms(&child_id, &request_id, &reason, &message)
-                .await
-            {
+            let sent = if hosted.is_retired_conn(&child_id, conn_id) {
+                Err(replaced_process())
+            } else {
+                hosted
+                    .comms(&child_id, &request_id, &reason, &message)
+                    .await
+            };
+            match sent {
                 Ok(reply) => {
                     respond(
                         &tx,
@@ -2023,16 +2053,21 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             tier,
             lifetime_ms,
         } => {
-            {
+            let result = {
                 let st = state.lock().unwrap();
                 let child_id = st
                     .conns
                     .get(&conn_id)
                     .and_then(|c| c.child_id.clone())
                     .unwrap_or_default();
-                st.hosted.cache(&child_id, expires_at, tier, lifetime_ms);
-            }
-            respond(&tx, &id, Ok::<_, ProtoError>(UnitOk {})).await
+                if st.hosted.is_retired_conn(&child_id, conn_id) {
+                    Err(replaced_process())
+                } else {
+                    st.hosted.cache(&child_id, expires_at, tier, lifetime_ms);
+                    Ok(UnitOk {})
+                }
+            };
+            respond(&tx, &id, result).await
         }
         RequestKind::AgentPark { child_id } => {
             let result = authorize_agent(&state, conn_id, &child_id, false).and_then(|()| {
@@ -3675,7 +3710,9 @@ fn handle_revoke_script_lease(
 
 /// A hosted child died. Stop the foreground shells it started so they do
 /// not keep running with nobody reading their output.
-fn stop_child_bash_of(state: &Shared, child_id: &str) {
+/// With `before`, only the shells started before then: those of a process of
+/// the child that has since been replaced.
+fn stop_child_bash_of(state: &Shared, child_id: &str, before: Option<u64>) {
     let victims: Vec<(String, u32, String)> = {
         let mut st = state.lock().unwrap();
         let mut victims = Vec::new();
@@ -3683,7 +3720,8 @@ fn stop_child_bash_of(state: &Shared, child_id: &str) {
             let ours = e.record.origin.as_ref().is_some_and(|origin| {
                 origin.via == "child-bash" && origin.child_id.as_deref() == Some(child_id)
             });
-            if !ours || !e.owns_live_group() {
+            let replacements = before.is_some_and(|at| e.record.started_at >= at);
+            if !ours || replacements || !e.owns_live_group() {
                 continue;
             }
             if e.record.status == TaskStatus::Running {
@@ -3743,6 +3781,10 @@ fn handle_mark_background(
         lifecycle::log_line(&home, &format!("persist {} failed: {e}", rec.task_id));
     }
     Ok(UnitOk {})
+}
+
+fn replaced_process() -> ProtoError {
+    ProtoError::new(E_FORBIDDEN, "this process of the child has been replaced")
 }
 
 /// SIGKILL group `pgid` until nothing but (at most) its leader is left.
@@ -7591,6 +7633,244 @@ mod tests {
             "wait matching timeout_ms must return done:true instead of false background handoff"
         );
         writer.abort();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A fake pi for a hosted child: `die` fails after its turn, anything else
+    /// is answered with itself and settles.
+    #[cfg(unix)]
+    const ECHO_PI: &str = r#"
+import json, sys, os
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    rid, kind = msg.get("id"), msg.get("type")
+    data = {}
+    if kind == "get_state":
+        data = {"sessionFile": os.environ["FAKE_SESSION_FILE"], "isStreaming": False}
+    emit({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
+    if kind == "prompt":
+        if msg["message"] == "die":
+            sys.exit(3)
+        emit({"type": "agent_start"})
+        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": msg["message"]}]}})
+        emit({"type": "agent_settled", "aborted": False})
+"#;
+
+    #[cfg(unix)]
+    async fn spawn_echo(home: &std::path::Path, hosted: &crate::hosted::Hosted, id: &str) {
+        let script = home.join("echo-pi.py");
+        std::fs::write(&script, ECHO_PI).unwrap();
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.insert(
+            "FAKE_SESSION_FILE".into(),
+            home.join(format!("{id}.jsonl")).display().to_string(),
+        );
+        let argv = vec!["python3".into(), script.display().to_string()];
+        hosted
+            .spawn(
+                "sess",
+                id,
+                "r",
+                "worker",
+                argv,
+                "/tmp".into(),
+                env,
+                None,
+                Conversation::Unsaid,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn echo_home(tag: &str) -> (PathBuf, Shared) {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        (home, state)
+    }
+
+    #[cfg(unix)]
+    async fn say(hosted: &crate::hosted::Hosted, id: &str, text: &str) {
+        hosted
+            .rpc(id, "prompt", text, "parent", None, Conversation::Unsaid)
+            .await
+            .unwrap();
+    }
+
+    /// Every frame up to and including the first that says `mark`.
+    #[cfg(unix)]
+    async fn frames_up_to(rx: &mut mpsc::Receiver<OutFrame>, mark: &str) -> Vec<String> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("the mark never arrived")
+                .unwrap();
+            let text = String::from_utf8_lossy(&frame.bytes).into_owned();
+            let done = text.contains(mark);
+            frames.push(text);
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn until_true(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("never happened");
+    }
+
+    /// What the old process said is still on its way to the watchers when the
+    /// child is started again: they are told none of it. The connection the
+    /// old process opened no longer speaks for the child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_notice_still_queued_at_a_replacement_is_not_delivered() {
+        let (home, state) = echo_home("queued-notice");
+        let hosted = state.lock().unwrap().hosted.clone();
+        let id = "ch_0800000a";
+        spawn_echo(&home, &hosted, id).await;
+        hosted.set_child_conn(id, Some(7));
+        say(&hosted, id, "OLD_RESULT").await;
+        // The reader has taken the whole turn; nothing delivers it yet.
+        until_true(|| {
+            hosted
+                .lookup(Some(id), None)
+                .is_some_and(|c| c.last_settle.as_deref() == Some("completed"))
+        })
+        .await;
+        assert!(!hosted.is_retired_conn(id, 7));
+        hosted.park(id, "test").unwrap();
+        spawn_echo(&home, &hosted, id).await;
+        assert!(hosted.is_retired_conn(id, 7));
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, mut rx) = mpsc::channel(256);
+        install_test_session(&state, tx, writer);
+
+        start_agent_loops(&state);
+        say(&hosted, id, "NEW_MARK").await;
+        let frames = frames_up_to(&mut rx, "NEW_MARK").await;
+
+        assert!(
+            !frames.iter().any(|f| f.contains("OLD_RESULT")),
+            "{frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|f| f.contains("agent_settled")),
+            "an old settle was delivered: {frames:?}"
+        );
+        hosted.park(id, "test").unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A failure delivered after the child was started again stops the shells
+    /// of the failed process, not the replacement's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_late_failure_does_not_stop_the_replacements_shells() {
+        let (home, state) = echo_home("late-failure");
+        // Both shells must run whatever the host's load: a queued one has no
+        // process, and signalling group 0 would kill the test run itself.
+        std::fs::write(home.join("config.json"), r#"{"maxLoad":"off"}"#).unwrap();
+        let hosted = state.lock().unwrap().hosted.clone();
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, mut rx) = mpsc::channel(256);
+        install_test_session(&state, tx, writer);
+        let id = "ch_0800000b";
+        let shell = || {
+            let spec = StartSpec {
+                kind: TaskKind::Shell,
+                command: "sleep 60".into(),
+                cwd: Some("/tmp".into()),
+                env: std::env::vars().collect(),
+                timeout_ms: None,
+                origin: Some(crate::proto::Origin {
+                    via: "child-bash".into(),
+                    child_id: Some(id.into()),
+                    run_id: Some("r".into()),
+                }),
+                key: None,
+                label: None,
+                shell: None,
+                script_lease: None,
+            };
+            handle_start(&state, 1, spec).unwrap().task_id
+        };
+        let killed = |task: &str| state.lock().unwrap().registry.tasks[task].kill_requested;
+        spawn_echo(&home, &hosted, id).await;
+        let old_shell = shell();
+        // Fails instead of answering.
+        let _ = hosted
+            .rpc(id, "prompt", "die", "parent", None, Conversation::Unsaid)
+            .await;
+        until_true(|| {
+            hosted
+                .lookup(Some(id), None)
+                .is_some_and(|c| c.activity == "failed")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        spawn_echo(&home, &hosted, id).await;
+        let new_shell = shell();
+
+        start_agent_loops(&state);
+        say(&hosted, id, "NEW_MARK").await;
+        frames_up_to(&mut rx, "NEW_MARK").await;
+
+        assert!(!killed(&new_shell), "the replacement's shell was stopped");
+        assert!(
+            killed(&old_shell),
+            "the failed process left its shell running"
+        );
+        state
+            .lock()
+            .unwrap()
+            .registry
+            .tasks
+            .get_mut(&new_shell)
+            .unwrap()
+            .request_kill("stopped:tool");
+        let pid = state.lock().unwrap().registry.tasks[&new_shell].record.pid;
+        assert_ne!(pid, 0, "the replacement's shell has no process");
+        let _ = task::signal_group(pid, task::SIGKILL);
+        hosted.park(id, "test").unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A child whose record was reclaimed and built again does not get the
+    /// number of an earlier process of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reclaimed_child_is_not_numbered_again() {
+        let (home, state) = echo_home("numbered");
+        let hosted = state.lock().unwrap().hosted.clone();
+        let id = "ch_0800000c";
+        spawn_echo(&home, &hosted, id).await;
+        let first = hosted.process_of(id).unwrap();
+        hosted.park(id, "test").unwrap();
+        until_true(|| !hosted.reclaim_records(Some(0)).is_empty()).await;
+        spawn_echo(&home, &hosted, id).await;
+
+        assert!(hosted.process_of(id).unwrap() > first);
+        hosted.park(id, "test").unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

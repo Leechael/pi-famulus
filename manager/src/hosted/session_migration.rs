@@ -788,7 +788,7 @@ mod tests {
             set(hosted, |a| a.residency = "warm".into());
         });
         kept_when("not-exited", |_, hosted, _| {
-            set(hosted, |a| a.pid = std::process::id());
+            set(hosted, |a| a.unexited = true);
         });
     }
 
