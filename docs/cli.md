@@ -12,7 +12,7 @@ From the CLI alone you can answer: what is each session doing and where (cwd), w
 |---|---|
 | Is the daemon healthy? | `pi-famulus doctor` (non-zero exit on any failure), `pi-famulus status` |
 | What is each pi session doing, and where? | `pi-famulus sessions` (connected sessions: PID, CWD, running/tasks/agents) |
-| What is running / just finished? | `pi-famulus ls [-a] [--session P] [--cwd DIR] [--since 10m] [--json]` (what is running, newest first; `-a` adds connected sessions' finished work; KIND, CWD, STATUS, DUR, EXIT, REASON). A session that exits drops its finished rows from `ls` at once, and drops out of `sessions` too once nothing of it is still running; either way its running work stays listed until it ends, and its agent records, transcripts and events stay reachable for `goneSessionRetention` (default 24h); a finished task's own record can expire sooner under `finishedTaskRetention` |
+| What is running / just finished? | `pi-famulus ls [-a] [--session P] [--cwd DIR] [--since 10m] [--json]` (what is running, newest first; `-a` adds connected sessions' finished work; KIND, CWD, STATUS, DUR, EXIT, REASON). A session that exits drops its finished rows from `ls` at once, and drops out of `sessions` too once nothing of it is still running; either way its running work stays listed until it ends, and its agent records, transcripts and events stay reachable until its directory is deleted (`goneSessionRetention`, default 24h; `emptySessionRetention`, default 5m, for a session with no task and no agent record); a finished task's own record can expire sooner under `finishedTaskRetention`, and a finished subagent's record under `finishedAgentRetention` |
 | Why did this end? What did it print? | `pi-famulus show <id>` (shell, monitor, `ch_…` agent or `run_…`) |
 | What did this subagent do? | `pi-famulus agent <ch_id> [-f] [--full]` (live transcript) |
 | Talk to a hosted subagent | `pi-famulus attach <child-id>` opens `top` on that agent: the transcript is live, Enter sends, Alt-Enter queues a follow-up, Esc twice aborts |
@@ -42,7 +42,7 @@ If you already hit `killed` after a reinstall, fix with another atomic replace (
 
 **One-time name transition:** switching installation names is a breaking change, not an in-place upgrade. Wait for work to finish or stop it, close the sessions using the previous installation, and wait for its daemon to exit. Reinstall at the paths above and migrate **configuration only** to `~/.pi/agent/pi-famulus/config.json`, updating explicit paths and environment overrides, then reopen sessions. Do not move the runtime state/history tree: records contain absolute output/transcript paths, and moving a directory does not rewrite them. Keep previous history separately if needed.
 
-**Subsequent same-name upgrades while pi sessions run work:** just `install` the new binary. A running daemon notices within a few seconds and upgrades itself in place (see [`upgrade`](#upgrade)); `pi-famulus upgrade` does it now and reports the result. Nothing running is interrupted and no pi session needs a restart; reload or reopen pi sessions only when you also want the new extension code. A `/reload` that loads a different extension version stops the session's running work, like reopening it; a `/reload` with the same version keeps that work running and keeps the extension code already loaded. `/famulus` shows which versions a session runs. This applies to compatible builds under the same name and home, not the one-time transition above.
+**Subsequent same-name upgrades while pi sessions run work:** just `install` the new binary. A running daemon notices within a few seconds and upgrades itself in place (see [`upgrade`](#upgrade)); `pi-famulus upgrade` does it now and reports the result. No task is interrupted and no pi session needs a restart (a hosted subagent in the middle of a turn is aborted, see [`upgrade`](#upgrade)); reload or reopen pi sessions only when you also want the new extension code. A `/reload` that loads a different extension version stops the session's running work, like reopening it; a `/reload` with the same version keeps that work running and keeps the extension code already loaded. `/famulus` shows which versions a session runs. This applies to compatible builds under the same name and home, not the one-time transition above.
 
 The extension prioritizes executable config `managerPath`, executable `PI_FAMULUS_MANAGER_PATH`, the exact-version native npm package (then the same version in the user cache when no usable exact-version package is found), this home/bin path, then executable PATH. The npm CLI runs that same native package. Restart sessions when changing installation method/binary location; the daemon's in-place monitor follows its current path, not a different package's executable.
 
@@ -70,9 +70,16 @@ manager.spawn.lock     # held by a client while it spawns the daemon
 manager.log
 events.jsonl           # daemon.start / shutdown / upgrade, session.gc, capacity.changed
 config.json            # optional
-sessions/<session_id>/events.jsonl
+sessions/<session_id>/events.jsonl                     # and events.jsonl.1 once rotated
+sessions/<session_id>/owner.json       # the pi process that owns the session, written by the extension
 sessions/<session_id>/tasks/<task_id>.{json,output,stderr}
 sessions/<session_id>/agents/<child_id>.{json,jsonl}   # written by the extension
+agents/<child_id>.json                 # the daemon's control record of a hosted subagent
+agents/prompts/<child_id>.md           # its system prompt
+agents/sessions/                       # conversation files of hosted subagents
+claimed-sessions.json                  # conversation files a user's pi has opened
+session-migration.json                 # directories still to move conversation files from
+trash/                                 # directories being deleted
 ```
 
 ## Mesh identity and LAN connectivity
@@ -216,7 +223,7 @@ pi/0199bbbb-…   build      busy   minis        /Users/me/src/app
 claude/7c1e…    notes      idle   leaf.local   /Users/me/notes
 ```
 
-`pi-famulus agents [QUERY] [--machine NAME] [--harness NAME] [--cwd DIR] [--offline] [--json]` lists the agent sessions this machine can message: its own and those of the other machines. The columns are tab-separated, with no header: id, name, status, machine, working directory. The machine is the device label of the machine the session runs on. This machine's sessions show its own label, or `-` when it is not part of an active mesh. A session known only through the relay is owned by a device fingerprint: it shows that peer's label when the device is also a linked mesh peer, and otherwise the first 12 characters of the fingerprint.
+`pi-famulus agents [QUERY] [--machine NAME] [--harness NAME] [--cwd DIR] [--offline] [--json]` lists the agent sessions this machine can message: its own and those of the other machines. The columns are tab-separated, with no header: id, name, status, machine, working directory. The machine is the device label of the machine the session runs on. This machine's sessions show its own label, or `-` when it is not part of an active mesh. A session known only through the relay is owned by a device fingerprint: it shows that peer's label when the device is also a linked mesh peer, and otherwise the first 12 characters of the fingerprint. A list too large for one reply is cut, and the command says so on stderr; a name or machine given to `send` that the cut list cannot settle is left to the daemon, which has every session.
 
 `QUERY` keeps the rows whose id, name, working directory or (for a remote row) machine contains it, ignoring case. `--harness` keeps one harness, such as `pi`, `claude` or `codex`, `--cwd` the sessions at or below a directory, and `--offline` adds sessions that are not running. `--json` prints the rows as the daemon holds them, with no machine column: a remote row carries `machine_id` and `machine_name`, and a local row usually carries neither.
 
@@ -374,7 +381,7 @@ tasks:    3 running, 8 finished (shells 2/5, agents 1/3)
 agent tokens: 8200 input / 460 output (cache read 6100 / write 280)
 ```
 
-The version carries the commit the binary was built from, so two builds of 0.1.0 differ; `unknown` for a build outside a git checkout. `binary` is the daemon's file, the one an [`upgrade`](#upgrade) execs, which is not necessarily the CLI you ran. Counts include agents (running/finished shells and agents are also shown separately). `agent tokens` sums provider-reported cumulative child usage. If a retained agent record lacks a counter (as in older records), that aggregate is unavailable rather than treated as zero. `input` is exactly provider `usage.input`; `cache read` and `cache write` are separate counters (`usage.cacheRead` / `usage.cacheWrite`), not included in input. Records refresh as child messages finish, and the extension also appends absolute totals in `agent.usage` events for readers of the shared event stream. Human-readable `output tok/s` is cumulative output tokens divided by observed LLM message-in-flight milliseconds; it is omitted until an LLM interval is observed. In `--json`, `agent_tokens.output_tokens_per_second` is `null` until then; cache counters are `tokens_cache_read` and `tokens_cache_write`. `--json` prints the protocol `status` response plus `agent_counts` and `agent_tokens`. With no daemon: `pi-famulus: pi-famulus is not running` on stderr, exit 1 (also with `--json`).
+The version carries the commit the binary was built from, so two builds of 0.1.0 differ; `unknown` for a build outside a git checkout. `sessions:` counts the sessions the daemon holds in memory: every connected one, every one that still has work, and up to 512 other disconnected ones. `binary` is the daemon's file, the one an [`upgrade`](#upgrade) execs, which is not necessarily the CLI you ran. Counts include agents (running/finished shells and agents are also shown separately). `agent tokens` sums provider-reported cumulative child usage. If a retained agent record lacks a counter (as in older records), that aggregate is unavailable rather than treated as zero. `input` is exactly provider `usage.input`; `cache read` and `cache write` are separate counters (`usage.cacheRead` / `usage.cacheWrite`), not included in input. Records refresh as child messages finish, and the extension also appends absolute totals in `agent.usage` events for readers of the shared event stream. Human-readable `output tok/s` is cumulative output tokens divided by observed LLM message-in-flight milliseconds; it is omitted until an LLM interval is observed. In `--json`, `agent_tokens.output_tokens_per_second` is `null` until then; cache counters are `tokens_cache_read` and `tokens_cache_write`. `--json` prints the protocol `status` response plus `agent_counts` and `agent_tokens`. With no daemon: `pi-famulus: pi-famulus is not running` on stderr, exit 1 (also with `--json`).
 
 ### `sessions`
 
@@ -383,7 +390,7 @@ SESSION   PI_PID STATE     CWD         SINCE    LAST_SEEN RUNNING TASKS AGENTS
 0199aaaa  81234  connected ~/src/app   14:02:11 now       2       7     1
 ```
 
-Connected sessions only (a gone session is listed while it still runs something). When a pi session exits, it leaves the listings at once; its files stay on disk for `goneSessionRetention` (see below) so `agent` and `events --session` still reach it, and are then deleted. A finished task's own record and output reach `show` for only `finishedTaskRetention` (see below), which can be shorter. `SESSION` is the shortest unique prefix, at least 8 characters. `RUNNING` counts running tasks and agents; a record that says an agent is running while its session is gone is not counted (it cannot be alive).
+Connected sessions only (a gone session is listed while it still runs something). When a pi session exits, it leaves the listings at once; its files stay on disk for `goneSessionRetention`, or `emptySessionRetention` when it has no task and no agent record (see [below](#retention-of-gone-sessions)), so `agent` and `events --session` still reach it, and are then deleted. A finished task's own record and output reach `show` for only `finishedTaskRetention` (see below), which can be shorter. `SESSION` is the shortest unique prefix, at least 8 characters. `RUNNING` counts running tasks and agents; a record that says an agent is running while its session is gone is not counted (it cannot be alive).
 
 ### `ls` / `list`
 
@@ -417,7 +424,7 @@ By default only running work, anywhere (a live process is never hidden, even in 
 
 Everything about one id, any kind:
 
-- **task / monitor:** status, exit, reason, session (state, pi pid), full command, cwd, pid, start/end/duration, when it was moved to the background, who spawned it (`origin`: `bash-fg`, `bash-bg`, `child-bash` with child and run, `monitor`), output and stderr paths, wake notification emitted → delivered (from the extension's events), its `work_kind`, CPU (user/sys, average cores, peak RSS, or why it was not measured), and the last 10 output lines.
+- **task / monitor:** status, exit, reason, session (state, pi pid), command (a record keeps at most 256 KiB of it; the whole command still runs), cwd, pid, start/end/duration, when it was moved to the background, who spawned it (`origin`: `bash-fg`, `bash-bg`, `child-bash` with child and run, `monitor`), output and stderr paths, wake notification emitted → delivered (from the extension's events), its `work_kind`, CPU (user/sys, average cores, peak RSS, or why it was not measured), and the last 10 output lines.
 - **agent (`ch_…`):** name/agent/model, run, status and end reason, error, start/end/duration, tool-call count, shells it spawned (tasks whose `origin.child_id` is this agent), cumulative provider `usage.input`/`usage.output` tokens and separate cache-read/cache-write counters, observed wall split, transcript path, the task prompt, and the last 20 lines of its result. Cached tokens are not folded into input. The split attributes assistant message-in-flight intervals to LLM, `tool_execution_start`..`tool_execution_end` intervals to tools, and admission wait to queue; unmatched or residual time is `unclassified` and sets `wall_approximate`. `output tok/s` = output tokens / LLM milliseconds × 1000; it is cumulative over observed LLM intervals, not wall time.
 - **run (`run_…`):** its children as an `ls` table.
 
@@ -525,7 +532,7 @@ Renders the transcript `sessions/<sid>/agents/<ch>.jsonl` (one JSON object per m
 
 `wake.deliver` is when the extension handed the wake to pi; `wake.inject` is when it entered the model's context, and `lag_ms` how long it waited in between (a steered wake waits for the parent's current tool calls and turn). Passive wakes (`mode=passive`) have no `wake.inject`: pi appends them when they are sent.
 
-The event log, merged and time-ordered across every session (plus daemon events). Filters: `--session PREFIX`, `--id ID` (matches `id`, `child_id`, or an entry of `ids`), `--since DUR`. `--json` prints one raw event per line with a `session` field added. `-f` follows all files, including sessions that appear later. Malformed lines are skipped, with a count on stderr.
+The event log, merged and time-ordered across every session (plus daemon events). Filters: `--session PREFIX`, `--id ID` (matches `id`, `child_id`, or an entry of `ids`), `--since DUR`. `--json` prints one raw event per line with a `session` field added. `-f` follows all files, including sessions that appear later. Malformed lines are skipped, with a count on stderr. A session's `events.jsonl` rotates to `events.jsonl.1` at `logMaxBytes`; `events` and `show` read the current file only.
 
 What is logged: see design §3.3 "Event log". The manager writes `session.connect/disconnect`, `session.gc`, `task.start/background/stop/exit`, `daemon.start/shutdown/upgrade`, `capacity.changed`; the extension writes wake, monitor, agent and decision events.
 
@@ -565,9 +572,8 @@ Health checks, one line each (`ok`, `fixed`, `warn`, `FAIL`), then `ok` or `N pr
 - protocol: every connected session announced the manager's protocol
 - stale agent records: an agent says running but its session is gone
 - orphan pids: a task still running with no manager to own it
-- session retention: `goneSessionRetention` in `config.json` is a valid duration
-- task retention: `finishedTaskRetention` in `config.json` is a valid duration
-- sessions dir size (warn above 100 MiB; events.jsonl has no rotation yet)
+- the retention settings the daemon reads (`goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `subagentSessionRetention`) are valid durations in `config.json`, one line each. `finishedAgentRetention`, which the extension reads, is not checked
+- sessions dir size (warn above 100 MiB; task output has no size bound)
 
 ---
 
@@ -651,7 +657,7 @@ Runs the manager in the foreground (what auto-spawn uses); `--foreground` also l
 
 ### `upgrade`
 
-Replaces the running daemon, in place, with the binary now installed at its path: same pid, every task keeps running (and later reports its real exit code), clients reconnect by themselves within tens of milliseconds. Requests in flight during the switch are resent by the clients; a `start` is never run twice.
+Replaces the running daemon, in place, with the binary now installed at its path: same pid, every task keeps running (and later reports its real exit code), clients reconnect by themselves within tens of milliseconds. Requests in flight during the switch that are safe to repeat are resent by the clients; a `start` is never run twice, and an input to a hosted subagent (`agent_input`) is not resent and fails. Hosted subagents do not carry over: a turn in progress is aborted, and the next message continues the conversation.
 
 ```text
 upgraded in place: 0.1.0 -> 0.1.1 (pid 4321, generation 1, 3 running task(s) kept)
@@ -661,12 +667,14 @@ upgraded in place: 0.1.0 -> 0.1.1 (pid 4321, generation 1, 3 running task(s) kep
 - The new binary is checked first (`__handover-check`). A missing, broken or incompatible binary stops the upgrade before anything is touched: `upgrade not done, still running 0.1.0: …` (exit 1).
 - If the switch itself cannot finish (quiesce over 5s, exec failure), the daemon keeps running the old binary and says why.
 - If the new binary cannot restore, it exits and every task is cleaned up, as in a crash (no crash recovery); `upgrade` reports `the manager (pid N) exited during the upgrade`.
+- While requests are paused and for 30 seconds after the switch, the daemon does not exit for idleness, and its sweeps remove and move nothing, the move of old conversation files, the cleanup of the archive and the pruning of claims included. The same 30 seconds follow a switch that failed after the connections were closed. Log rotation is not held. A removal under way when the switch starts is waited for; if that takes longer than the quiesce limit, the upgrade is abandoned and the daemon keeps serving.
+- An upgrade and a shutdown exclude each other: a shutdown decided before the switch abandons the upgrade (`abandoned: the manager is shutting down`), and a `SIGTERM` or `SIGINT` during the switch stops it and shuts the daemon down.
 - With no daemon running: `pi-famulus is not running; the next client starts the installed binary` (exit 0).
 - The daemon does the same by itself when the file at its path changes and settles (checked every 2s). `status` then shows `upgrades: 2 (last: 0.1.0 -> 0.1.1, binary-changed, 3m ago)`, or `upgrades: 1 (last attempt failed 2m ago, cli: …)`; nothing while there has been no upgrade. `status --json` has `generation` and `last_upgrade` (`trigger: "cli"` or `"binary-changed"`).
 
 ### `shutdown`
 
-Asks the daemon to shut down gracefully: every running task and every leftover process group of a finished task gets SIGTERM, then SIGKILL after 2s; records end as `manager-shutdown`. Prints `manager shutting down` on stdout; with no daemon, prints `pi-famulus is not running` on stdout and exits 0. The daemon also shuts itself down ~5s after its last client disconnects.
+Asks the daemon to shut down gracefully: every running task and every leftover process group of a finished task gets SIGTERM, then SIGKILL after 2s; records end as `manager-shutdown`. Prints `manager shutting down` on stdout; with no daemon, prints `pi-famulus is not running` on stdout and exits 0. The daemon also shuts itself down ~5s after its last client disconnects and no hosted subagent is warm or, once parked, still starting or in a turn, after a bounded sweep if none has run yet (see [When the daemon sweeps](#when-the-daemon-sweeps)).
 
 The manager is the parent of every task and there is no crash recovery. Each task runs under a small runner (`pi-famulus __run`) that holds a lifeline to the daemon. If the daemon dies without shutting down (`kill -9`, a panic), every runner sees the lifeline break and takes its process group down: SIGTERM, then SIGKILL after 2s, background children included. The next daemon re-adopts nothing and signals nothing: only records still persisted as `running` are marked `orphaned` with `end_reason: manager-crash`; a command that already exited (even if its guardian runner is still cleaning up leftover children) has a terminal record that stays unchanged.
 
@@ -680,23 +688,69 @@ The manager is the parent of every task and there is no crash recovery. Each tas
 
 ## Retention of gone sessions
 
-A session is *gone* once its pi process disconnects. Gone sessions leave `ls` and `sessions` immediately. Their directory `sessions/<sid>/` (task records and output, agent records and transcripts, `events.jsonl`) is kept for `goneSessionRetention` after its last write, then the daemon deletes it and forgets its tasks. The daemon sweeps at startup and every `min(retention, 1h)` (at least every second). A session that is connected, or still owns a running task or a live process group, is never swept.
+A session is *gone* once its pi process disconnects. Gone sessions leave `ls` and `sessions` immediately. Their directory `sessions/<sid>/` (task records and output, agent records and transcripts, `events.jsonl`) is kept after its last write, then the daemon deletes it and forgets its tasks:
+
+| Directory | Kept for | At most |
+|---|---|---|
+| with a task or an agent record | `goneSessionRetention` (default `24h`) | 2,000 |
+| with neither | `emptySessionRetention` (default `5m`) | 256 |
+
+Over a count, the oldest go first. Whatever its age, a directory stays while the session is connected or still owns a running task, a live process group or a live subagent process; while the pi named in its `owner.json` may still be running; while a finished subagent of it owes its completion notice (there is no time limit, and it counts toward neither cap); and while it cannot be read, which the daemon logs.
+
+A directory is moved into `trash/` and deleted there. One written to while it is being removed is put back; if it cannot be, it stays in `trash/` under a `held-` name and the daemon logs it.
+
+<!-- deferred: returning or deleting a `held-` directory in the trash | impact: one that could not be put back, or whose daemon died between the rename and the last look, stays on disk, and what it held is not seen by its pi until moved back by hand | trigger: a report of such a directory, or of the log line naming one -->
 
 ```json
-{ "goneSessionRetention": "24h" }
+{ "goneSessionRetention": "24h", "emptySessionRetention": "5m" }
 ```
 
-in `<home>/config.json`; any duration (`30m`, `7d`, `0s` = at the next sweep). Default `24h`. An invalid value makes `doctor` fail and the daemon use the default.
+in `<home>/config.json`; any duration (`30m`, `7d`, `0s` = at the next sweep). An invalid value makes `doctor` fail and the daemon use that setting's default. The daemon reads its retention settings when it starts.
+
+### When the daemon sweeps
+
+The daemon sweeps every 60 seconds, more often when a retention is shorter than that (at most once a second); the first sweep comes within 10 seconds of a start. At start it empties the trash and applies the task and control-record rules at once; session directories and conversation files wait for the first sweep, so that running pi sessions have reconnected. A daemon about to exit for idleness before any sweep has completed runs a bounded one first: at most 256 session directories, 64 conversation files to move and 256 expired conversations. If there is something to remove, it waits for the moment the first sweep is due.
+
+<!-- deferred: not counting a sweep as done when the gate closes between its session scan and its commit | impact: after a failed upgrade the daemon skips the bounded sweep before its idle exit; the periodic sweeps still run | trigger: a report of directories left after an idle exit that followed a failed upgrade -->
+
+<!-- deferred: passing over the files that are always kept before the bound is taken | impact: in a daemon that only ever idles out, 256 expired files that stay (claimed ones) keep the ones after them from being looked at | trigger: a report of expired conversations piling up where pi only runs briefly -->
+
+Nothing is removed from, or moved into, `trash/`, `agents/prompts/` or `agents/sessions/` while that directory is a link; each sweep logs it. While `trash/` is a link, no session directory is removed.
 
 ## Retention of finished tasks
 
-A connected session is never swept, so a pi session left open for days would keep every command's record and output, and the daemon loads all of them at startup. Independently of the session, a finished task's files (`<id>.json`, `.output`, `.stderr`) are deleted `finishedTaskRetention` after it ended, in every session, and the task leaves `ls` and `show`. A task whose process group still has members is kept until it empties. Agent records and transcripts and `events.jsonl` are not touched by this rule (only by the session retention above).
+A connected session is never swept, so a pi session left open for days would keep every command's record and output, and the daemon loads all of them at startup. Independently of the session, a finished task's files (`<id>.json`, `.output`, `.stderr`) are deleted `finishedTaskRetention` after it ended, in every session, and the task leaves `ls` and `show`. At most 500 finished tasks are kept per session and 2,000 in all; over either, the oldest go. A task whose process group still has members is kept until it empties. Agent records and transcripts and `events.jsonl` are not touched by this rule.
 
 ```json
 { "finishedTaskRetention": "24h" }
 ```
 
-Same duration format, default and `doctor` check as `goneSessionRetention`. The sweep runs with the session sweep, at the shorter of the two cadences.
+Same duration format, default and `doctor` check as `goneSessionRetention`.
+
+## Retention of subagent records
+
+- **Control records** (`agents/<child_id>.json`, written by the daemon) go `parkedAgentRetention` (default `24h`) after the subagent was parked or finished its last turn, and at most 64 per parent session and 256 in all are kept, the longest parked going first; the counts are applied as soon as a subagent is parked or exits. A subagent with a process, or open in a user's pi, keeps its record. The system prompt goes with it (or in a later sweep if it is under 10 minutes old). The conversation file stays, and the next message to the subagent creates the record again.
+- **Agent records and transcripts** (`sessions/<sid>/agents/`) are trimmed by the extension of the session that owns them, after it connects and every 5 minutes: finished records that ended `finishedAgentRetention` (default `24h`) ago, and those beyond the 200 newest. It keeps a record that owes a completion notice, belongs to a run still in memory or with an unfinished subagent, was written by another process that is still alive, or names a subagent the daemon lists as alive. Nothing is removed while the daemon cannot be asked or the session has been taken over. The records of a session whose pi does not return go with its directory. `finishedAgentRetention` is read at each trim, so changing it needs no restart.
+
+## Children's conversation files
+
+A hosted subagent's conversation is a pi session file, `<home>/agents/sessions/<time>_<child_id>.jsonl`. It is kept apart from your own sessions, so it does not appear in pi's session list.
+
+**Claims.** When your own pi (with the extension loaded) opens a subagent's file, the daemon records the path in `<home>/claimed-sessions.json`. That covers a file in `agents/sessions/` and any file named like a subagent's. A claimed file is never moved or deleted by the daemon; the claim survives daemon restarts and is dropped once the file is gone and no such pi has it open. If the subagent is parked, opening its file also takes it over: the subagent belongs to that pi, and the parent's inputs to it are refused, until that pi (and any that opened the file after it) disconnects. A subagent is not started while a user's pi has open a file it would write. A pi without the extension, or in one-shot mode, is not seen: there is no file lock.
+
+**Cleanup.** The daemon deletes a `.jsonl` file directly in `agents/sessions/` once it has not been written for `subagentSessionRetention` (default `60d`). There is no cap on their number or size. It keeps a file that is claimed, open on a connection, named by a control record or about to be used by a starting subagent, of a subagent the daemon still knows, or not a regular file. While the claims cannot be read or written, or an open path cannot be resolved, it deletes none.
+
+**Files from earlier versions.** Earlier versions kept these files among pi's own sessions. The daemon moves them into `agents/sessions/`, at most 1,000 per sweep, from the directories its control records name and, for pi's per-directory session folders, the folders beside them. It moves files named `<time>_ch_<8 hex digits>.jsonl` and leaves one that is a link; belongs to a subagent that is running, starting or in a user's pi; is open or claimed; belongs to a subagent whose record is held by a connected session with an older extension; has been superseded (the record names another existing file, or the archive already has one for that subagent); or was written within the last hour. Across filesystems the file is copied and then removed. A moved file's modification time is set to the time of the move, so its 60 days count from the migration, and the control record is updated. `session-migration.json` lists the directories until nothing is left to move. A one-shot pi starts no daemon, so it moves nothing.
+
+<!-- deferred: removing the hidden temporary copy (`.<name>.copy`) of a move across filesystems that an upgrade or shutdown interrupts | impact: it stays in `agents/sessions/` until that file is copied again, and for good if the source disappears first | trigger: a report of such a file -->
+
+<!-- deferred: a caller that states no `conversation`, for a child whose record is gone and whose file was never moved nor claimed (a link, a duplicate), once the migration has finished and forgotten its directory | impact: it is started on a new, empty conversation | trigger: reports from such callers; one that states `required` is refused instead -->
+
+**Linked directories.** If you make `agents/sessions/` a link, new conversations are written through it, but the daemon deletes nothing there and moves no file into it. The same holds for removals in `agents/prompts/` and `trash/`.
+
+## Storage page (`/famulus` in pi)
+
+`/famulus` has a **Storage** page that shows what each store under the home holds: session directories (with the empty ones and those with content, and within the latter their tasks and agent records), control records, prompts, the conversation archive, the trash, and the total, each with its number of entries, disk use and the ages of the oldest and newest entry. The page is read-only. It scans when opened and again on `r`; Esc stops the scan and goes back. A scan looks at no more than 200,000 entries and takes no more than 5 seconds; numbers it could not complete, because of those bounds or an unreadable directory, are marked `≥`. A store directory that is a link is read through it; no other link is followed. The number of session directories is counted outside the bounds.
 
 ## Typical workflows
 

@@ -22,11 +22,15 @@ Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to th
 | `logLevel` | `"info"` | Extension | Accepted values: `debug`, `info`, `warn`, `error`. Currently parsed but not otherwise used. |
 | `maxWarmAgents` | `4` | Daemon | Maximum number of warm hosted agents. |
 | `goneSessionRetention` | `"24h"` | Daemon | Retention for files belonging to disconnected sessions. |
+| `emptySessionRetention` | `"5m"` | Daemon | Retention for a disconnected session with no task and no agent record. |
 | `finishedTaskRetention` | `"24h"` | Daemon | Retention for finished task records and output. |
+| `parkedAgentRetention` | `"24h"` | Daemon | Retention for a parked hosted agent's control record. |
+| `subagentSessionRetention` | `"60d"` | Daemon | Retention for a hosted agent's conversation file after its last write. |
+| `finishedAgentRetention` | `"24h"` | Extension | Retention for finished subagent records and transcripts. Read at each trim; no restart is needed. |
 | `maxLoad` | `auto` (CPU count) | Daemon | Host/managed load cap for shell queueing. `0`/unset/`auto` = logical CPUs; `"off"`/`null` disables queueing. |
 | `loadPolicy` | `"hybrid"` | Daemon | Shell load scheduling policy: `"hybrid"` (managed + host with floor), `"managed"` (managed tasks only), or `"host"`. |
 
-Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`.
+Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`. An invalid value falls back to that setting's default. What each rule keeps is described in [cli.md](cli.md#retention-of-gone-sessions).
 
 ## Subagent settings
 
@@ -49,7 +53,7 @@ These keys belong in the `subagent` object unless noted otherwise.
 
 ## Messaging bridge settings
 
-These keys belong in the `messaging` object in the same `config.json`. Messaging is always on under Linux and macOS and has no setting that turns it off: the daemon starts its bridge with or without a `messaging` object and with or without a mesh identity, and the plugin registers the messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts and completion in every parent session. The keys below decide how far messages travel, not whether messaging runs: `localOnly` keeps them on this machine, and a mesh identity (`pi-famulus mesh init`, `pi-famulus mesh join`) or a `relay` section reaches other machines.
+These keys belong in the `messaging` object in the same `config.json`. Messaging is always on under Linux and macOS and has no setting that turns it off: the daemon starts its bridge with or without a `messaging` object and with or without a mesh identity, and the plugin registers the messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts and completion in every parent session, except a one-shot one (`pi -p`, JSON mode), which does not use the daemon and takes no part in messaging. The keys below decide how far messages travel, not whether messaging runs: `localOnly` keeps them on this machine, and a mesh identity (`pi-famulus mesh init`, `pi-famulus mesh join`) or a `relay` section reaches other machines.
 
 A machine with no mesh identity and no relay is local-only: its sessions message each other and no other machine. That is not an error. While a daemon is running, `pi-famulus doctor` prints `ok    messaging bridge: sessions on this machine can message each other; ...` and points at `pi-famulus mesh init` and `pi-famulus mesh join`, `/famulus` and `pi-famulus top` show `local-only`, and the pi footer shows no messaging text, which it only does for a problem. A relay or `mesh.peers` configured without a mesh identity, and a mesh identity that cannot be read, are still reported as errors.
 
@@ -125,6 +129,8 @@ See [Antigravity CLI as an MCP client](agy-mcp.md) for loopback client setup and
 Hosted enrollment is gone, and `server` / `token` / `tlsInsecure` are leftover keys (see above). Mesh identity lives under `stateDir/mesh/`. A `device.json` that an earlier version wrote into `stateDir` is no longer read or written: the daemon leaves it where it is, and it can be deleted. Set `localOnly: true` for same-machine messaging only.
 
 For the complete `mesh init` → `mesh invite` → `mesh join` → `mesh status` setup, see the [two-step LAN walkthrough](cli.md#two-step-lan-walkthrough).
+
+The settings pages of `/famulus` list every retention setting (`goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `finishedAgentRetention`, `subagentSessionRetention`), and its [Storage page](cli.md#storage-page-famulus-in-pi) shows what each store under the home holds and how much disk it uses.
 
 `/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes the mesh dialers and the relay connection instead of waiting for their backoff.
 

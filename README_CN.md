@@ -35,6 +35,8 @@ pi-famulus serve   # 启动或查看整机 Rust 守护进程
 - **子代理（Subagents）**：并行或串行（`chain`）运行 `pi --mode rpc` 工作进程，子代理内 `bash` 仅前台运行，支持卡死自动恢复与超时唤醒。
 - **TUI 命令**：`/tasks`（实时列表，`ctrl+x` 停止）、`/reply <child> <text>`、`/attach <id>`、`/famulus`、`/rename`。
 
+在 print 与 JSON 模式（`pi -p`）下，扩展不使用守护进程：`bash` 在前台运行，没有后台任务和 monitor，`subagent` 调用等到子代理全部结束才返回。
+
 ## Mesh 与 Relay
 
 pi-famulus 通过 mTLS 点对点 Mesh 跨机器连接 pi 会话，并支持可选的 Relay 转发。

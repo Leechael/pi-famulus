@@ -17,11 +17,11 @@ pi (`@earendil-works/pi-coding-agent`) deliberately leaves subagents, background
 | Decision | Conclusion |
 |---|---|
 | Orchestration expression | Tool-parameter style: parallel `tasks[]` + sequential interpolation in `chain[]` (lain style) |
-| Package positioning | An entirely new standalone package. Not compatible with pi-subagents. Cross-session messaging is part of this package and always on under Linux and macOS (it has no on/off setting) |
+| Package positioning | An entirely new standalone package. Not compatible with pi-subagents. Cross-session messaging is part of this package and always on under Linux and macOS (it has no on/off setting). A one-shot (print or JSON mode) pi process does not use the daemon (§4.0) and takes no part in it |
 | Synchronous strategy | Smart budget mode: wait synchronously by default, automatically switch to asynchronous execution when the foreground budget expires (grok style) |
-| Child-agent process model | Each subagent is a `pi --mode rpc` process owned by the daemon, with a normal pi session file. The runner seam stays in the extension (budgets, stalls, wakes). See `docs/plans/2026-10-17-rpc-hosted-subagents.md` |
+| Child-agent process model | Each subagent is a `pi --mode rpc` process owned by the daemon, with a normal pi session file kept in `<home>/agents/sessions/`, apart from the user's own sessions (in a one-shot session it runs inside pi, §4.0). The runner seam stays in the extension (budgets, stalls, wakes). See `docs/plans/2026-10-17-rpc-hosted-subagents.md` |
 | Process management | Standalone Rust binary `pi-famulus`, machine-wide singleton, conventional paths, isolation through session_id namespaces |
-| Manager lifecycle | **Lives while a pi session is connected or a hosted subagent is warm**: zero session connections and no warm child → kill remaining tasks → exit. Started under a lock when needed. Never resurrects itself; only clients have spawn authority |
+| Manager lifecycle | **Lives while a pi session is connected or a hosted subagent is at work** (warm, or parked with its process still starting or in a turn): zero session connections and no such child → kill remaining tasks → exit. Started under a lock when needed. Never resurrects itself; only clients have spawn authority |
 | Manager language | Rust (tokio + usage-rs + serde_json + interprocess + fd-lock) |
 
 ### Research sources (findings incorporated; no implementation dependency)
@@ -42,7 +42,7 @@ pi instance C (session c) ──┘                                ├─ proces
                                                             ├─ session_id namespaces
     pi extension (TS, in the parent)                        ├─ dual output writes (bounded memory + full disk log)
     ├─ bash override ────► manager client ──────────────────┤─ event push (task_started/exited/output)
-    ├─ monitor tool ────► start + watch output stream        └─ lifecycle: no sessions and no warm child → exit
+    ├─ monitor tool ────► start + watch output stream        └─ lifecycle: no sessions and no child at work → exit
     ├─ task_list/output/stop
     ├─ subagent tool ───► ChildRunner seam (hosted pi --mode rpc, via the daemon)
     ├─ comms ──► daemon relay for child messages; mailbox stays in the extension
@@ -67,7 +67,15 @@ Conventional paths (Unix; Windows uses the named pipe `\\.\pipe\pi-famulus-<fnv1
 ├── config.json           # optional user configuration
 ├── events.jsonl          # daemon-level events (start/shutdown/upgrade, session.gc, capacity.changed)
 ├── handover.json         # written only during an in-place upgrade
+├── claimed-sessions.json # conversation files a user's pi has opened
+├── session-migration.json # directories still to move conversation files from
+├── trash/                # directories being deleted
+├── agents/
+│   ├── <child_id>.json   # control record of a hosted child (daemon)
+│   ├── prompts/          # system prompts (extension writes, daemon removes)
+│   └── sessions/         # conversation files of hosted children
 └── sessions/<session_id>/
+    ├── owner.json                    # the pi that owns the session (extension, after it registers)
     ├── events.jsonl                  # the session's event log
     ├── agents/                       # agent records and transcripts
     └── tasks/
@@ -105,7 +113,7 @@ Ownership of `manager.pid` and the socket: daemon identity = the exclusive flock
 
 - Each extension connection registers `{session_id, pi_pid}` at `hello`; that connection is the session's control channel
 - Connection closes (process death necessarily causes this with Unix sockets, including kill -9) → mark that session disconnected
-- **Zero session connections and no warm hosted subagent for 5s → graceful shutdown** (a warm child keeps the daemon up after its parent disconnects; child connections do not count as sessions):
+- **Zero session connections and no hosted subagent at work for 5s → graceful shutdown** (a warm child keeps the daemon up after its parent disconnects, and so does a parked one whose process is still starting or in a turn; a parked idle child does not while its process exits; child connections do not count as sessions). No connection closes when the last child at work finishes, so the agent tick starts the countdown. Unless a sweep has completed in this daemon's lifetime, a bounded one runs first (§3.2, "Disconnected-session retention"), and whether the daemon is still idle is asked again after it:
   1. Send SIGTERM to all running tasks (process groups); include tasks whose leader exited but whose group still contains members (background children)
   2. 2s grace → send SIGKILL to **process groups** that may still have members (even with a dead leader, SIGTERM-ignoring descendants are killed)
   3. Persist task state as `killed` (`end_reason: "manager-shutdown"`)
@@ -119,16 +127,19 @@ Ownership of `manager.pid` and the socket: daemon identity = the exclusive flock
   - The lifeline write end has only one holder (`task::lifeline()`, CLOEXEC), making a later in-place exec handover a single-fd operation for that end.
 - **In-place upgrades (exec handover, transparent to running work)**: after binary replacement, the daemon `exec()`s the new binary, **keeping the same pid**; every runner remains its child (`waitpid` works normally, exit codes are real), tasks are uninterrupted, and users need not decide "is it safe to upgrade now".
   - Trigger: `pi-famulus upgrade`; or the daemon checks its own executable every 2s (dev/inode/size/mtime), automatically upgrading once a changed file stays stable for another cycle (`trigger: "binary-changed"`). Still install with `install` (new inode, macOS signature cache).
-  - Steps: ① preflight: run `<new binary> __handover-check`, which must return the same handover format version; incompatible/broken binaries stop here without changing anything (no retry until that file is replaced). ② quiesce: task output pumps pause only between reads, exit waits are suspended, fanout drains already-read content, all client connections close and writers flush; limit: 5s quiesce + 2s flush; on timeout abandon the upgrade and resume the old image. ③ Write `<home>/handover.json` (versioned: task records, kill requests/reasons, **absolute** timeout and kill-grace deadlines, guardian state, fd numbers), clear CLOEXEC on inherited fds, exec. ④ Exec failure: restore CLOEXEC on fds, continue tasks, record the result in `status.last_upgrade`, and serve normally from the old image.
+  - Steps: ① preflight: run `<new binary> __handover-check`, which must return the same handover format version; incompatible/broken binaries stop here without changing anything (no retry until that file is replaced). ② quiesce: the accept loop claims the upgrade (from here the idle rule does not shut the daemon down), no further removal or move by a sweep is allowed (each holds a pass on a gate, for one removal or one small batch, and the passes handed out are waited for within the quiesce limit), task output pumps pause only between reads, exit waits are suspended, fanout drains already-read content, all client connections close and writers flush; limit: 5s quiesce + 2s flush; on timeout, including a gate that cannot be closed in time, abandon the upgrade and resume the old image, which goes on serving. ③ Write `<home>/handover.json` (versioned: task records, kill requests/reasons, **absolute** timeout and kill-grace deadlines, guardian state, fd numbers), clear CLOEXEC on inherited fds, exec. ④ Exec failure: restore CLOEXEC on fds, continue tasks, record the result in `status.last_upgrade`, and serve normally from the old image. An upgrade that fails after closing the connections leaves the same 30 s as a completed one (below); one given up before that resumes sweeping at once.
+  - An upgrade and a shutdown exclude each other: a shutdown decided during the preflight or the switch abandons the upgrade, and a `SIGTERM` or `SIGINT` that arrives while it is performed stops the exec and shuts the daemon down.
+    <!-- deferred: a signal that arrives after the last check before the exec | impact: that one SIGTERM or SIGINT is ignored and the new image keeps running | trigger: a report of a stop ignored during an upgrade -->
+  - Hosted subagents do not survive the exec: their stdin closes, a turn in progress is aborted, and the new image loads them as parked.
   - Fds inherited across exec: listening socket (**no rebind**; new connections wait in the backlog during handover and are not refused), `manager.lock`, both lifeline ends (closing the write end would clean up all tasks), each task's stdout/stderr/status pipe read ends.
   - The new image restores with `daemon --handover <file>`; restore failure means exit, breaking the lifeline and cleaning up every task—the same semantics as a crash (no crash recovery, no rescue attempt).
-  - After restore there is a **30s handover grace** (`handover-grace`), suspending the "zero connections for 5s → shutdown" rule while clients reconnect.
-  - The measured client-visible disconnection window is 30–46 ms (under parallel test load); in-flight requests during handover **receive no response**, as connections close directly. After reconnecting + hello, clients resend: idempotent requests (wait/output/list/watch/status/stop/mark_background) directly; `start` with the same `key` (see §3.3).
+  - After restore there is a **30s handover grace** (`handover-grace`), suspending the "zero connections for 5s → shutdown" rule while clients reconnect. During it nothing is removed or moved: not by the session, task and record sweeps or the emptying of the trash, nor by the migration (its state file and temporary copies included), the archive cleanup or the pruning of claims. Log rotation is not held by the gate or by this grace.
+  - The measured client-visible disconnection window is 30–46 ms (under parallel test load); in-flight requests during handover **receive no response**, as connections close directly. After reconnecting + hello, clients resend the requests that are safe to repeat (wait/output/list/watch/status/stop/mark_background, the admission requests, `agent_spawn`/`agent_watch`/`agent_park`/`agent_peers`/`hosted_lookup`) and `start` with the same `key` (see §3.3). `agent_input` is not resent: it fails when the connection is lost, as whether it arrived is not known.
   - A session's pre-handover watches are restored automatically at re-hello, replaying its missed output range `[cursor delivered before handover, current)`, without gaps or duplicates.
   - `status` adds `generation` (in-place upgrades experienced by this pid) and `last_upgrade` (`at, ok, from_version, to_version?, error?, trigger: "cli"|"binary-changed"`).
   - `status` also has an optional `messaging` (`state: "inactive"|"localOnly"|"active"|"unavailable"`, `name`: the machine's device name in its mesh, and outside one `messaging.name` or the hostname, `connected_peers`, and `error?` when the bridge is not running; the `messaging_reconnect` request wakes the mesh dialers and the relay connection; it is refused when no bridge runs, when messaging is local-only, and when the mesh is not active and no relay is configured); `/famulus` and `pi-famulus top` show it, and older managers omit it.
 - **One-time name transition**: switching to this project name, binary name, environment namespace, and home directory is a breaking installation change, not an in-place upgrade. Wait for existing work to finish or stop it, close the sessions using the previous installation, and wait for its daemon to exit before reinstalling and reopening sessions. Migrate configuration only into `~/.pi/agent/pi-famulus/config.json`, updating explicit binary/home paths and environment overrides. Do not move runtime state or history wholesale: task and agent records contain absolute output/transcript paths, and moving their directory does not rewrite those references. Keep previous history separately if needed. Subsequent compatible upgrades under the same name and home retain the in-place handover support above.
-- **Disconnected-session retention**: sessions leave `ls` / `sessions` immediately after disconnecting, unless they still run something; `sessions/<sid>/` remains for `goneSessionRetention` after its last write (config.json, default 24h), during which `show` / `agent` / `events` still work (postmortem inspection, `pi --resume`). On expiry the daemon deletes the directory and removes its tasks from memory. Sweep at startup and every `min(retention, 1h)`; connected sessions, or sessions still owning running tasks/live process groups, are never swept. Separately, in every session, connected or not, a finished task's files (record, output, stderr) are deleted `finishedTaskRetention` (default 24h) after it ended, unless its process group still lingers
+- **Disconnected-session retention**: sessions leave `ls` / `sessions` immediately after disconnecting, unless they still run something; `sessions/<sid>/` remains after its last write for `goneSessionRetention` (config.json, default 24h), or `emptySessionRetention` (default 5m) when it has no task and no agent record, during which `show` / `agent` / `events` still work (postmortem inspection, `pi --resume`). At most 2,000 and 256 such directories are kept, the oldest going first. Kept regardless: connected sessions and those still owning running tasks, live process groups or live children; sessions whose `owner.json` names a process that may be alive; sessions owing a completion wake (no time limit); directories that cannot be read. Removal is a scan without the state lock, then a commit of at most 256 per hold of the lock that asks again (nothing connected or disconnected since, no work, no live owner, `agents/` unchanged) and renames the directory into `trash/`, emptied off the lock. Sweeps run every 60 s, more often for a shorter retention (at most once a second), the first within 10 s of a start; session directories, migration and the archive start with that first tick, while the trash, tasks and control records are also handled at startup. A daemon idling out before a sweep has completed runs a bounded one first (256 sessions, 64 moves, 256 archived files), waiting for the first tick's moment if there is something to remove. Nothing is removed from or moved into `trash/`, `agents/prompts/` or `agents/sessions/` while it is a link. Separately, in every session, connected or not, a finished task's files (record, output, stderr) are deleted `finishedTaskRetention` (default 24h) after it ended, or sooner over 500 per session or 2,000 in all, unless its process group still lingers. Control records of parked children go after `parkedAgentRetention` (default 24h) or over 64 per parent and 256 in all
 
 ### 3.3 Transport and protocol
 
@@ -152,7 +163,7 @@ Ownership of `manager.pid` and the socket: daemon identity = the exclusive flock
 - Omitting `env` from `start` → the child inherits the manager's own environment (the extension always explicitly passes the complete env)
 - `stop` response = signal sent (SIGTERM→2s→SIGKILL flow started); the state change is determined by `task_exited`; killed tasks' `task_exited` carries `exit_code:null, signal:"SIGTERM"|"SIGKILL"`
 - CLI output is human-readable tables (not a contract); successful `shutdown` exits 0
-- Protocol 6 adds hosted-subagent requests (`agent_spawn`, `agent_input`, `agent_watch` / `agent_unwatch`, `agent_peers`, `agent_park`, `agent_takeover`, `agent_comms`, `agent_comms_reply`, `agent_ui_response`, `hosted_lookup`, `agent_cache`). `hello.role` is `parent`, `cli`, or `child`; any other string is `E_BAD_REQUEST`. `agent_cache.lifetime_ms` and `hello.pi_version` are stored on the hosted agent and included in `agent_state` (and therefore in `pi-famulus top`).
+- Protocol 6 adds hosted-subagent requests (`agent_spawn`, `agent_input`, `agent_watch` / `agent_unwatch`, `agent_peers`, `agent_park`, `agent_takeover`, `agent_comms`, `agent_comms_reply`, `agent_ui_response`, `hosted_lookup`, `agent_cache`). `agent_spawn` and `agent_input` carry `conversation`, and `agent_spawn` also `session_file`, the conversation file the caller means (§4.6, "Starting and sending to a child"). `hello.role` is `parent`, `cli`, or `child`; any other string is `E_BAD_REQUEST`. `agent_cache.lifetime_ms` and `hello.pi_version` are stored on the hosted agent and included in `agent_state` (and therefore in `pi-famulus top`).
 
 #### Message definitions
 
@@ -164,9 +175,10 @@ Ownership of `manager.pid` and the socket: daemon identity = the exclusive flock
 ← {"ok":true, "version":"0.1.0", "pid":4321, "started_at":1726...}
 ```
 - `extension` must carry `session_id` + `pi_pid`; thereafter this connection receives that session's events
+- `session_file` is optional: the session file this pi has open. It is recorded for the life of the connection. A file of a hosted child (in `agents/sessions/` or named like one) opened by a user's pi is claimed in `claimed-sessions.json`, and a parked child whose file it is belongs to that pi until it disconnects (`driver: external`). A claimed file is never moved or deleted by the daemon (see [cli.md](cli.md#childrens-conversation-files), which also covers the cleanup of the archive and the move of files from earlier versions)
 - `cwd` is optional (backward compatible). The extension includes the session cwd in hello; the manager stores it in the session and returns it in status/sessions. Older clients omitting it can still handshake
 - `extension_version` (string) and `protocol` (integer) are optional: the manager stores them per session and returns them in `status.sessions`; `doctor` uses them to check that each connected session's protocol matches the manager. `protocol` is a feature level: 1 = original §3.3, 2 = observability contract (origin / mark_background / stop.reason / end_reason / events.jsonl), 3 = in-place upgrade (`upgrade`, status's `generation`/`last_upgrade`/`exe`, start key, resend after reconnect), 4 = machine-wide agent admission RPCs (`acquire_agent` / `release_agent`, now no-op grants); 5 = historical per-kind budgets (ignored). Shell load scheduling uses `maxLoad`. The extension advertises its maximum (5); its effective level is `min(client maximum, manager maximum)` from the hello response. Below level 5 it omits `work_kind` and uses immediate v4 admission; a v5 manager also honors a v4 client's no-kind/no-queue semantics. CLI `upgrade` sends no request to a manager below level 3 and directly asks for a one-time restart. Omitted = older extension
-- Duplicate hello for the same `session_id`: new connection wins; the old connection receives `{"type":"event","event":"session_rebound"}` and is closed by the server
+- Duplicate hello for the same `session_id`: new connection wins; the old connection receives `{"type":"event","event":"session_rebound"}` and is closed by the server. A client told so does not connect again, and its queued requests fail
 - `cli` carries no session; it can access cross-session read-only/management operations
 
 **start** — Start a process:
@@ -260,6 +272,7 @@ Ask the daemon to upgrade in place to the current file at its own path (quiesce 
 ```json
 → {"type":"status"}
 ← {"ok":true, "version":"0.1.0+066598ae00", "pid":4321, "uptime_ms":3600000, "protocol":5,
+   "session_counts":{"connected":1,"disconnected":0,"total":1},
    "generation":1, "exe":"/usr/local/bin/pi-famulus",
    "last_upgrade":{"at":1726...,"ok":true,"from_version":"0.1.0+abc1234500",
                     "to_version":"0.1.0+066598ae00","trigger":"cli"},
@@ -268,6 +281,8 @@ Ask the daemon to upgrade in place to the current file at its own path (quiesce 
    "task_counts":{"running":2,"terminal":5},
    "agent_capacity":{"used":2,"total":8,"by_kind":{"test":{"used":1,"total":2},"test-suite":{"used":1,"total":2},"build":{"used":0,"total":8},"lint/type":{"used":0,"total":8},"other":{"used":0,"total":8},"git":{"used":0,"total":8},"read/search":{"used":0,"total":8}}}}
 ```
+`status` takes two optional flags, both `true` when omitted: `include_sessions:false` leaves the `sessions` list empty, and `include_disconnected:false` lists only connected sessions and those with work. The list takes at most 2 MiB of the frame: connected sessions first, then those with work, then the others, the latest seen first; a list cut by that budget sets `sessions_truncated`. `session_counts` counts every session in memory, listed or not. The daemon holds at most 512 disconnected sessions without work in memory and drops the longest unseen; their files stay, and a session that reconnects is registered again. `warm_agents` lists the ids of the hosted children held as alive (warm, or with a process that has not exited). The extension asks for no session list, and `top` for no disconnected sessions.
+
 `status.load_scheduler` reports 1-minute load, virtual load, effective load, configured/effective `maxLoad`, ncpu, and running/queued/reniced shell counts. `agent_capacity` is omitted.
 `protocol` is the manager's protocol level; `connected_at` = this manager's first hello from that session (unchanged on reconnect); `last_seen` = most recent request or disconnect (current time while connected). `generation` is this pid's count of in-place upgrades, starting at 0. `last_upgrade` is the latest upgrade attempt (success or failure), omitted if none; `error` (only on failed upgrades) explains why the switch did not happen and the daemon still runs the old binary; `trigger` is `"cli"` (`pi-famulus upgrade`) or `"binary-changed"` (the daemon noticed its file was replaced). `exe` is the daemon's own binary path: an upgrade `exec()`s the current file there, which is not necessarily the requesting CLI's own path (`pi-famulus upgrade` notes when they differ).
 
@@ -289,9 +304,21 @@ Protocol 5 preserves the immediate `global_capacity` rejection when the machine 
 | event | Fields | Push condition |
 |---|---|---|
 | `task_started` | task_id, kind, command, pid, ts | Always (to owning session) |
-| `output` | task_id, chunk, next_cursor, monitor_records? | Only after watch; optional Rust-framed monitor records, see [metadata v1](../manager/MONITOR_OUTPUT.md) |
+| `output` | task_id, chunk, next_cursor, monitor_records?, monitor_records_dropped? | Only after watch; optional Rust-framed monitor records, see [metadata v1](../manager/MONITOR_OUTPUT.md) |
 | `task_exited` | task_id, exit_code, signal, duration_ms, output_path, output_size, ts, end_reason | Always (except orphan marking during crash scan, below) |
 | `session_rebound` | — | To the replaced old connection |
+
+**Oversized events.** An event that does not fit a frame is cut instead of being dropped; an `agent_rpc` or `agent_ui` payload nested more than 64 levels deep is treated the same way.
+
+| Event | How it is cut |
+|---|---|
+| `agent_rpc` | The payload is trimmed step by step until it fits; what identifies the record (type, ids, role, tool name, stop reason, error flags, usage) is kept; the record is marked `payload_truncated` with `original_bytes` |
+| `agent_ui` | Only `id` and `method` are kept, with `truncated` and `original_bytes` |
+| `output` | `monitor_records` are left out and `monitor_records_dropped` says how many; `chunk` is whole |
+| Cross-session messages | Not cut; the sender gets an error |
+| Others | Free text is cut to 64 KiB, ids, names and paths to 4 KiB |
+
+<!-- deferred: refusing ids over 4 KiB where they come in; only an event too large for a frame has them cut | impact: a decision request with such a `request_id` is named by a cut one, so the reply finds nothing and the child waits out the 10 minutes | trigger: a client that makes ids that long -->
 
 Note: `task_exited`'s "always" means while the daemon lives. When the crash scan (§3.4) marks still-running records orphaned, it **pushes no events**—the old daemon is dead, with no session to push to. Clients learn the change through `list` after reconnect (the extension's reconnect reconcile) or `wait`; do not wait for an event that will never arrive.
 
@@ -303,17 +330,19 @@ Note: `task_exited`'s "always" means while the daemon lives. When the crash scan
 - Manager writes: `session.connect {pi_pid, cwd, extension_version, protocol}`, `session.disconnect {reason: closed|rebound}`, `task.start {kind, command(≤200 characters), origin, pid}`, `task.background {after_ms}`, `task.stop {reason}`, `task.exit {exit_code, signal, end_reason, duration_ms, cpu_user_ms?, cpu_sys_ms?, max_rss_kb?}` (including orphaned and force-ended tasks at shutdown), `capacity.changed {budget:"max-agents"|"max-<work-kind>", previous, total}` when `pi-famulus config set max-agents` or a per-kind setting changes the persisted budget, `daemon.start {pid, version, protocol, orphaned, loaded}` / `daemon.shutdown {pid, killed_tasks}` (also in manager.log)
 - Extension writes: `wake.emit {kind, ids[], batch}`, `wake.deliver {kind, mode: trigger|steer|passive}` (passive = `triggerTurn:false`, no new turn: clean monitor exit within 2s of an event, leftover lines and exit from a monitor stopped by the model), `wake.inject {kind, ids[], as_of?, lag_ms?}` (the wake entered the model's context: pi's extension `message_end` for the custom message, emitted right before it is pushed into the agent's context, for steered and turn-triggering wakes; `lag_ms` = inject time − `as_of`. Passive wakes never reach extension `message_end`; they are appended when sent, which the NotifyCenter does only while the agent is idle, so their `wake.deliver mode=passive` is the proxy), `wake.dedupe {id}`, `monitor.drop {id, lines}`, `monitor.stop {id, reason}`, `agent.start {child_id, run_id, name, agent, work_kind, queue_ms, model}`, `agent.settle {child_id, status, work_kind, error?, stalls?, queue_ms?, duration_ms}`, `agent.usage {child_id, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, llm_ms, tool_ms, queue_ms, wall_other_ms, wall_approximate}` (absolute cumulative totals, refreshed on child message/tool activity; `tokens_input` is exactly provider `usage.input`; cache read/write are separate; output tok/s = output tokens / observed LLM ms × 1000), `agent.stall {child_id, attempt}` (written on **every stall detection**, including before auto-resume; does not mean failure—use `agent.settle` with error=stalled to determine failure), `agent.overrun {child_id, run_id, reminder, elapsed_ms, budget_ms, shell_task_id?, shell_elapsed_ms?, output_bytes?, growing?}` (soft deadline passed, child keeps running; one per reminder, see §4.6 child lifecycle), `agent.timeout {child_id}` (only the opt-in hard ceiling `hardTimeoutMs`; the child was aborted), `decision.request/reply/timeout {child_id}`
 - Readers (CLI `events`/`show`/`sessions`) skip unparseable lines or lines missing `ts`/`type`
-- Retention: stored with the session directory; no rotation in v1 (deferred | rotation | impact | disk growth for very long sessions | trigger | doctor reports sessions directory > 100MB)
+- Retention: stored with the session directory. A session's log rotates to `events.jsonl.1` when a line the manager writes finds it at `logMaxBytes`, one old file being kept; the CLI reads the current file only. The daemon-level log rotates with `manager.log`
+  <!-- deferred: checking a session log for rotation when the extension appends to it; it is checked only when the daemon writes a line | impact: in a session where only the extension writes, the file is over `logMaxBytes` until the daemon next writes to it | trigger: a report of an oversized session log -->
 
 #### Agent records (extension-owned, `<home>/sessions/<sid>/agents/`)
 
 - `<ch>.json`: `{child_id, run_id, session_id, name, agent, work_kind, queue_ms?, model?, status, started_at, ended_at?, error?, attempts?(total generation count, written only if >1), end_reason?(completed|failed|model-error|stalled|timeout|interrupted|disposed), prompt_head(task prompt only, no agent preamble, ≤2000), result_tail(≤2000), tool_calls, tokens_input?, tokens_output?, tokens_cache_read?, tokens_cache_write?, llm_ms?, tool_ms?, wall_other_ms?, wall_approximate?, transcript}`. Token totals count provider-reported assistant message_end usage (`input` stays as reported; cache read/write remain separate); `llm_ms` sums assistant message_start..message_end intervals, `tool_ms` sums tool_execution_start..tool_execution_end, and `queue_ms` sums admission waits. Time outside observed boundaries is retained as `wall_other_ms` and marked approximate, never guessed into LLM/tool.
+- A record also carries `writer_pid` (the process that last wrote it) and `had_conversation` (the child has answered at least once; never cleared), and `wake_due` while a completion notice is owed. The extension of the owning session trims finished records and their transcripts after its first registration and every 5 minutes: those past `finishedAgentRetention` (default 24h) or beyond the 200 newest, keeping any that owes a notice, belongs to a run in memory or with an unfinished child, was written by another live process, or is in the daemon's `warm_agents`; nothing is removed when the daemon cannot be asked or another connection has taken the session over
 - `<ch>.jsonl` transcript: one message per line `{role, text, tool?, args?, isError?, ts}`, appended live
 - The CLI only reads these files (`ls`/`show`/`agent`/`log`); if a record says running but its owning session is disconnected, the CLI treats it as `interrupted` and `doctor` reports a stale record
 
 #### Error codes
 
-`E_NOT_FOUND` / `E_BAD_REQUEST` / `E_VERSION` / `E_SESSION_REQUIRED` / `E_FORBIDDEN` (CLI exceeds its authority) / `E_INTERNAL`
+`E_NOT_FOUND` / `E_BAD_REQUEST` / `E_VERSION` / `E_SESSION_REQUIRED` / `E_FORBIDDEN` (the caller exceeds its authority, or the child is in another's hands) / `E_NO_SESSION` (the child has no conversation for text that goes on from one) / `E_SESSION_EXISTS` (the child has, or may have, a conversation, for text that assumes none) / `E_INTERNAL`
 
 ### 3.4 Task model and state machine
 
@@ -324,6 +353,7 @@ running ──exit 0──► completed
        ──manager crash (marked at next startup)──► orphaned
 ```
 
+- A record keeps at most 256 KiB of `command`, ending in `…` when cut; the whole command still runs. A record saved whole by an earlier version is cut when loaded
 - TaskRecord (on disk `<task_id>.json`): `{task_id, session_id, kind, command, cwd, pid, status, exit_code, signal, started_at, ended_at, output_path, output_size, origin?, backgrounded_at?, end_reason?, cpu_user_ms?, cpu_sys_ms?, max_rss_kb?}` (`origin`…`end_reason` added by the observability contract, the last three by CPU accounting; all optional, older records still load). The CPU fields are set at exit from the runner's report and absent when there was none: the runner was SIGKILLed with its group (`timeout_ms`, a stop that outlived its grace), the record predates them, or an older runner (still running after an in-place upgrade) wrote a valid status line with no usage tail. They cover the command's wait chain only; a process that escaped it (`setsid`, an unwaited `&`, a worker orphaned when its parent died first) is not counted. On macOS, a process that reaps children and then `exec`s loses their times, so reported usage may omit descendants that were waited for. `max_rss_kb` is the peak of the single largest process, not a sum. Live daemon responses may additionally carry `live_cpu_user_ms`, `live_cpu_sys_ms`, `live_cpu_percent`, `live_cpu_sampled_at`, and `live_cpu_stale` while a task runs. The totals and percent are refreshed about every 5 s from currently visible Linux process-group members, are best-effort, and are never persisted. `live_cpu_sampled_at` is the epoch-millisecond timestamp of the last successful sample; `live_cpu_stale` is true when the latest sampling attempt failed (the last successful timestamp and cumulative totals are retained, but the live rate is unavailable). The percent is CPU time gained in the last sample interval divided by elapsed monotonic wall time (100% = one core). These optional response-only fields did not change `protocol`; every reader ignores unknown fields.
 - Output: in-memory ring buffer (64KB) + full append-only disk log; `output_size` increases monotonically
 - **Startup after a crash (no crash recovery)**: read the state directory. Still-running records belong to a daemon that died without shutdown; its runners have already seen the lifeline break and cleaned up their process groups (§3.2), leaving nothing to adopt: mark records `orphaned` (`end_reason:"manager-crash"`, `ended_at` set to startup time), persist them, and recover `output_size` from file length. **Send no signal to pid/pgid from old records** (pids may have been reused).
@@ -367,7 +397,7 @@ manager/
     ├── registry.rs   # task registry + session namespaces + disk persistence
     ├── lifecycle.rs  # spawn lock, pid claim, startup scan after crash (mark orphaned)
     ├── capacity.rs   # machine-wide agent-slot budget and per-kind limits
-    ├── gc.rs         # retention of gone sessions and finished tasks
+    ├── gc.rs         # retention rules: what expires, the session and archive scans (daemon/retention.rs runs the sweeps)
     ├── clock.rs      # the daemon's time source for its own timers
     ├── workkind.rs   # shell-command work-kind classifier
     ├── stats.rs      # `stats`: shell time and CPU by agent / work kind
@@ -385,6 +415,7 @@ Dependencies: tokio (full), usage-rs (derive CLI parser), serde + serde_json, in
 **Memory bounds (§3.4 hardening)**:
 - In-memory ring has a hard 64KB cap (`RING_CAPACITY`); full output goes only to `.output` on disk
 - tee→fanout uses bounded mpsc (`CHUNK_CHANNEL_CAP=64`, approximately ≤512KB in flight), preventing slow watches from exhausting the process
+- At most 512 disconnected sessions without work are kept in memory; finished tasks are capped as well as aged (500 per session, 2,000 in all); a child's last reply is kept up to 64 KiB
 - Connection map / sessions grow and shrink with connections; terminal task entries remain for list/output until `finishedTaskRetention` (default 24h) removes them (not unbounded growth in the running tee)
 - Zero active connections → kill tasks → remove socket/pid → exit (§3.2)
 
@@ -409,11 +440,15 @@ Dependencies: tokio (full), usage-rs (derive CLI parser), serde + serde_json, in
 
 Directory: `extension/`; `package.json` declares `"pi": {"extensions": ["./src/index.ts"]}`.
 
+### 4.0 One-shot mode
+
+When pi reports the mode `print` or `json`, the extension does not use the daemon. The client is created disabled, so nothing connects, spawns a daemon or sends a request: no session is registered and no `owner.json`, event log, agent record or transcript is written. Bash runs locally in the foreground (a timeout or abort kills the command's process group on Unix). `task_start`, `monitor`, `task_list`, `task_output`, `task_stop`, `agent_message`, `SendMessage` and `ListSessions` are deactivated. A `subagent` call returns when every child has finished; the children run inside the pi process with in-memory sessions (`createPiSessionFn`), `resume` / `steer` / `extend` are errors, and no wake is sent. Hosted children are RPC-mode processes and are not one-shot.
+
 ### 4.1 manager client (`src/manager-client.ts`)
 
 - `connect()`: §3.1 startup flow → hello(session_id=pi session id, pi_pid=process.pid)
 - Multiplex requests/responses (id → Promise map); register event callbacks (`onEvent`)
-- Disconnection: reconnect at once, then with exponential backoff from 100ms doubling to 2s, all within one 27s window (readiness and hello included), then re-hello; **on complete failure bash falls back to pi's built-in local execution** (degrade, do not hang)
+- Disconnection: reconnect at once, then with exponential backoff from 100ms doubling to 2s, all within one 27s window (readiness and hello included), then re-hello, after which requests that are safe to repeat are resent (`agent_input` is not). A client whose session was taken over (`session_rebound`) stops reconnecting. Once registered, the extension writes `sessions/<sid>/owner.json`; **on complete failure bash falls back to pi's built-in local execution** (degrade, do not hang)
 - `session_shutdown` → `shutdown_session` → close connection. Exception: `session_shutdown` with reason `reload` (`/reload`) parks the whole runtime (this connection, the subagent registry, monitors) on `globalThis`; the re-imported extension adopts it on its `session_start`, so the session's shells, monitors and subagents keep running. Registrations go through a recording stand-in for `ExtensionAPI` (`src/reload-handoff.ts`) and are replayed on the new pi. A runtime parked by a different extension version, or not adopted within 60s, gets the normal teardown
 
 ### 4.2 bash override (`src/bash-override.ts`)
@@ -524,9 +559,25 @@ Attributes use kebab-case, values are XML-escaped. All child-element text is esc
 
 Modules: `src/subagent/` (types.ts / runner.ts / registry.ts / pool.ts / tool.ts / child-bash.ts / hosted-session.ts / fleet-widget.ts) and `src/child-mode.ts`.
 
-Each subagent is a daemon-owned `pi --mode rpc` process (`pi-famulus __rpc`), not an in-process `createAgentSession`. The extension runner (`InProcessRunner` over `createHostedSessionFn`) still owns budgets, stalls, wakes, and the permit. The daemon tracks residency from `agent_start`, `agent_settled`, and process exit, plus the retention timer, and relays JSONL. The production session factory is `createHostedSessionFn`. Tests inject a fake `CreateSessionFn`. If the daemon or pi is missing, that subagent call fails; bash, monitor, and `task_*` keep working. There is no in-process fallback.
+Each subagent is a daemon-owned `pi --mode rpc` process (`pi-famulus __rpc`), not an in-process `createAgentSession` (one-shot sessions excepted, §4.0). The extension runner (`InProcessRunner` over `createHostedSessionFn`) still owns budgets, stalls, wakes, and the permit. The daemon tracks residency from `agent_start`, `agent_settled`, and process exit, plus the retention timer, and relays JSONL. The production session factory is `createHostedSessionFn`. Tests inject a fake `CreateSessionFn`. If the daemon or pi is missing, that subagent call fails; bash, monitor, and `task_*` keep working. There is no in-process fallback: in-process children exist only in one-shot sessions.
 
-**Child-session construction**: the daemon spawns pi with the parent's resource flags and a file-backed session (pi's default session directory). Model resolution uses `ctx.modelRegistry.find(provider, id)` / `getAvailable()`; default model = parent session's current model (`ctx.model`). A parked child respawns on the next prompt, steer, or follow-up, reusing the session file. The spawn environment (provider credentials included) is stored with the agent record so a daemon restart can respawn it. "Resume" is another `prompt` on that process. Takeover aborts the process and waits until it exits before interactive pi opens the file.
+**Child-session construction**: the daemon spawns pi with the parent's resource flags and a file-backed session in `<home>/agents/sessions/` (`--session-dir` with `--session-id` for a new conversation), so it is not listed among pi's own sessions. Model resolution uses `ctx.modelRegistry.find(provider, id)` / `getAvailable()`; default model = parent session's current model (`ctx.model`). A parked child respawns on the next prompt, steer, or follow-up, reusing the session file. The spawn environment (provider credentials included) is stored with the daemon's control record so a daemon restart can respawn it. "Resume" is another `prompt`, composed as described below. Takeover aborts the process and waits until it exits before interactive pi opens the file.
+
+**Starting and sending to a child**: `agent_spawn` and `agent_input` say in `conversation` what the text assumes of the child's conversation.
+
+| `conversation` | Meaning | When a process must be started | When one is running |
+|---|---|---|---|
+| `required` | Goes on from the existing conversation | Opens the file with content; without one, `E_NO_SESSION` and nothing is started | Accepted only if the process has a conversation, else `E_NO_SESSION` |
+| `fresh` | The text carries the whole task | There must be provably no conversation (no file, or an empty one), else `E_SESSION_EXISTS` | Same |
+| omitted | An older extension | The daemon looks for the file by the record and the known directories, and starts a new one if there is none | Accepted |
+
+A process has a conversation when it was started on a file with content, or pi has accepted an input from it or run a turn; while its first input is unanswered, both values are refused. Only operations that add to the conversation are held to the field: `abort`, `clear_queue` and reads are not. A start is also refused with `E_FORBIDDEN` while a user's pi has the child or one of the files it would write, or when the child belongs to another run, and with `E_BAD_REQUEST` when a request with the field names two different existing conversations. The file is taken from the control record, then `session_file`, then the command's `--session`, each also looked for under the same name in `agents/sessions/`. An older daemon ignores the field.
+
+A child has one process at a time: before starting a new one the daemon waits for the previous one to exit, ends its process group after 5 s, and refuses the start if it still does not exit. A parked process that has not exited 30 s after its stdin closed is ended too. If the daemon no longer knows a child (its control record was reclaimed), the extension starts it again and resends.
+
+What the extension sends on a resume depends on what there is: a child with a conversation gets the message alone (`required`); one that never had a conversation gets its task again with the message (`fresh`), and is refused if the whole task is no longer available; one whose conversation is gone is refused and not started, unless its process is still running and holds it, which gets the message alone; and if a place where the file could be cannot be read, that is "cannot tell", and the child is not started.
+
+<!-- deferred: a process that took an input, never answered and wrote no file still counts as a conversation to the daemon | impact: a resume is refused with E_SESSION_EXISTS until that process is parked | trigger: a report of a child that cannot be resumed until it parks -->
 
 **Tool schema** (typebox, field-name contract):
 
@@ -557,7 +608,18 @@ subagent({
 - **Unified clock and generation timer ownership**: the extension creates one `Clock` and injects it into time-dependent services. `ManualClock` deterministically runs timers by deadline, then insertion order for ties; already-due timers created during `advance()` also run, clearing a timer inside a callback prevents later execution, and intervals crossed by a large advance fire once per due point. Each child generation owns a `TimerScope`; settle, interrupt, resume, or dispose clears all timeouts in that scope, preventing expired generations from affecting later state. No Effect-TS required; the rejected pilot's rationale and measurements are in `docs/decisions/effect-child-runner-pilot.md`.
 - Child bash: `child-bash.ts` forbids backgrounding—schema has no `run_in_background`; execute uses manager start + wait (full timeout_ms), SIGKILLs on expiry and returns a timeout error (never backgrounds); bare-sleep interception matches main bash
 - Limits: no subagent count cap (startup ramp of 5 then ~600ms stagger). Stall watchdog—no child events for `stallMs` (default 5min) → abort and automatically continue on the **same session** (continuation prompt, transcript preserved), up to `stallRetries` (default 1), only then mark `failed (stalled)`. Shell CPU is queued/reniced by daemon `maxLoad` (see `docs/global-capacity.md`).
-- Management actions: `list` (all runs + state in this session), `get` (run_id → full results), `status` (run_id → each child's state/elapsed time/last event), `interrupt` (abort a child or entire run), `steer` (running child → `session.steer(message)`), `extend` (running child → new soft deadline `now + timeout_ms`, default the child's spawn budget), `resume` (ended child → continue with `session.prompt(message)`, new turn with budget `timeout_ms` or the spawn budget, notify again on completion; returns at once, and says when the child is queued for an admission slot), **`models` (list selectable models for a pre-call check)**
+- Management actions: `list` (all runs + state in this session), `get` (run_id → full results), `status` (run_id → each child's state/elapsed time/last event), `interrupt` (abort a child or entire run), `steer` (running child → `session.steer(message)`), `extend` (running child → new soft deadline `now + timeout_ms`, default the child's spawn budget), `resume` (ended child → continue with a `prompt` composed as above, new turn with budget `timeout_ms` or the spawn budget, notify again on completion; returns at once, and says when the child is queued for an admission slot), **`models` (list selectable models for a pre-call check)**
+
+**Runs in memory and after a restart**: at most 64 complete runs whose result the parent has stay in the registry; the oldest beyond that leave, their hosted processes left to the daemon. `get` and `status` of such a run are answered from the agent records without starting anything, and `resume` / `steer` / `agent_message send` take a child up again. At session start (not on `/reload`) `subagent/adopt.ts` takes over, run by run, the records still marked running or owing a notice:
+
+| The daemon's answer | Result |
+|---|---|
+| still running | subscribe to its events, ask once more, then wait for it to end |
+| finished | the status and last text the daemon recorded |
+| unknown child | `interrupted` |
+| cannot be asked | the run is neither written nor reported; tried again after 1 s, 5 s, 30 s and on every reconnect |
+
+A run gets one `subagent-done` once none of its children is running. Each child's record says `wake_due: true` before the notice is sent, and the flag is cleared once the notice is in the session. A send that fails is retried every second, 5 times; after that `wake_due` stays and the next session start sends the notice again.
 
 **Child lifecycle (state machine)** (runner.ts; decision record: `docs/decisions/subagent-soft-deadline.md`)
 
@@ -591,7 +653,7 @@ All of these are turn-level fields. Each generation (first prompt, stall retry, 
 | Hard ceiling (`hardTimeoutMs > 0`, timer) | running (incl. restarting) | interrupted (`timeout`) | Today's behaviour: settle, then abort the session, which aborts the running tool and stops the child's foreground shell (`task.stop reason=tool`). Also checked when a generation (re)starts: already past → settle without prompting. |
 | `interrupt` (tool, `/tasks`) | pending / running | interrupted | settle, then abort |
 | `dispose` (run teardown, session shutdown) | any | interrupted (`disposed`) | Clear timers, dispose the session. |
-| `resume(message, timeout_ms?)` (tool): **requested** | completed / failed / interrupted | pending (**queued**) | Checked at once (not disposed, has a session); the tool call returns here and never waits for a slot. New user turn: `turnBudgetMs = timeout_ms ?? spawn budget`, `reminders = 0`, stall budget reset, a fresh result promise. The registry shows the child `pending` with the previous turn's result cleared. No timers. |
+| `resume(message, timeout_ms?)` (tool): **requested** | completed / failed / interrupted | pending (**queued**) | Checked at once (not disposed, has a session, and the child can be given the message: see "Starting and sending to a child"); the tool call returns here and never waits for a slot. New user turn: `turnBudgetMs = timeout_ms ?? spawn budget`, `reminders = 0`, stall budget reset, a fresh result promise. The registry shows the child `pending` with the previous turn's result cleared. No timers. |
 | Abort drain, then admission (background) | pending (queued) | running | Waits for a still-unwinding abort (bounded by `stallMs`), then for an admission slot (FIFO behind every other waiter, first launches included). Granted: same as "Admission granted" above (`turnBudgetStart = now`, timers armed, prompt). |
 | Abort drain does not finish within `stallMs` | pending (queued) | failed | settle (`session did not go idle after the abort; cannot resume`). The parent learns it from the settle wake, not from the tool call. |
 | `interrupt` / `dispose` while queued | pending (queued) | interrupted | settle. When the slot later reaches that turn's request, admission sees (through the request's generation ticket, not the handle's current status) that its generation settled and hands the slot on at once, even if a newer resume of the same child is queued meanwhile; the child never shows `running` for it. |
@@ -631,7 +693,7 @@ Modules: `src/comms/` (mailbox.ts / tools.ts / routing.ts). **Depend only on the
   - `need_decision`: block child tool execute until the parent replies; **independent per-child waiter** (no global lock—pi-intercom lesson); 10min timeout returns `"Supervisor did not respond within 10 minutes; decide yourself and continue."`; parent receives `<pi-famulus-wake kind="supervisor-request">` (see §4.5) and answers with `agent_message reply`
 - `agent_message` (parent session; child variant carries `from`): `{ action: "send"|"reply"|"broadcast"|"list", to?: string(child_id|name), message?: string, delivery?: "steer"|"queue"(default steer) }`
   - Send to running child: steer → `prompt` with `streamingBehavior: "steer"`; queue → `prompt` with `followUp`
-  - Send to an idle or finished child starts a new turn (`prompt`) instead of failing. The tool text says whether that turn started or is waiting for a machine slot. `subagent({ action: "resume" })` is the same path and still notifies on completion
+  - Send to an idle or finished child starts a new turn (`prompt`), as `resume` does, and fails where a resume would (its conversation is gone, a user's pi has it). The tool text says whether that turn started or is waiting for a machine slot. `subagent({ action: "resume" })` is the same path and still notifies on completion
   - Reply: resolve the child's pending need_decision waiter; no pending request → error listing waiting children
   - Broadcast: steer all active children in the same run
   - List: all children in this session + status + pending requests
@@ -663,7 +725,7 @@ You are an explorer agent. ... (body = appended system prompt segment)
 
 ### 4.9 Configuration
 
-`~/.pi/agent/pi-famulus/config.json` is read by both sides: the extension reads `foregroundBudgetMs`, `managerPath` and the `subagent` object; the daemon reads `goneSessionRetention`, `finishedTaskRetention`, `maxLoad` and `maxWarmAgents`. Keys, defaults and meanings: `docs/configuration.md`.
+`~/.pi/agent/pi-famulus/config.json` is read by both sides: the extension reads `foregroundBudgetMs`, `managerPath` and the `subagent` object; the daemon reads `goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `subagentSessionRetention`, `maxLoad` and `maxWarmAgents`; the extension also reads `finishedAgentRetention`. Keys, defaults and meanings: `docs/configuration.md`.
 
 ## 5. Testing strategy
 
