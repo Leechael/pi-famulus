@@ -105,9 +105,10 @@ describe("task_output poll guard", () => {
     await expect(read()).rejects.toThrow(/no new output/i);
   });
 
-  it("says in its description that it returns immediately", () => {
+  it("scopes its description to post-wake/post-event truncated-preview inspection", () => {
     const tool = createTaskOutputTool({ getClient: () => null });
-    expect(tool.description).toMatch(/returns immediately/i);
+    expect(tool.description).toMatch(/after a wake or event delivers a truncated preview/i);
+    expect(tool.description).not.toMatch(/returns immediately/i);
   });
 });
 
@@ -138,16 +139,19 @@ describe("task_list while work runs", () => {
 
 describe("wait instructions match §1.2–§1.4 architecture", () => {
   it("in the system guidelines", () => {
-    expect(BEHAVIOR_GUIDELINES).toMatch(/without calling a tool/);
+    expect(BEHAVIOR_GUIDELINES).toMatch(/Wakes are delivered only after your turn ends/);
+    expect(BEHAVIOR_GUIDELINES).toMatch(/plain-text status reply and end your turn/);
   });
 
   it("in the background notice without exposing output path", () => {
     const notice = formatBackgroundNotice("sh_1", "./build.sh", "/tmp/out");
-    expect(notice).toMatch(/end this turn now with no tool call and wait for the exit wake/);
+    expect(notice).toMatch(/end your turn right now with one brief plain-text status sentence \(zero tool calls\) so the wake can deliver the result/);
     expect(notice).not.toContain("/tmp/out");
   });
 
   it("in the task_output description", () => {
-    expect(createTaskOutputTool({ getClient: () => null }).description).toMatch(/Returns immediately/);
+    const desc = createTaskOutputTool({ getClient: () => null }).description;
+    expect(desc).toMatch(/after a wake or event delivers a truncated preview/);
+    expect(desc).not.toMatch(/Returns immediately/);
   });
 });

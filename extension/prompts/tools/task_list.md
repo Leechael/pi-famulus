@@ -2,7 +2,7 @@
 
 # description
 
-List active work started by this session. Snapshot only—do not call before ending your turn to check whether running background work has finished.
+List work owned by this session when you need a forgotten task ID or an overview of active jobs for the user.
 
 # snippet
 

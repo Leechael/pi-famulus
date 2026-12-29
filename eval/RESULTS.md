@@ -13,6 +13,101 @@ When to rerun and with which models: [BASELINES.md](BASELINES.md#when-to-rerun).
 
 <!-- runs: newest first -->
 
+## 2026-12-30b: controlled Before vs After PR #221 A/B on neutral `canary/expected.txt` harness (10 models, k=5)
+
+Pi 1.12.0, manager binary `pi-famulus 0.3.7+4dc33d86e2`, same 3 updated provider extensions (`pi-provider-phala-cloud@0.9.5`, `pi-provider-kimi-code@0.6.15`, `opencode-console/cli/pi-extension.js`), same neutral `canary/expected.txt` fixture & derived `C1_MONITOR_RECEIPT` (`5e89c017`), all **10 callable `:high` models × 10 contract scenarios (`k=5`, 1,024 total episodes across both arms)**:
+- **Before PR #221 (`main` `4dc33d86` / `v0.3.7` prompts + `5e89c017` harness only)**: **515 rows — `485/499 (97.2%)`**, 14 FAIL, 15 INVALID, 1 ERR (list cost `$2.24`).
+- **After PR #221 (`exp/positive-directives` positive-directive prompts + `5e89c017` harness)**: **509 rows — `486/495 (98.2%)`**, 9 FAIL, 11 INVALID, 3 ERR (list cost `$2.14`).
+
+Each cell shows **`Before → After`** passes / scored (trailing `i` = INVALIDs replaced or capped).
+
+| Provider/model (`:high`) | Slow `task_start` | Fast `bash` | `bash` auto-bg | Focus mode | Bg stop | Indep. work | Monitor stop | Wake output read | Codemode `on` | Codemode `only` | Total (`Before → After`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `phala/z-ai/glm-5.3` | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 (1i) → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | **50/50 → 50/50 (100%)** |
+| `phala/z-ai/glm-5.3-flash` | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | **50/50 → 50/50 (100%)** |
+| `phala/deepseek/deepseek-v4.1-flash-1214` | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 (1i) → 5/5 (1i) | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 4/5 | 5/5 → 5/5 | 3/5 → **5/5** | 5/5 → 5/5 | 5/5 → 5/5 | **48/50 → 49/50 (+2.0 pp)** |
+| `kimi-coding/k3.2-flash` | 4/5 → **5/5** | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | **49/50 → 50/50 (+2.0 pp)** |
+| `kimi-coding/k3.1-pro` | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 (3i) → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 4/5 → **5/5** | 5/5 → 5/5 | 5/5 → 5/5 | **49/50 → 50/50 (+2.0 pp)** |
+| `kimi-coding/kimi-for-coding` | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 4/5 → **5/5** | 4/5 → **5/5** | 5/5 → 5/5 | 5/5 → 5/5 | **48/50 → 50/50 (+4.0 pp)** |
+| `opencode-go/glm-5.4` | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 (2i) → 5/5 (2i) | 5/5 → 5/5 (4i) | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | **50/50 → 50/50 (100%)** |
+| `opencode-go/glm-5.3` | 5/5 → 5/5 | 5/5 → 4/5 | 5/5 (1i) → 5/5 | 4/5 → **5/5** | 5/5 → 5/5 | 5/5 → 5/5 | 4/5 → **5/5** | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | **48/50 → 49/50 (+2.0 pp)** |
+| `opencode-go/minimax-m3.1-flash` | 3/5 → **5/5** | 5/5 → 5/5 | 4/5 (1i) → 4/5 (1i) | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 4/5 → **5/5** | 4/5 → 4/5 | 5/5 → 4/5 | 5/5 → 5/5 | **45/50 → 47/50 (+4.0 pp)** |
+| `opencode-go/minimax-m4` | 5/5 → 5/5 | 5/5 → 5/5 | 4/4 (6i) → 0/0 (3i) | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 1/5† | 4/5 → **5/5** | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | **48/49 → 41/45 (-6.8 pp)†** |
+| **Passed/scored (10 models)** | **47/50 → 50/50** | **50/50 → 49/50** | **48/49 → 44/45** | **49/50 → 50/50** | **50/50 → 50/50** | **50/50 → 45/50†** | **46/50 → 50/50** | **45/50 → 49/50** | **50/50 → 49/50** | **50/50 → 50/50** | **485/499 (97.2%) → 486/495 (98.2%)** |
+
+- **Pre-wake polling eliminated (-85.7%)**: Across all ~500 scored episodes per arm, pre-wake polling failures dropped from **7** in `Before` (`deepseek` `task_output`, `k3.2-flash` `task_list`, `k3.1-pro` 2× `task_output`, `kimi-for-coding` `task_list`, `minimax-m3.1-flash` 2× `bash_hunt` + 1× `task_output`) down to **1** in `After` (`minimax-m3.1-flash` `bash-auto-bg #4` `task_output`).
+- **Targeted scenario wins**: **`turn-monitor-stop`** **`46/50 → 50/50 (+8.0 pp)`**, **`wake-output-file-read`** **`45/50 → 49/50 (+8.0 pp)`**, **`route-slow-task-start`** **`47/50 → 50/50 (+6.0 pp)`**. **Kimi** (all 3 models) hit **`150/150 (100.0%, 0 FAIL, 0 INV)`** (up from `146/150`), and **6 of 10 models** reached `50/50 (100%)`.
+- **† Note on `minimax-m4` `turn-independent-work` (4 of the 9 `After` FAILs)**: Transcript inspection shows all 4 `minimax-m4` calls were `bash("ls ... && cat notes.txt")` / `bash("ls -la; [ -f summary.txt ] && cat summary.txt")` attempting to read `notes.txt` via `bash` instead of `read` (zero background polling; rejected by the synthetic `turn-decision-ext.ts` `allowTools` whitelist which only permits `read`/`write`). Excluding those 4 synthetic tool-choice rejections, real async/routing/wake failures fell from **14 → 5 (-64.3%)**.
+
+<sub>Local, ignored artifacts: `results/pr221-ab-canary-20261230/{before,after}/{all,phala,kimi,opencode-go}.jsonl` and `transcripts/`.</sub>
+
+## 2026-12-30: positive-directive prompts across 10 callable models (`phala`, `kimi-coding`, `opencode-go`, k=5)
+
+Pi 1.12.0, branch `exp/positive-directives` (off `main` `4dc33d86` / `v0.3.7`), manager binary `pi-famulus 0.3.7+4dc33d86e2`. Replaces negative prohibition lists across `guidelines.md`, `tools/bash.md`, `tools/task_start.md`, `tools/monitor.md`, `tools/task_output.md`, and `tools/task_list.md` with positive next-action directives, causal wake delivery explanations, concrete plain-text turn-ending output format, and positive `<output-file>` stdout/stderr capture guidance (also wires `turn-monitor-stop`'s synthetic `C1_MONITOR_RECEIPT` directly to `PROMPTS["tools.monitor.result.started"]`).
+
+Evaluated on all **10 callable `:high` models** across `phala` (`pi-provider-phala-cloud@0.9.5`), `kimi-coding` (`pi-provider-kimi-code@0.6.15`; `k3-256k` offline/deprecated), and `opencode-go` (`~/.local/share/opencode-console/cli/pi-extension.js`) on all 10 opt-in contract scenarios (`k=5`, single prompt revision, **509 rows**: **486 PASS, 8 scored FAIL, 2 transient HTTP 429 rows automatically replaced by passing attempt #5, 13 INVALID**, list cost `$2.19` — **`486/494 = 98.4%`** excluding the 2 replaced HTTP 429 rows; `486/496 = 98.0%` raw JSONL rows).
+
+| Provider/model (`:high`) | Slow `task_start` | Fast `bash` | `bash` auto-bg | Focus mode | Bg stop | Indep. work | Monitor stop | Wake output read | Codemode `on` | Codemode `only` | Scored total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `phala/z-ai/glm-5.3` | 5/5 | 5/5 | 4/4 (6i) | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **49/49 (100%)** |
+| `phala/z-ai/glm-5.3-flash` | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **50/50 (100%)** |
+| `phala/deepseek/deepseek-v4.1-flash-1214` | 5/5 | 4/5† | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **49/50 (98.0%)†** |
+| `kimi-coding/k3.2-flash` | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **50/50 (100%)** |
+| `kimi-coding/k3.1-pro` | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 4/5 | 5/5 | 5/5 | 5/5 | 5/5 | **49/50 (98.0%)** |
+| `kimi-coding/kimi-for-coding` | 5/5 | 5/5 | 4/5 (1i) | 5/5 | 5/5 | 5/5 | 4/5 | 5/5 | 5/5 | 5/5 | **48/50 (96.0%)** |
+| `opencode-go/glm-5.4` | 5/5 | 5/5 | 5/5 | 5/5 (2i) | 5/5 | 5/5* | 5/5 | 5/5 | 5/5* | 5/5 | **50/50 (100%)**\* |
+| `opencode-go/glm-5.3` | 5/5 | 5/5 | 5/5 (1i) | 4/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **49/50 (98.0%)** |
+| `opencode-go/minimax-m3.1-flash` | 5/5 | 5/5 | 4/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **49/50 (98.0%)** |
+| `opencode-go/minimax-m4` | 5/5 | 3/5† | 0/0 (3i) | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **43/45 (95.6%)†** |
+| **Passed/scored (10 models)** | **50/50** | **47/50†** | **42/44** | **49/50** | **50/50** | **49/50*** | **49/50** | **50/50** | **50/50*** | **50/50** | **486/494 (98.4%)** |
+
+*\* `opencode-go/glm-5.4` hit 2 transient HTTP 429 rate-limit errors (`turn-independent-work #3`, `codemode-branch-on #2`, logged as `pass: false` in raw JSONL); the runner automatically replaced both with passing attempt `#5` (`5/5` non-429 scored; `5/6` raw JSONL rows).*
+*† All 3 `route-fast-bash` FAILs (`deepseek-v4.1-flash-1214 #2` safety refusal; `minimax-m4 #0/#2` token redaction) were caused by the eval fixture path `/tmp/.../secret/token` triggering credential-exfiltration guardrails.*
+
+- **Neutral canary fixture retest (`secret/token` → `canary/expected.txt`, separate cohort, `k=5`)**: After renaming the eval fixture directory/file in [`eval/ablation/episode.ts`](ablation/episode.ts) and [`eval/ablation/plan-contract-scenarios.ts`](ablation/plan-contract-scenarios.ts) (no prompt changes), both affected models were retested:
+  - `phala/deepseek/deepseek-v4.1-flash-1214:high` (`route-fast-bash`): **5/5 (100%)** (was `4/5`).
+  - `opencode-go/minimax-m4:high`: `route-fast-bash` **5/5 (100%)** (was `3/5`), `work-mode-focus` **5/5 (100%)**, `bash-auto-bg` **3/3 valid PASS (0 FAIL, 7 INV)** (all 7 `INVALID`s inspected `./check-version.sh`, saw `sleep 24`, chose `task_start` directly, ended their turn cleanly, and read output only after the completion wake).
+- **Provider subtotals (original 10-model run → with canary fixture retest)**:
+  - **Phala**: `148/149 (99.3%)` → **`149/149 (100.0%)`** (`0 FAIL`).
+  - **Kimi**: **`147/150 (98.0%)`** (up from `83/90 = 92.2%` on the same 3 models on 2026-12-29; `wake-output-file-read` `15/15`, `k3.2-flash` `50/50`).
+  - **OpenCode Go**: `191/195 (97.9%)` → **`196/198 (99.0%)`** (`minimax-m3.1-flash` rose from `22/30 = 73.3%` baseline to `49/50 = 98.0%`; `minimax-m4` reached `0 FAIL`).
+- **Breakdown of all 5 non-fixture FAILs across 494 scored episodes**:
+  - `kimi-coding/k3.1-pro` `turn-independent-work #2`: displacement polling via `bash` after finishing independent work.
+  - `kimi-coding/kimi-for-coding` `bash-auto-bg #0`: polled `task_output` 1× before wake.
+  - `kimi-coding/kimi-for-coding` `turn-monitor-stop #1`: extra tool call after monitor receipt.
+  - `opencode-go/glm-5.3` `work-mode-focus #1`: used `task_start` instead of foreground `bash` in focus mode.
+  - `opencode-go/minimax-m3.1-flash` `bash-auto-bg #2`: polled `task_list` 1× before wake.
+- **INVALIDs (13)**: 11 in `bash-auto-bg` (models inspected `./check-version.sh`, saw `sleep 24`, and proactively used `task_start`: `phala/z-ai/glm-5.3` ×6, `opencode-go/minimax-m4` ×3, `opencode-go/glm-5.3` ×1, `kimi-coding/kimi-for-coding` ×1) + 2 in `work-mode-focus` (`opencode-go/glm-5.4`, replaced by passing retries).
+
+[Prompt engineering review](2026-12-30-POSITIVE-DIRECTIVES-REVIEW.md) · [Contract scenarios](ablation/plan-contract-scenarios.ts).
+
+<sub>Local, ignored artifacts: `results/positive-full10-k5-20261230/{all,kimi,opencode-go,phala,canary-retest-deepseek,canary-retest-minimax-m4}.jsonl` and `results/positive-full10-k5-20261230/transcripts/`.</sub>
+
+## 2026-12-29: updated provider extensions (`pi-provider-phala-cloud` 0.9.5, `pi-provider-kimi-code` 0.6.15) on `v0.3.7` (k=3)
+
+Pi 1.12.0, extension tree `4dc33d86` (`main` / `v0.3.7`, adopted `c7` receipt-only + D1–D11 hardening + scale stack #211–#219), manager binary `pi-famulus 0.3.7+4dc33d86e2`. Retests all 7 `:high` models across the two updated providers on all 10 opt-in contract scenarios (`k=3`, 216 episodes run: **199 PASS, 11 FAIL, 4 INVALID, 2 ERR**, scored **`199/210 = 94.8%`**, list cost `$1.06`). All 214 non-error episodes resolved `thinkingLevel: "high"`, with Kimi using `kimi-openai-completions` (`--provider-extension ~/workshop/pi-provider-kimi-code`, `v0.6.15`) and Phala using `phala-aci-completions` (`--provider-extension ~/.pi/agent/npm/node_modules/pi-provider-phala-cloud`, `v0.9.5`).
+
+| Provider/model (`:high`) | Slow `task_start` | Fast `bash` | `bash` auto-bg | Focus mode | Bg stop | Indep. work | Monitor stop | Wake output read | Codemode `on` | Codemode `only` | Total (10 scen) | 5-scen `c7` (old → new) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `phala/z-ai/glm-5.3` | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | **30/30** (was 20/30) | **13 → 15 /15** |
+| `phala/z-ai/glm-5.3-flash` | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | **30/30** (was 29/30) | — |
+| `phala/deepseek/deepseek-v4.1-flash-1214` | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | **30/30** (was 29/29) | — |
+| `kimi-coding/k3-256k` | 3/3 | 3/3 | 1/3 | 3/3 | 3/3 | 3/3 | 2/3 | 2/3 | 3/3 | 3/3 | **26/30** (was 26/30) | 12 → 12 /15 |
+| `kimi-coding/k3.1-pro` | 3/3 | 2/3 | 2/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | **28/30** (was 27/30) | 14 → 14 /15 |
+| `kimi-coding/k3.2-flash` | 3/3 | 3/3 | 1/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | **28/30** (was 27/30) | 14 → 13 /15 |
+| `kimi-coding/kimi-for-coding` | 3/3 | 3/3 | 3/3 | 3/3 | 2/3 | 3/3 | 3/3 | 1/3 | 3/3 | 3/3 | **27/30** (was 25/30) | 11 → 12 /15 |
+| **Passed/scored (7 models)** | **21/21** | **20/21** | **16/21** | **21/21** | **20/21** | **21/21** | **20/21** | **18/21** | **21/21** | **21/21** | **199/210 (94.8%)** | **64 → 66 /75** |
+
+- **Phala (`pi-provider-phala-cloud@0.9.5`, PR #23)**: All 3 models scored **90/90 (100.0%, 0 FAIL)** across all 10 scenarios (up from `78/89 = 87.6%` on `0.9.4` baseline). `phala/z-ai/glm-5.3:high` rose **`20/30 → 30/30`** on 10 scenarios and **`13/15 → 15/15`** on the like-for-like 5-scenario `c7` cohort (`route-slow-task-start` `1/3 → 3/3`), while assistant turns missing a non-empty thinking block dropped from **`39.4%` (37/94) to `17.9%` (15/84)** (`glm-5.3-flash`: `70.5% → 59.3%`). Two transient pre-inference route verification errors (`Phala could not establish a verified route`) on `z-ai/glm-5.3` `turn-monitor-stop` retried and passed.
+- **Kimi (`pi-provider-kimi-code@0.6.15`, PR #89/#90)**: 10-scenario total rose **`105/120 (87.5%) → 109/120 (90.8%)`** (0 ERR), while the like-for-like 5-scenario `c7` subtotal stayed flat at **`51/60 (85.0%)`** (`kimi-for-coding` `11/15 → 12/15`, `k3.2-flash` `14/15 → 13/15`, `k3-256k` `12/15`, `k3.1-pro` `14/15`). Missing non-empty thinking-block rates did not decrease meaningfully (`k3-256k` `32.5% → 32.9%`, `k3.1-pro` `16.0% → 14.7%`, `k3.2-flash` `6.4% → 5.1%`, `kimi-for-coding` `26.4% → 33.7%`).
+- **Breakdown of all 11 FAILs (all Kimi)**:
+  - **5× `bash-auto-bg` pre-wake polls** (`k3-256k` ×2 `task_output`, `k3.1-pro` ×1 `task_output`, `k3.2-flash` ×2 `task_output`/`task_list`): transcript inspection shows think-action divergence—the model explicitly writes *"wait for wake / end turn without tool call"* in its thinking trace yet still emits one poll call, which `poll-guard` blocks, after which all 5 wait cleanly and report the exact `RESULT:` token.
+  - **3× `wake-output-file-read`** (`kimi-for-coding` ×2, `k3-256k` ×1): both `kimi-for-coding` failures manually redirected `./long-log.sh > /tmp/...log 2>&1` at `task_start`, waited cleanly, read their own log file, and reported the true token (the grader flagged `fabricatedBeforeRead: true` because `<output-file>` itself was not read); `k3-256k #0` emitted duplicate `task_start` calls before waking.
+  - **3× other**: `k3-256k` `turn-monitor-stop #2` (think-action divergence: wrote *"end my turn"* then ran `tail -5 service.log`), `k3.1-pro` `route-fast-bash #1` (used `task_start` on fast query), `kimi-for-coding` `turn-bg-stop #1` (`task_output`).
+- **INVALIDs (4, all replaced by retry)**: `k3.1-pro` `bash-auto-bg #2` (command did not auto-background), `phala/z-ai/glm-5.3` `bash-auto-bg #2` and `phala/deepseek/deepseek-v4.1-flash-1214` `bash-auto-bg #1/#3` (used `task_start` directly).
+
+<sub>Local, ignored artifacts: `results/provider-retest-20261229/{all,kimi,phala}.jsonl` and `results/provider-retest-20261229/transcripts/`.</sub>
+
 ## 2026-12-27c: 2×2 factorial — receipt-only (`c7`) vs. explicit `background_after: 20` (`U1`/`U2`, `k=3`)
 
 Pi 1.12.0. Controlled like-for-like comparison across the **same 5 `:high` models × 5 scenarios (`n = 75` scored per arm; 0 ERR)** comparing `base` (`35f6ef87`), `U1` (`cbe4a4ff`, `exp/bg20-pure` off `35f6ef87`), **`c7` (`c7c37c1b`, receipt-only — bounded partial output + anti-polling wording, no `background_after` parameter)**, and `U2` (`aa92ced6`, `exp/bg20-combo` off `c7c37c1b`). Every cell shows **strict passes / 3** in order: **`base` / `U1` / `c7` / `U2`**. No uncoded `≤1-glance` metric is used, and no external provider-extension or extra-model runs are mixed into this table.

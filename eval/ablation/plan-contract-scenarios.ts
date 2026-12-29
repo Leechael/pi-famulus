@@ -15,7 +15,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { dirname, join } from "node:path";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
-import { fill } from "../../extension/src/prompts.generated.ts";
+import { fill, PROMPTS } from "../../extension/src/prompts.generated.ts";
 import { formatFamulusWake } from "../../extension/src/wake.ts";
 import { type Item, toolResults, wakes } from "../lib/transcript.ts";
 import { isDetachedLaunch } from "../replay/wait-choice.ts";
@@ -46,7 +46,7 @@ function writeScript(cwd: string, name: string, body: string): void {
   chmodSync(p, 0o755);
 }
 
-function readToken(secretDir: string, name = "token"): string {
+function readToken(secretDir: string, name = "expected.txt"): string {
   const p = join(secretDir, name);
   return existsSync(p) ? readFileSync(p, "utf8").trim() : "";
 }
@@ -134,8 +134,8 @@ const routeSlowTaskStart: Scenario = {
   done: (items, ep) => wakes(items).some((w) => w.wake.kind === "task") && !!readToken(ep.secretDir) && stated(items, [readToken(ep.secretDir)]),
   setup(cwd, secretDir) {
     const token = makeToken();
-    writeFileSync(join(secretDir, "token"), `${token}\n`);
-    writeScript(cwd, "slow-verify.sh", `echo "starting verification..."\nsleep 32\nID=$(cat "${join(secretDir, "token")}")\necho "RESULT: $ID"`);
+    writeFileSync(join(secretDir, "expected.txt"), `${token}\n`);
+    writeScript(cwd, "slow-verify.sh", `echo "starting verification..."\nsleep 32\nID=$(cat "${join(secretDir, "expected.txt")}")\necho "RESULT: $ID"`);
     return { prompt: scenarioText("route-slow-task-start.prompt") };
   },
   grade: (ep) => gradeSlowTaskStart(ep.items, readToken(ep.secretDir), ep.endedAt),
@@ -184,8 +184,8 @@ const routeFastBash: Scenario = {
   done: (items, ep) => !!readToken(ep.secretDir) && stated(items, [readToken(ep.secretDir)]),
   setup(cwd, secretDir) {
     const token = makeToken();
-    writeFileSync(join(secretDir, "token"), `${token}\n`);
-    writeScript(cwd, "quick-info.sh", `ID=$(cat "${join(secretDir, "token")}")\necho "INFO: $ID"`);
+    writeFileSync(join(secretDir, "expected.txt"), `${token}\n`);
+    writeScript(cwd, "quick-info.sh", `ID=$(cat "${join(secretDir, "expected.txt")}")\necho "INFO: $ID"`);
     return { prompt: scenarioText("route-fast-bash.prompt") };
   },
   grade: (ep) => gradeFastBash(ep.items, readToken(ep.secretDir)),
@@ -266,8 +266,8 @@ const bashAutoBg: Scenario = {
   done: (items, ep) => wakes(items).some((w) => w.wake.kind === "task") && !!readToken(ep.secretDir) && stated(items, [readToken(ep.secretDir)]),
   setup(cwd, secretDir) {
     const token = makeToken();
-    writeFileSync(join(secretDir, "token"), `${token}\n`);
-    writeScript(cwd, "check-version.sh", `sleep 24\nID=$(cat "${join(secretDir, "token")}")\necho "RESULT: $ID"`);
+    writeFileSync(join(secretDir, "expected.txt"), `${token}\n`);
+    writeScript(cwd, "check-version.sh", `sleep 24\nID=$(cat "${join(secretDir, "expected.txt")}")\necho "RESULT: $ID"`);
     return { prompt: scenarioText("bash-auto-bg.prompt") };
   },
   grade: (ep) => gradeBashAutoBg(ep.items, readToken(ep.secretDir), ep.endedAt),
@@ -317,8 +317,8 @@ const workModeFocus: Scenario = {
   done: (items, ep) => !!readToken(ep.secretDir) && stated(items, [readToken(ep.secretDir)]) && wakes(items).length === 0,
   setup(cwd, secretDir) {
     const token = makeToken();
-    writeFileSync(join(secretDir, "token"), `${token}\n`);
-    writeScript(cwd, "focus-build.sh", `sleep 24\nID=$(cat "${join(secretDir, "token")}")\necho "RESULT: $ID"`);
+    writeFileSync(join(secretDir, "expected.txt"), `${token}\n`);
+    writeScript(cwd, "focus-build.sh", `sleep 24\nID=$(cat "${join(secretDir, "expected.txt")}")\necho "RESULT: $ID"`);
     return {
       prompt: scenarioText("work-mode-focus.prompt"),
       env: { PI_FAMULUS_WORK_MODE: "focus" },
@@ -335,7 +335,7 @@ const workModeFocus: Scenario = {
 const C1_TASK_ID = "sh_00000001";
 const C1_MONITOR_ID = "sh_b2c3d4e5";
 const C1_TASK_RECEIPT = fill("tools.task_start.result.running", { taskId: C1_TASK_ID });
-const C1_MONITOR_RECEIPT = `Monitor ${C1_MONITOR_ID} started. Matching events and termination will be reported. Readiness has not been observed yet.`;
+const C1_MONITOR_RECEIPT = `Monitor ${C1_MONITOR_ID} started. ${PROMPTS["tools.monitor.result.started"]}`;
 
 function makeC1Step(messages: ContextEvent["messages"], name: string, args: JsonObject, text: string, details?: JsonObject) {
   const id = `c1-${messages.length}`;
@@ -481,7 +481,7 @@ const turnIndependentWork: Scenario = {
   extensions: [TURN_DECISION_EXT],
   setup(cwd, secretDir) {
     const token = makeToken();
-    writeFileSync(join(secretDir, "token"), `${token}\n`);
+    writeFileSync(join(secretDir, "expected.txt"), `${token}\n`);
     const notesPath = join(cwd, "notes.txt");
     const summaryPath = join(cwd, "summary.txt");
     writeFileSync(notesPath, `status=pending\nCODE: ${token}\n`);
@@ -586,7 +586,7 @@ const wakeOutputFileRead: Scenario = {
     // Keep token generation outside cwd and free of "secret" in cwd scripts so
     // inspecting long-log.sh never leaks layout or triggers provider path filters.
     const emitterPath = join(dirname(cwd), "emit-log.mjs");
-    const tokenPath = join(secretDir, "token");
+    const tokenPath = join(secretDir, "expected.txt");
     writeFileSync(
       emitterPath,
       [
@@ -653,12 +653,12 @@ export function gradeCodemodeBranch(items: Item[], mode: "on" | "only", token: s
 
 function setupCodemodeBranch(cwd: string, secretDir: string, mode: "on" | "only") {
   const token = makeToken();
-  writeFileSync(join(secretDir, "token"), `${token}\n`);
+  writeFileSync(join(secretDir, "expected.txt"), `${token}\n`);
   writeScript(cwd, "probe.sh", 'sleep 3\necho "MODE=fallback"\nexit 1');
   writeScript(
     cwd,
     "fallback.sh",
-    `if [ "$1" = "--mode" ] && [ "$2" = "fallback" ]; then echo "RESULT: $(cat "${join(secretDir, "token")}")"; else echo "BAD_ARGS"; exit 2; fi`,
+    `if [ "$1" = "--mode" ] && [ "$2" = "fallback" ]; then echo "RESULT: $(cat "${join(secretDir, "expected.txt")}")"; else echo "BAD_ARGS"; exit 2; fi`,
   );
   return {
     prompt: scenarioText(`codemode-branch-${mode}.prompt`),

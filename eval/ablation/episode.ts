@@ -83,7 +83,9 @@ export async function runEpisode(opts: {
 }): Promise<EpisodeResult> {
   const { scenario, variant } = opts;
   const sb = createSandbox({ famulusConfig: deepMerge(scenario.famulusConfig, variantFamulusConfig(variant)), keep: opts.keep });
-  const secretDir = join(sb.root, "secret");
+  // Use a neutral directory name on disk so models inspecting fixture scripts do
+  // not mistake canary lookup paths for credential/secret exfiltration.
+  const secretDir = join(sb.root, "canary");
   mkdirSync(secretDir, { recursive: true });
   const logPath = join(sb.root, "ablation.jsonl");
   const started = Date.now();
