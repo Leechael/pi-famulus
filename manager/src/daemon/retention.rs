@@ -292,7 +292,6 @@ const TASK_FORGET_BATCH: usize = 256;
 struct ExpiredTask {
     task_id: String,
     session_id: String,
-    output_path: String,
 }
 
 /// The finished tasks to retire: those that ended `retention_ms` ago, then the
@@ -338,7 +337,6 @@ fn expired_finished_tasks<'a>(
         .map(|r| ExpiredTask {
             task_id: r.task_id.clone(),
             session_id: r.session_id.clone(),
-            output_path: r.output_path.clone(),
         })
         .collect()
 }
@@ -370,7 +368,9 @@ fn remove_tasks(state: &Shared, home: &Path, candidates: Vec<ExpiredTask>) {
             let Some(_pass) = pass(state) else {
                 return false;
             };
-            let output = PathBuf::from(&r.output_path);
+            // Named from this home, never by the record's stored path: a
+            // copied home's records name the other home's files.
+            let output = registry::task_output_path(home, &r.session_id, &r.task_id);
             remove_file_if_present(&crate::task::stderr_path_for(&output))
                 && remove_file_if_present(&output)
                 && remove_file_if_present(&registry::task_json_path(
@@ -790,6 +790,36 @@ mod tests {
         assert!(!fx.has_task("sh_0_0099"));
         assert!(fx.has_task("sh_0_0100"));
         assert_eq!(fx.state.lock().unwrap().registry.tasks.len(), 2_000);
+    }
+
+    /// A home copied from another one holds records that still name the
+    /// other's files.
+    #[test]
+    fn a_task_is_removed_from_this_home_whatever_its_record_names() {
+        let fx = Fixture::new("task-copied");
+        fx.task("s", "sh_1", 25 * HOUR);
+        let other = fx.home.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let named = other.join("sh_1.output");
+        let theirs = [crate::task::stderr_path_for(&named), named.clone()];
+        for path in &theirs {
+            std::fs::write(path, "theirs").unwrap();
+        }
+        fx.state
+            .lock()
+            .unwrap()
+            .registry
+            .tasks
+            .get_mut("sh_1")
+            .unwrap()
+            .record
+            .output_path = named.to_string_lossy().into_owned();
+        run_task_gc(&fx.state, 24 * HOUR);
+        assert!(!fx.has_task("sh_1"));
+        for path in &theirs {
+            assert!(path.exists(), "removed {}", path.display());
+        }
+        assert_eq!(fx.task_files("s"), 0);
     }
 
     const MINUTE: u64 = 60_000;
