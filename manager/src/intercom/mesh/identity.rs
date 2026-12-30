@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 const MEMBER_DOMAIN: &[u8] = b"pi-famulus/mesh/member/v1";
 const DELEGATION_DOMAIN: &[u8] = b"pi-famulus/mesh/delegation/v1";
 const FIRST_DOMAIN: &[u8] = b"pi-famulus/mesh/first-credential/v1";
+const ROOT_DEVICE_DOMAIN: &[u8] = b"pi-famulus/mesh/root-device/v1";
 const MEMBER_PAYLOAD_VERSION: u8 = 1;
 const DELEGATION_PAYLOAD_VERSION: u8 = 1;
 const FIRST_PAYLOAD_VERSION: u8 = 1;
+const ROOT_DEVICE_PAYLOAD_VERSION: u8 = 1;
 const MEMBER_BUNDLE_KIND: u8 = 1;
 const FIRST_BUNDLE_KIND: u8 = 2;
 const INVITE_PREFIX: &str = "pi-mesh-invite-v1.";
@@ -1283,6 +1285,28 @@ impl RootAuthority {
         )))
     }
 
+    /// State, signed with the root key, that the device of `device_spki` is
+    /// the root of this mesh. See [`RootDevice`].
+    pub fn sign_root_device(
+        &self,
+        device_spki: &[u8],
+        issued_at: u64,
+        validity_ms: u64,
+    ) -> Result<Vec<u8>, IdentityError> {
+        let not_after = issued_at
+            .checked_add(validity_ms)
+            .filter(|_| validity_ms > 0)
+            .ok_or(IdentityError::InvalidValidity)?;
+        let mut payload = vec![ROOT_DEVICE_PAYLOAD_VERSION];
+        payload.extend_from_slice(&mesh_id(&self.spki));
+        payload.extend_from_slice(&mesh_id(device_spki));
+        payload.extend_from_slice(&issued_at.to_be_bytes());
+        payload.extend_from_slice(&not_after.to_be_bytes());
+        let root = Ed25519KeyPair::from_pkcs8(&self.pkcs8).map_err(|_| IdentityError::Crypto)?;
+        let statement = sign_statement(&root, ROOT_DEVICE_DOMAIN, payload)?;
+        Ok(encode_statement(&statement))
+    }
+
     fn reload_registry(&mut self) -> Result<(), IdentityError> {
         let registry: Registry = serde_json::from_slice(
             &std::fs::read(self.dir.join(REGISTRY_FILE)).map_err(|_| IdentityError::Io)?,
@@ -1983,6 +2007,45 @@ pub fn verify(
         Some(FIRST_BUNDLE_KIND) => verify_first(trusted_root_spki, bytes, tls_spki, now_ms),
         _ => Err(VerifyError::Malformed),
     }
+}
+
+/// Which device holds the root key, as the root states it. It is there to be
+/// shown: nothing is allowed or refused because of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootDevice {
+    /// The fingerprint of the device.
+    pub device_fp: String,
+    pub issued_at: u64,
+    pub not_after: u64,
+}
+
+/// Read a statement of [`RootAuthority::sign_root_device`].
+pub fn verify_root_device(
+    trusted_root_spki: &[u8],
+    bytes: &[u8],
+    now_ms: u64,
+) -> Result<RootDevice, VerifyError> {
+    let statement = parse_statement(bytes)?;
+    verify_statement(trusted_root_spki, ROOT_DEVICE_DOMAIN, &statement)?;
+    let mut input = statement.payload.as_slice();
+    if take_u8(&mut input)? != ROOT_DEVICE_PAYLOAD_VERSION {
+        return Err(VerifyError::Malformed);
+    }
+    if take_exact(&mut input, 32)? != mesh_id(trusted_root_spki) {
+        return Err(VerifyError::WrongMesh);
+    }
+    let device_fp = hex_encode(take_exact(&mut input, 32)?);
+    let issued_at = take_u64(&mut input)?;
+    let not_after = take_u64(&mut input)?;
+    if !input.is_empty() || issued_at >= not_after {
+        return Err(VerifyError::Malformed);
+    }
+    verify_times(issued_at, not_after, now_ms)?;
+    Ok(RootDevice {
+        device_fp,
+        issued_at,
+        not_after,
+    })
 }
 
 /// Returns true when the presented bytes carry a Member credential bundle marker.
@@ -5018,6 +5081,48 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root_dir).ok();
+    }
+
+    #[test]
+    fn a_root_device_statement_is_read_only_as_the_root_of_the_mesh_signed_it() {
+        const DAY: u64 = 86_400_000;
+        let now = 100 * DAY;
+        let [dir, other_dir] = ["root-device", "root-device-other"].map(temp_dir);
+        let init = |dir: &Path| RootAuthority::init(dir, "alpha", now, DAY).unwrap();
+        let (root, other) = (init(&dir).authority, init(&other_dir).authority);
+        let device = DeviceIdentity::generate().unwrap();
+        let signed = root.sign_root_device(device.spki(), now, 7 * DAY).unwrap();
+        let read = |bytes: &[u8], at: u64| verify_root_device(root.root_spki(), bytes, at);
+
+        let stated = read(&signed, now).unwrap();
+        assert_eq!(stated.device_fp, fingerprint(device.spki()));
+        assert_eq!((stated.issued_at, stated.not_after), (now, now + 7 * DAY));
+
+        // As with a credential, clocks may differ by the usual allowance.
+        assert!(read(&signed, now - SKEW_MS).is_ok());
+        assert_eq!(read(&signed, now - SKEW_MS - 1), Err(VerifyError::NotYetValid));
+        assert!(read(&signed, now + 7 * DAY + SKEW_MS - 1).is_ok());
+        assert_eq!(read(&signed, now + 7 * DAY + SKEW_MS), Err(VerifyError::Expired));
+
+        let foreign = other.sign_root_device(device.spki(), now, DAY).unwrap();
+        assert_eq!(read(&foreign, now), Err(VerifyError::BadSignature));
+        // Signed with this root's key, and for another mesh.
+        let key = Ed25519KeyPair::from_pkcs8(&root.pkcs8).unwrap();
+        let mut payload = parse_statement(&signed).unwrap().payload;
+        payload[1..33].copy_from_slice(&mesh_id(other.root_spki()));
+        let elsewhere = sign_statement(&key, ROOT_DEVICE_DOMAIN, payload).unwrap();
+        assert_eq!(read(&encode_statement(&elsewhere), now), Err(VerifyError::WrongMesh));
+        // Signed by the root as something else.
+        let payload = parse_statement(&signed).unwrap().payload;
+        let credential = sign_statement(&key, MEMBER_DOMAIN, payload).unwrap();
+        assert_eq!(read(&encode_statement(&credential), now), Err(VerifyError::BadSignature));
+        for end in 0..signed.len() {
+            assert!(read(&signed[..end], now).is_err(), "cut at {end}");
+        }
+        assert_eq!(read(&[signed.as_slice(), &[0]].concat(), now), Err(VerifyError::Malformed));
+        for dir in [dir, other_dir] {
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     #[test]
