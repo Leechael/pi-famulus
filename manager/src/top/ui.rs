@@ -1390,6 +1390,9 @@ fn network_lines(state: &mut TopState, area: Rect) -> Vec<Line<'static>> {
                 MUTED
             };
             let mut addr = device.address_cell();
+            if device.is_root(net.mesh.as_ref()) {
+                addr.push_str(" (root)");
+            }
             if device.paused() && p.state != "paused" {
                 addr.push_str(" (paused)");
             }
@@ -5840,9 +5843,13 @@ mod tests {
         assert!(rows[1].contains("192.168.50.197:7447 (paused)"), "{rows:?}");
         assert!(rows[2].starts_with("castle "), "a name of its own stays as it is: {rows:?}");
         assert!(rows[2].contains(" paused ") && !rows[2].contains("(paused)"), "{rows:?}");
-        state.network.as_mut().unwrap().mesh.as_mut().unwrap().is_root = false;
-        let (head, _) = peers_section(&render(150, 24, &mut state));
+        assert!(!rows.iter().any(|row| row.contains("(root)")), "{rows:?}");
+        let mesh = state.network.as_mut().unwrap().mesh.as_mut().unwrap();
+        (mesh.is_root, mesh.root_device_fp) = (false, "fp-minis".into());
+        let (head, rows) = peers_section(&render(150, 24, &mut state));
         assert_eq!(head, "PEERS (3 devices, 2 connected)");
+        assert!(rows[1].contains("192.168.50.197:7447 (root) (paused)"), "{rows:?}");
+        assert_eq!(rows.iter().filter(|row| row.contains("(root)")).count(), 1, "{rows:?}");
     }
 
     #[test]
