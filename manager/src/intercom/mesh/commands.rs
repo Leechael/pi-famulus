@@ -1,7 +1,7 @@
 use super::identity::{
     encode_invite_peer, encode_invite_relay_full, encode_root_pubkey, fingerprint, forget_mesh,
     hex_encode, is_fingerprint, join_local, load_mesh, parse_invite_hints, restore_root,
-    root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
+    root_key_present, set_mesh_aside, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
 };
 use crate::intercom::config::Config;
 use serde_json::json;
@@ -1213,7 +1213,8 @@ pub fn leave(
     if has_root && !forget_root {
         return Err("refusing to forget the mesh root without --forget-root".into());
     }
-    match load_mesh(&dir) {
+    let identity = load_mesh(&dir);
+    match identity {
         MeshIdentity::Absent
             if !force || !dir.try_exists().map_err(|error| error.to_string())? =>
         {
@@ -1224,8 +1225,17 @@ pub fn leave(
         }
         MeshIdentity::Absent | MeshIdentity::Ready(_) | MeshIdentity::Corrupt(_) => {}
     }
-    forget_mesh(&dir, &lock).map_err(|error| error.to_string())?;
-    Ok(CommandOutput::line("left mesh"))
+    // The root key is deleted, as `--forget-root` asks, and so is a directory
+    // without an identity: it must not take the place of one that was kept.
+    if has_root || matches!(identity, MeshIdentity::Absent) {
+        forget_mesh(&dir, &lock).map_err(|error| error.to_string())?;
+        return Ok(CommandOutput::line("left mesh"));
+    }
+    let kept = set_mesh_aside(&dir, &lock, crate::proto::now_ms()).map_err(|error| error.to_string())?;
+    Ok(CommandOutput::line(format!(
+        "left mesh; the identity is kept in {} until the next `mesh leave`",
+        kept.display()
+    )))
 }
 
 fn write_backup_outside_identity(identity: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1693,6 +1703,79 @@ mod tests {
             "not in a mesh"
         );
         assert!(!dir.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn device_in(dir: &Path) -> String {
+        match load_mesh(dir) {
+            MeshIdentity::Ready(loaded) => fingerprint(loaded.device.spki()),
+            MeshIdentity::Absent => "absent".into(),
+            MeshIdentity::Corrupt(reason) => reason.into(),
+        }
+    }
+
+    #[test]
+    fn a_member_that_left_can_join_again_or_take_its_identity_back() {
+        let now = 5_000_000;
+        let (root_home, home) = (temp("kept-root"), temp("kept"));
+        let (root, cfg) = (config_at(&root_home), config_at(&home));
+        create(&root, Some("rooty"), now).unwrap();
+        let join_again = || {
+            let token = invite(&root, Some("1h"), false, now).unwrap().stdout;
+            join(&cfg, &token, Some("leaf"), now).unwrap();
+            device_in(&home.join("mesh"))
+        };
+        let kept = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(&home)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_dir())
+                .collect()
+        };
+
+        let first = join_again();
+        let said = leave(&cfg, true, false, false).unwrap().stdout;
+        assert_eq!(device_in(&home.join("mesh")), "absent");
+        let [backup] = &kept()[..] else { panic!("{:?}", kept()) };
+        assert!(said.contains(backup.to_str().unwrap()), "{said}");
+        assert_eq!(device_in(backup), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(backup).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+
+        // Joining does not touch it, and the next leave replaces it.
+        let second = join_again();
+        assert_ne!(second, first);
+        assert_eq!(device_in(backup), first);
+        leave(&cfg, true, false, false).unwrap();
+        let [backup] = &kept()[..] else { panic!("{:?}", kept()) };
+        assert_eq!(device_in(backup), second);
+
+        // A stray directory is no identity: the one that is kept stays.
+        std::fs::create_dir(home.join("mesh")).unwrap();
+        leave(&cfg, true, false, true).unwrap();
+        assert_eq!(&kept(), std::slice::from_ref(backup));
+
+        std::fs::rename(backup, home.join("mesh")).unwrap();
+        assert_eq!(device_in(&home.join("mesh")), second);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(root_home).unwrap();
+    }
+
+    #[test]
+    fn forgetting_the_root_keeps_no_copy_of_it() {
+        let home = temp("forget-root");
+        let cfg = config_at(&home);
+        create(&cfg, Some("rooty"), 5_000_000).unwrap();
+        leave(&cfg, true, true, false).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         std::fs::remove_dir_all(home).unwrap();
     }
 
