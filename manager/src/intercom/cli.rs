@@ -219,7 +219,8 @@ Lines:
     peers     how many devices are known and connected, then a row for each:
               name, state, address. A device that is not connected shows the
               address being dialled, or the one retried next, and `(+N more)`
-              for its other recorded addresses. An address where no device
+              for its other recorded addresses. Devices with the same name
+              have the start of their fingerprint after it. An address where no device
               has answered is counted as unidentified and listed as `-`
     remote    sessions on other machines that this one can reach
 
@@ -725,13 +726,8 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
             "peers:    {}",
             super::mesh::devices::headline(&devices)
         ));
-        for device in &devices {
+        for (device, name) in devices.iter().zip(super::mesh::devices::labels(&devices)) {
             let p = device.row;
-            let name = if device.name.is_empty() {
-                "-"
-            } else {
-                device.name
-            };
             let paused = if device.paused() && p.state != "paused" { " (paused)" } else { "" };
             let kx = if p.tls_kx.is_empty() {
                 String::new()

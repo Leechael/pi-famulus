@@ -1360,17 +1360,19 @@ fn network_lines(state: &mut TopState, area: Rect) -> Vec<Line<'static>> {
     // One row for each device; the header counts what the tab's badge counts.
     let devices = crate::intercom::mesh::devices::devices(&net.peers);
     let counts = crate::intercom::mesh::devices::headline(&devices);
-    lines.push(Line::from(fit_spans(
-        vec![sp(
-            fg(MUTED).add_modifier(Modifier::BOLD),
-            format!("  PEERS ({counts})"),
-        )],
-        w,
-    )));
+    let mut head = vec![sp(
+        fg(MUTED).add_modifier(Modifier::BOLD),
+        format!("  PEERS ({counts})"),
+    )];
+    if net.mesh.as_ref().is_some_and(|mesh| mesh.is_root) {
+        head.push(sp(fg(DIM), " · this machine is the root"));
+    }
+    lines.push(Line::from(fit_spans(head, w)));
     if devices.is_empty() {
         lines.push(Line::from(sp(fg(DIM), "    (no peers)")));
     } else {
-        for (i, device) in devices.iter().enumerate() {
+        let labels = crate::intercom::mesh::devices::labels(&devices);
+        for (i, (device, name)) in devices.iter().zip(labels).enumerate() {
             let p = device.row;
             let sel = i == state.network_sel;
             let pc = if p.state.starts_with("connected") {
@@ -1379,11 +1381,6 @@ fn network_lines(state: &mut TopState, area: Rect) -> Vec<Line<'static>> {
                 WARN
             } else {
                 MUTED
-            };
-            let name = if device.name.is_empty() {
-                "-"
-            } else {
-                device.name
             };
             let mut addr = device.address_cell();
             if device.paused() && p.state != "paused" {
@@ -5792,7 +5789,7 @@ mod tests {
         let mut state = four_machine_state();
         let text = render(140, 24, &mut state);
         let (head, rows) = peers_section(&text);
-        assert_eq!(head, "PEERS (3 devices, 2 connected)", "{text}");
+        assert_eq!(head, "PEERS (3 devices, 2 connected) · this machine is the root", "{text}");
         assert!(
             text.contains("⁵network 2"),
             "the tab counts connected devices, as the header does:\n{text}"
@@ -5817,6 +5814,30 @@ mod tests {
     }
 
     #[test]
+    fn the_network_tab_tells_two_devices_of_one_name_apart_and_marks_the_root() {
+        let mut state = four_machine_state();
+        let net = state.network.as_mut().unwrap();
+        for row in net.peers.iter_mut().filter(|row| row.name == "minis") {
+            row.name = "cube".into();
+        }
+        net.peers[1].paused = true;
+        for row in net.peers.iter_mut().filter(|row| row.name == "castle") {
+            (row.state, row.paused) = ("paused".into(), true);
+        }
+        net.mesh = Some(crate::proto::MeshDetailStatus { is_root: true, ..Default::default() });
+        let (head, rows) = peers_section(&render(150, 24, &mut state));
+        assert_eq!(head, "PEERS (3 devices, 2 connected) · this machine is the root");
+        assert!(rows[0].starts_with("cube (fp-cube)   connected-outbound"), "{rows:?}");
+        assert!(rows[1].starts_with("cube (fp-minis)  connected-outbound"), "{rows:?}");
+        assert!(rows[1].contains("192.168.50.197:7447 (paused)"), "{rows:?}");
+        assert!(rows[2].starts_with("castle "), "a name of its own stays as it is: {rows:?}");
+        assert!(rows[2].contains(" paused ") && !rows[2].contains("(paused)"), "{rows:?}");
+        state.network.as_mut().unwrap().mesh.as_mut().unwrap().is_root = false;
+        let (head, _) = peers_section(&render(150, 24, &mut state));
+        assert_eq!(head, "PEERS (3 devices, 2 connected)");
+    }
+
+    #[test]
     fn the_network_tab_counts_addresses_no_device_answered_at_apart() {
         let mut state = four_machine_state();
         state.network.as_mut().unwrap().peers.insert(
@@ -5832,7 +5853,7 @@ mod tests {
         let text = render(140, 24, &mut state);
         let (head, rows) = peers_section(&text);
         assert_eq!(
-            head, "PEERS (3 devices, 2 connected, 1 unidentified address)",
+            head, "PEERS (3 devices, 2 connected, 1 unidentified address) · this machine is the root",
             "{text}"
         );
         assert!(text.contains("⁵network 2"), "{text}");

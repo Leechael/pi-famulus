@@ -141,6 +141,23 @@ pub fn devices(rows: &[PeerDetailStatus]) -> Vec<Device<'_>> {
     out
 }
 
+/// What a row shows for each device: its name, with the start of its
+/// fingerprint when another device goes by the same name, as one does that
+/// joined again under a new key.
+pub fn labels(devices: &[Device<'_>]) -> Vec<String> {
+    let shared = |device: &Device<'_>| {
+        devices.iter().filter(|other| other.name.eq_ignore_ascii_case(device.name)).count() > 1
+    };
+    devices
+        .iter()
+        .map(|device| match device.name {
+            "" => "-".to_string(),
+            _ if shared(device) => device.title(),
+            name => name.to_string(),
+        })
+        .collect()
+}
+
 /// The device that `target` names: a name, a fingerprint or the start of
 /// one, or an address of its rows.
 pub fn find<'d, 'a>(devices: &'d [Device<'a>], target: &str) -> Result<&'d Device<'a>, String> {

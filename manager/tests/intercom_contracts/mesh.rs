@@ -3201,6 +3201,53 @@ fn a_pause_keeps_the_link_and_a_paused_device_may_link_again() {
     linked(&root);
 }
 
+/// The root lists two devices named `leaf`: the one that is linked, and the
+/// identity that machine had before it joined again.
+#[test]
+fn revoking_the_former_identity_of_a_name_leaves_its_live_namesake() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let former = Fixture::new();
+    provision_root(&root, "rooty");
+    for member in [&former, &leaf] {
+        join_from(&root, member, "leaf");
+        redeem_member(&root, member);
+    }
+    let (listener, address) = silent_listener();
+    let (gone, live) = (device_fp(&former), device_fp(&leaf));
+    let book = json!({"version":1,"peers":[{
+        "fingerprint":gone, "name":"leaf",
+        "addresses":[{"addr":address,"source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(root.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.start();
+    wait_peer_state(&root, "connected");
+    expect_dial(&listener, "the former identity is dialled");
+    let (_, shown, _) = run_cli(&root, &["mesh", "status"]);
+    for fp in [&gone, &live] {
+        assert!(shown.contains(&format!("leaf ({})", &fp[..12])), "{shown}");
+    }
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "peers", "pause", "leaf"]);
+    assert!(!ok && stderr.contains(&gone[..12]) && stderr.contains(&live[..12]), "{stderr}");
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", &gone]);
+    assert!(ok, "{stderr}");
+    super::mesh::wait_timer(&root, "intercom-mesh-stamp", 250);
+    root.let_pass(250);
+    wait_rows(&root, "the revoked device is still listed", |rows| rows.iter().all(|row| row["fingerprint"] == live.as_str()));
+    dials(&listener);
+    root.let_pass(60_000);
+    assert_eq!(dials(&listener), 0, "the revoked device is still dialled");
+    let rows = peer_rows(&root);
+    assert!(rows.iter().any(|row| row["state"].as_str().unwrap().starts_with("connected")), "{rows:?}");
+    let (_, shown, _) = run_cli(&root, &["mesh", "status"]);
+    assert!(!shown.contains(&live[..12]), "one device has the name now: {shown}");
+}
+
 /// What `pi-famulus mesh reconnect` printed and how it ended.
 fn reconnect_command(fixture: &Fixture) -> (Option<i32>, String, String) {
     let out = fixture.run(&["mesh", "reconnect"]);
