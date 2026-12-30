@@ -2019,6 +2019,12 @@ pub struct RootDevice {
     pub not_after: u64,
 }
 
+impl RootDevice {
+    pub(crate) fn renewal_due(&self, now_ms: u64) -> bool {
+        now_ms > renewal_half_life(self.issued_at, self.not_after)
+    }
+}
+
 /// Read a statement of [`RootAuthority::sign_root_device`].
 pub fn verify_root_device(
     trusted_root_spki: &[u8],
@@ -5097,6 +5103,7 @@ mod tests {
         let stated = read(&signed, now).unwrap();
         assert_eq!(stated.device_fp, fingerprint(device.spki()));
         assert_eq!((stated.issued_at, stated.not_after), (now, now + 7 * DAY));
+        assert!(!stated.renewal_due(now + 3 * DAY) && stated.renewal_due(now + 4 * DAY));
 
         // As with a credential, clocks may differ by the usual allowance.
         assert!(read(&signed, now - SKEW_MS).is_ok());

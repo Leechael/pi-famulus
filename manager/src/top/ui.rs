@@ -5580,6 +5580,7 @@ mod tests {
                 mesh_id: "m1".into(),
                 device_fp: "abcdef1234567890".into(),
                 is_root: true,
+                root_device_fp: "abcdef1234567890".into(),
                 credential_kind: "member".into(),
                 credential_not_after_ms: Some(10_000),
                 renewal_due_at_ms: None,
