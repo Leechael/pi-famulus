@@ -12,11 +12,11 @@ pub mod model;
 pub mod ui;
 
 use crate::client::{self, HelloMode};
-use crate::proto::{RequestKind, UnitOk};
+use crate::proto::{MeshPeerAction, RequestKind, UnitOk};
 use crate::top::collector::{open_detail, CollectView, Tick};
 use crate::top::controller::Controller;
 use crate::top::live::{LiveCmd, LiveMsg};
-use crate::top::model::{AgentComposer, Ask, Chat, CopyRequest, Detail, DetailBody, NodeKind, Tab, TabHit, TopState};
+use crate::top::model::{AgentComposer, Ask, Chat, CopyRequest, Detail, DetailBody, NodeKind, PeerRef, Tab, TabHit, TopState};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     MouseButton, MouseEvent, MouseEventKind,
@@ -81,7 +81,7 @@ impl Drop for CopyJob {
 /// again, with waits of its own: it is given 30s in all, where the key
 /// used to wait 30s for each of its two answers.
 fn ask_bound(ask: &Ask) -> Duration {
-    Duration::from_secs(if *ask == Ask::Reload { 30 } else { 10 })
+    Duration::from_secs(if matches!(ask, Ask::Reload | Ask::Remove { .. }) { 30 } else { 10 })
 }
 
 /// How a request ended. `Ok` is the line to show, or none when the answer
@@ -164,8 +164,32 @@ async fn answer(home: &Path, ask: &Ask) -> Ended {
             Ok(None)
         }
         Ask::Nice { task_id, queued } => nice_or_admit(home, task_id, *queued).await.map(Some),
+        Ask::Peer { action, peer } => client::mesh_peer(home, *action, peer.key()).await.map(Some),
+        Ask::Remove { peer } => remove_peer(home, peer).await.map(Some),
         Ask::Stop { task_id } => stop_task(home, task_id).await.map(|()| Some(format!("stopped {task_id}"))),
     }
+}
+
+/// Takes a peer out of the mesh as `mesh revoke` does, by its fingerprint. An
+/// address of no known device is forgotten, as `mesh peers rm` does.
+async fn remove_peer(home: &Path, peer: &PeerRef) -> Result<String, String> {
+    use crate::intercom::{cli::Options, config::Config, mesh::commands};
+    let (at, removed) = (home.to_path_buf(), peer.clone());
+    let output = tokio::task::spawn_blocking(move || {
+        let cfg = Config::load(&at, &Options::without_overrides())?;
+        if removed.fingerprint.is_empty() {
+            commands::peers_rm(&at, &cfg, &removed.address)
+        } else {
+            commands::revoke(&cfg, Some(&removed.fingerprint), None)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if peer.fingerprint.is_empty() {
+        client::reload_messaging(home).await.map_err(|e| format!("removed {}, but the daemon still dials it: {e}", peer.title))?;
+    }
+    let note = if output.stderr.is_empty() { String::new() } else { format!("; {}", output.stderr) };
+    Ok(format!("removed {}{note}", peer.title))
 }
 
 /// Says what no frame was left to say when the frontend quit
@@ -582,7 +606,7 @@ async fn handle_input(state: &mut TopState, input: Input, home: &Path) -> Result
 pub(crate) const MAX_WHEEL_TICKS: u32 = 64;
 
 pub(crate) fn handle_action(state: &mut TopState, action: Action) {
-    let blocked = state.help || state.confirm_stop.is_some();
+    let blocked = state.help || state.prompt().is_some();
     match action {
         Action::Wheel(_) if blocked => {}
         Action::Wheel(ticks) => {
@@ -591,7 +615,7 @@ pub(crate) fn handle_action(state: &mut TopState, action: Action) {
             }
         }
         Action::Dismiss => state.help = false,
-        _ if state.confirm_stop.is_some() => {}
+        _ if state.prompt().is_some() => {}
         _ if state.help => state.help = false,
         Action::DetailTab(tab) => {
             if let Some(d) = state.detail.as_mut() {
@@ -630,7 +654,7 @@ pub(crate) fn handle_action(state: &mut TopState, action: Action) {
 
 /// The open prompt's text, as typing it key by key would leave it.
 fn set_prompt_text(state: &mut TopState, text: String) {
-    if state.confirm_stop.is_some() {
+    if state.prompt().is_some() {
         return;
     }
     if state.filter_editing {
@@ -675,7 +699,7 @@ async fn handle_key(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
         return Ok(true);
     }
-    if state.confirm_stop.is_some() {
+    if state.prompt().is_some() {
         handle_confirm(state, key);
         return Ok(false);
     }
@@ -697,11 +721,15 @@ async fn handle_key(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<
 fn handle_confirm(state: &mut TopState, key: KeyEvent) {
     match key.code {
         KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-            let task_id = state.confirm_stop.take().unwrap();
-            state.ask(Ask::Stop { task_id });
+            if let Some(task_id) = state.confirm_stop.take() {
+                state.ask(Ask::Stop { task_id });
+            } else if let Some(peer) = state.confirm_remove.take() {
+                state.ask(Ask::Remove { peer });
+            }
         }
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
             state.confirm_stop = None;
+            state.confirm_remove = None;
         }
         _ => {}
     }
@@ -709,7 +737,7 @@ fn handle_confirm(state: &mut TopState, key: KeyEvent) {
 
 fn handle_mouse(state: &mut TopState, ev: MouseEvent) {
     // The wheel never moves the table under the help or stop prompt.
-    let blocked = state.help || state.confirm_stop.is_some();
+    let blocked = state.help || state.prompt().is_some();
     match ev.kind {
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if blocked => {}
         MouseEventKind::ScrollDown => wheel(state, true),
@@ -724,7 +752,7 @@ fn handle_mouse(state: &mut TopState, ev: MouseEvent) {
 }
 
 fn handle_mouse_click(state: &mut TopState, col: u16, row: u16) {
-    if state.confirm_stop.is_some() {
+    if state.prompt().is_some() {
         return;
     }
     if state.help {
@@ -1146,6 +1174,17 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
         // the controller (`Ask`, `AskJob`): none of them waits here.
         KeyCode::Char('r') if state.tab == Tab::Network => state.ask(Ask::Reconnect),
         KeyCode::Char('R') if state.tab == Tab::Network => state.ask(Ask::Reload),
+        KeyCode::Char('d') if state.tab == Tab::Network => match state.selected_peer() {
+            Some((peer, _)) => state.ask(Ask::Peer { action: MeshPeerAction::Reconnect, peer }),
+            None => state.message = Some("select a peer to dial".into()),
+        },
+        KeyCode::Char('P') if state.tab == Tab::Network => match state.selected_peer() {
+            Some((peer, paused)) => {
+                let action = if paused { MeshPeerAction::Resume } else { MeshPeerAction::Pause };
+                state.ask(Ask::Peer { action, peer });
+            }
+            None => state.message = Some("select a peer to pause or resume".into()),
+        },
         KeyCode::Char('c') if state.tab == Tab::Network => {
             if let Some(net) = &state.network {
                 let devices = crate::intercom::mesh::devices::devices(&net.peers);
@@ -1259,7 +1298,29 @@ async fn nice_or_admit(home: &Path, id: &str, queued: bool) -> Result<String, St
     }
 }
 
+/// `x` on the Network tab. Only the root can take a device out of the mesh.
+fn request_remove(state: &mut TopState) {
+    let Some((peer, _)) = state.selected_peer() else {
+        state.message = Some("select a peer to remove".into());
+        return;
+    };
+    let mesh = state.network.as_ref().and_then(|net| net.mesh.as_ref());
+    let own = mesh.is_some_and(|mesh| !peer.fingerprint.is_empty() && mesh.device_fp == peer.fingerprint);
+    if own || peer.state == "self" {
+        state.message = Some("this is this machine; `pi-famulus mesh leave` takes it out of the mesh".into());
+    } else if !peer.fingerprint.is_empty() && !mesh.is_some_and(|mesh| mesh.is_root) {
+        let fp: String = peer.fingerprint.chars().take(12).collect();
+        state.message = Some(format!("only the root machine can remove a device: run `pi-famulus mesh revoke {fp}` there"));
+    } else {
+        state.confirm_remove = Some(peer);
+        state.message = None;
+    }
+}
+
 fn request_stop(state: &mut TopState) {
+    if state.tab == Tab::Network {
+        return request_remove(state);
+    }
     if let Some(n) = state.selected_is_stoppable_task() {
         state.confirm_stop = Some(n.id.clone());
         state.message = None;
@@ -1509,6 +1570,98 @@ mod tests {
         assert!(!home.exists(), "the key created a home or started a daemon");
     }
 
+    /// Two devices named `twin`, one connected and one that is gone, and an
+    /// address where nobody answered, on a root or on a member.
+    fn twins(is_root: bool) -> TopState {
+        let row = |fp: &str, name: &str, address: &str, state: &str| crate::proto::PeerDetailStatus {
+            fingerprint: fp.into(),
+            name: name.into(),
+            address: address.into(),
+            state: state.into(),
+            ..Default::default()
+        };
+        let mut state = TopState::new(1_000, None, None);
+        state.set_tab(Tab::Network);
+        state.network = Some(crate::proto::NetworkStatusOk {
+            mesh: Some(crate::proto::MeshDetailStatus { is_root, device_fp: "e".repeat(64), ..Default::default() }),
+            peers: vec![
+                row(&"a".repeat(64), "twin", "10.0.0.1:7447", "connected-inbound"),
+                row(&"b".repeat(64), "twin", "10.0.0.2:7447", "backoff"),
+                row("", "", "10.0.0.3:7447", "backoff"),
+                row("", "", "10.0.0.4:7447", "self"),
+            ],
+            ..Default::default()
+        });
+        state
+    }
+
+    async fn press_all(state: &mut TopState, codes: &[KeyCode]) {
+        for code in codes {
+            handle_key(state, key(*code), Path::new("/nonexistent")).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn x_removes_the_selected_device_by_its_fingerprint_and_only_once_confirmed() {
+        let x = KeyCode::Char('x');
+        let mut state = twins(true);
+        press_all(&mut state, &[KeyCode::Down, x]).await;
+        assert_eq!(state.prompt().as_deref(), Some("remove twin (bbbbbbbbbbbb) · backoff?"));
+        press_all(&mut state, &[KeyCode::Char('n')]).await;
+        assert!(state.prompt().is_none() && state.asks.is_empty(), "cancelling asks for nothing");
+        press_all(&mut state, &[x, KeyCode::Char('y')]).await;
+        assert!(
+            matches!(&state.asks[..], [Ask::Remove { peer }] if peer.fingerprint == "b".repeat(64)),
+            "{:?}",
+            state.asks
+        );
+        // This machine's own address is not a peer to remove.
+        let mut state = twins(true);
+        press_all(&mut state, &[KeyCode::Down, KeyCode::Down, KeyCode::Down, x]).await;
+        assert!(state.prompt().is_none());
+        assert!(state.message.as_deref().is_some_and(|m| m.contains("this is this machine")), "{:?}", state.message);
+    }
+
+    #[tokio::test]
+    async fn a_member_is_sent_to_the_root_to_remove_a_device_but_may_forget_an_address() {
+        let x = KeyCode::Char('x');
+        let mut state = twins(false);
+        press_all(&mut state, &[KeyCode::Down, x]).await;
+        assert!(state.prompt().is_none() && state.asks.is_empty());
+        assert_eq!(
+            state.message.as_deref(),
+            Some("only the root machine can remove a device: run `pi-famulus mesh revoke bbbbbbbbbbbb` there")
+        );
+        press_all(&mut state, &[KeyCode::Down, x]).await;
+        assert_eq!(state.prompt().as_deref(), Some("remove 10.0.0.3:7447 · backoff?"));
+    }
+
+    #[tokio::test]
+    async fn capital_p_pauses_and_resumes_and_d_dials_the_selected_device() {
+        let mut state = twins(false);
+        state.network.as_mut().unwrap().peers[1].paused = true;
+        let (d, p) = (KeyCode::Char('d'), KeyCode::Char('P'));
+        press_all(&mut state, &[p, KeyCode::Down, p, d]).await;
+        let asked: Vec<_> = state
+            .asks
+            .iter()
+            .map(|ask| match ask {
+                Ask::Peer { action, peer } => (*action, peer.key()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        assert_eq!(
+            asked,
+            [
+                (MeshPeerAction::Pause, a.as_str()),
+                (MeshPeerAction::Resume, b.as_str()),
+                (MeshPeerAction::Reconnect, b.as_str())
+            ]
+        );
+        assert!(!state.paused, "the view goes on refreshing");
+    }
+
     /// The keys of the main view that ask the daemon for something, against
     /// a manager on the home's socket and driven as a frontend drives the
     /// controller. Unix: the tests bind that socket the way a manager does
@@ -1623,6 +1776,9 @@ mod tests {
                                     ("network_status", _) => serde_json::to_value(network()).unwrap(),
                                     ("messaging_reconnect", Some(why)) => serde_json::json!({
                                         "error": {"code": "E_INTERCOM_DISABLED", "message": why},
+                                    }),
+                                    ("mesh_peer", Some(why)) => serde_json::json!({
+                                        "error": {"code": "E_BAD_REQUEST", "message": why},
                                     }),
                                     ("reload_messaging", _) => serde_json::json!({"state": "active"}),
                                     _ => serde_json::json!({}),
@@ -2196,6 +2352,15 @@ mod tests {
                 quit(&mut ctl).await;
                 assert_eq!(said(&ctl), format!("pi-famulus: {name}: pi-famulus is not running\n"));
             }
+        }
+
+        /// A manager that predates `mesh_peer` answers it with a bad request.
+        #[tokio::test]
+        async fn an_earlier_daemon_that_cannot_pause_is_named_as_the_reason() {
+            let earlier = Manager::start("old", &["hello", "network_status", "mesh_peer"], Some("unknown variant")).await;
+            let asked = client::mesh_peer(&earlier.home, MeshPeerAction::Pause, "aa");
+            let error = tokio::time::timeout(Duration::from_secs(5), asked).await.expect("it hangs").unwrap_err();
+            assert!(error.contains("earlier version") && error.contains("pi-famulus upgrade"), "{error}");
         }
 
         /// A reconnect the daemon refuses ends with why.

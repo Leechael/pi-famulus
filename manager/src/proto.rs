@@ -577,6 +577,16 @@ pub enum RequestKind {
     /// local-only, or unavailable. Managers that predate it answer with a
     /// bad-request error for the unknown type.
     MessagingReconnect,
+    /// Stop, resume or skip the wait of dialling one mesh device, named by its
+    /// full fingerprint, or one address where no device is known. Managers
+    /// that predate it answer with a bad-request error for the unknown type.
+    MeshPeer {
+        action: MeshPeerAction,
+        #[serde(default)]
+        fingerprint: String,
+        #[serde(default)]
+        address: String,
+    },
     /// Hot-reload the messaging bridge configuration and identity without
     /// restarting the daemon or interrupting running tasks.
     ReloadMessaging,
@@ -1020,6 +1030,20 @@ pub struct PeerDetailStatus {
     /// The IP address the device's live link comes from or goes to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub remote_ip: String,
+    /// This machine does not dial the device (`mesh peers pause`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshPeerAction {
+    /// Do not dial it. A link that is up stays, and one it opens is taken.
+    Pause,
+    /// Dial it again, now.
+    Resume,
+    /// Dial it now. Resumes it when it is paused.
+    Reconnect,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

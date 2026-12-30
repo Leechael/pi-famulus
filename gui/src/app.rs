@@ -505,8 +505,8 @@ fn footer(engine: &Engine, frame: Signal<Arc<Frame>>) -> View {
         .child(dynamic(move || {
             let (confirm, editing, filter, message, keys, _) = state.get();
             let mut parts: Vec<AnyElement> = Vec::new();
-            if let Some(id) = confirm {
-                parts.push(mono(format!("■ stop {id}?")).text_color(c(ERR)).font_weight(FontWeight::BOLD).into_element());
+            if let Some(asked) = confirm {
+                parts.push(mono(format!("■ {asked}")).text_color(c(ERR)).font_weight(FontWeight::BOLD).into_element());
             } else if editing {
                 let e = e.clone();
                 parts.push(

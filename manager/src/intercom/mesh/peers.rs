@@ -28,6 +28,10 @@ pub struct RecordedPeer {
     pub last_connected_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ip: Option<String>,
+    /// Set by `mesh peers pause`: this machine does not dial the device. An
+    /// earlier version ignores it, and drops it when it writes the book.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +59,16 @@ impl PeerBook {
             |r: &&RecordedPeer| !fingerprint.is_empty() && device_fingerprint(&r.fingerprint).eq_ignore_ascii_case(fingerprint);
         let lists = |r: &&RecordedPeer| r.addresses.iter().any(|a| a.addr == address);
         self.peers.iter().find(of_device).or_else(|| self.peers.iter().find(lists))
+    }
+
+    /// The record of the device `fingerprint`. For an address of no known
+    /// device, the record it was last seen in.
+    fn owner_of(&self, fingerprint: &str, address: &str) -> Option<&RecordedPeer> {
+        if !fingerprint.is_empty() {
+            return self.peers.iter().find(|r| device_fingerprint(&r.fingerprint).eq_ignore_ascii_case(fingerprint));
+        }
+        let seen = |r: &RecordedPeer| r.addresses.iter().find(|a| a.addr == address).map(|a| a.last_seen_ms);
+        self.peers.iter().filter(|r| seen(r).is_some()).max_by_key(|r| seen(r))
     }
 }
 
@@ -243,6 +257,7 @@ pub fn upsert_peer_addr(
                 addresses,
                 last_connected_ms: None,
                 last_ip: None,
+                paused: false,
             });
         }
         true
@@ -283,10 +298,15 @@ pub fn record_connected(
                 addresses: Vec::new(),
                 last_connected_ms: None,
                 last_ip: None,
+                paused: false,
             });
             book.peers.len() - 1
         };
         let peer = &mut book.peers[idx];
+        // Another device has the address now: it was not the one paused.
+        if !peer.fingerprint.is_empty() && !device_fingerprint(&peer.fingerprint).eq_ignore_ascii_case(&fp_norm) {
+            peer.paused = false;
+        }
         if !fp_norm.is_empty() {
             peer.fingerprint = fp_norm;
         }
@@ -321,6 +341,54 @@ pub fn remove_peer(state_dir: &Path, target: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
+/// Stop or resume dialling the device `fp`, or the address `addr` when no
+/// device is known there (`fp` is empty).
+pub fn set_paused(state_dir: &Path, fp: &str, addr: &str, paused: bool, now_ms: u64) -> Result<(), String> {
+    let of_device = |r: &RecordedPeer| !fp.is_empty() && device_fingerprint(&r.fingerprint).eq_ignore_ascii_case(fp);
+    with_locked_book(state_dir, |book| {
+        if !paused {
+            // An address that was paused before its device was known has a
+            // record of its own.
+            let mut addrs: Vec<String> = book.peers.iter().filter(|r| of_device(r)).flat_map(|r| &r.addresses).map(|a| a.addr.clone()).collect();
+            addrs.push(addr.to_string());
+            for r in &mut book.peers {
+                if of_device(r) || (r.fingerprint.is_empty() && r.addresses.iter().any(|a| addrs.contains(&a.addr))) {
+                    r.paused = false;
+                }
+            }
+            return true;
+        }
+        let bare = |r: &RecordedPeer| fp.is_empty() && r.fingerprint.is_empty() && r.addresses.iter().any(|a| a.addr == addr);
+        if let Some(r) = book.peers.iter_mut().find(|r| of_device(r) || bare(r)) {
+            r.paused = true;
+            return true;
+        }
+        // Known from the configuration alone.
+        let mut addresses = Vec::new();
+        if fp.is_empty() {
+            insert_addr(&mut addresses, addr, "config", now_ms);
+        }
+        book.peers.push(RecordedPeer {
+            fingerprint: fp.to_ascii_lowercase(),
+            name: String::new(),
+            addresses,
+            last_connected_ms: None,
+            last_ip: None,
+            paused: true,
+        });
+        true
+    })
+}
+
+/// Forget the device `fp`: its record, with all its addresses.
+pub fn forget_device(state_dir: &Path, fp: &str) -> Result<(), String> {
+    with_locked_book(state_dir, |book| {
+        let before = book.peers.len();
+        book.peers.retain(|peer| !device_fingerprint(&peer.fingerprint).eq_ignore_ascii_case(fp));
+        book.peers.len() != before
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct DialTarget {
     pub peer: MeshPeer,
@@ -331,6 +399,11 @@ pub struct DialTarget {
     /// pinned to, or else the one whose record lists it.
     pub fingerprint: String,
     pub last_seen_ms: Option<u64>,
+    /// The device the peer book has at the address, also where `fingerprint`
+    /// is empty because the configuration gives no key.
+    pub owner: String,
+    /// The device, or the address of no known device, is not to be dialled.
+    pub paused: bool,
 }
 
 /// The fingerprint of the device that `key` names. `mesh.peers` takes the
@@ -382,6 +455,8 @@ pub fn merged_dial_targets(
                 name: recorded.map(|r| r.name.clone()).unwrap_or_default(),
                 fingerprint: key,
                 last_seen_ms: recorded.and_then(|r| r.last_connected_ms),
+                owner: String::new(),
+                paused: false,
             });
         }
     }
@@ -426,11 +501,18 @@ pub fn merged_dial_targets(
                     name: owner.name.clone(),
                     fingerprint: device_fingerprint(&owner.fingerprint),
                     last_seen_ms: Some(addr.last_seen_ms),
+                    owner: String::new(),
+                    paused: false,
                 });
             }
         }
     }
 
+    for target in &mut out {
+        let owner = book.owner_of(&target.fingerprint, &target.peer.address);
+        target.paused = owner.is_some_and(|r| r.paused);
+        target.owner = owner.map_or(target.fingerprint.clone(), |r| device_fingerprint(&r.fingerprint));
+    }
     out
 }
 
@@ -480,6 +562,52 @@ mod tests {
         assert_eq!(book2.peers[0].addresses.len(), 1);
     }
 
+    #[test]
+    fn a_pause_covers_every_address_of_its_device_and_only_resuming_ends_it() {
+        let dir = crate::relay::tests::TempDir::new();
+        std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+        std::fs::write(dir.0.join("mesh/mesh-membership.bin"), b"stub").unwrap();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        for (fp, addr) in [(&a, "10.0.0.1:1"), (&a, "10.0.0.2:1"), (&b, "10.0.0.3:1")] {
+            upsert_peer_addr(&dir.0, fp, "twin", addr, "handshake", 1).unwrap();
+        }
+        // One of them is configured without a key, one only with a key.
+        let configured = [
+            MeshPeer { address: "10.0.0.1:1".into(), key: String::new() },
+            MeshPeer { address: "10.0.0.9:1".into(), key: a.clone() },
+        ];
+        let paused = || -> Vec<String> {
+            let targets = merged_dial_targets(&configured, &load_peers(&dir.0), "");
+            let mut paused: Vec<_> = targets.into_iter().filter(|t| t.paused).map(|t| t.peer.address).collect();
+            paused.sort();
+            paused
+        };
+        assert!(paused().is_empty());
+        set_paused(&dir.0, &a, "", true, 2).unwrap();
+        let all = ["10.0.0.1:1", "10.0.0.2:1", "10.0.0.9:1"];
+        assert_eq!(paused(), all);
+        // Word of the device from another machine, or a link it opens.
+        upsert_peer_addr(&dir.0, &a, "twin", "10.0.0.2:1", "gossip", 3).unwrap();
+        record_connected(&dir.0, &a, "twin", None, &["10.0.0.1:1".into()], "handshake", 4).unwrap();
+        assert_eq!(paused(), all);
+        set_paused(&dir.0, &a, "", false, 5).unwrap();
+        assert!(paused().is_empty());
+        // An address where no device is known, and then the device there.
+        set_paused(&dir.0, "", "10.0.0.7:1", true, 6).unwrap();
+        assert_eq!(paused(), ["10.0.0.7:1"]);
+        upsert_peer_addr(&dir.0, "", "", "10.0.0.7:1", "lan", 7).unwrap();
+        assert_eq!(paused(), ["10.0.0.7:1"], "a LAN beacon does not resume it");
+        set_paused(&dir.0, "", "10.0.0.7:1", false, 8).unwrap();
+        assert!(paused().is_empty());
+        // Another device that takes over a paused address is not paused.
+        set_paused(&dir.0, &b, "", true, 9).unwrap();
+        record_connected(&dir.0, &"c".repeat(64), "new", None, &["10.0.0.3:1".into()], "handshake", 10).unwrap();
+        assert!(paused().is_empty());
+        // A book of an earlier version has no pause.
+        let earlier: RecordedPeer = serde_json::from_str(r#"{"fingerprint":"aa"}"#).unwrap();
+        assert!(!earlier.paused && !serde_json::to_string(&earlier).unwrap().contains("paused"));
+    }
+
     fn record(fp: &str, name: &str, addrs: &[(&str, &str)]) -> RecordedPeer {
         RecordedPeer {
             fingerprint: fp.into(),
@@ -490,6 +618,7 @@ mod tests {
                 .collect(),
             last_connected_ms: None,
             last_ip: None,
+            paused: false,
         }
     }
 

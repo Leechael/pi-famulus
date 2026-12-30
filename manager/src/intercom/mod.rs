@@ -176,6 +176,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
                 tls_kx: String::new(),
                 rtt_ms: None,
                 remote_ip: String::new(),
+                paused: t.paused,
             }
         })
         .collect();
@@ -662,7 +663,7 @@ impl Runtime {
         relay_link::merge(self, &mut rows);
         let book = mesh::peers::load_peers(&self.cfg.state_dir);
         let mesh_dir = self.cfg.state_dir.join("mesh");
-        let (mesh_id_hex, device_fp, is_root, cred_kind, not_after, renewal_due, lan_discovery, peers_live) = {
+        let (mesh_id_hex, device_fp, is_root, cred_kind, not_after, renewal_due, lan_discovery, peers_live, paused) = {
             let state = self.state.lock().unwrap();
             let mesh = &state.mesh;
             let loaded = mesh::identity::load_mesh(&mesh_dir);
@@ -682,6 +683,7 @@ impl Runtime {
                 mesh.renewal_due_at,
                 mesh.lan_discovery.clone(),
                 mesh.peers.clone(),
+                mesh.paused.clone(),
             )
         };
         let mut remote_counts: HashMap<String, usize> = HashMap::new();
@@ -749,18 +751,26 @@ impl Runtime {
             } else {
                 remote_counts.get(name).copied().unwrap_or(0)
             };
+            let paused = paused.contains(&p.address) || paused.contains(&p.fingerprint);
+            // What a dialer last wrote no longer holds for a row it left.
+            let waits = paused && !matches!(p.state.as_str(), "self" | "standby") && !p.state.starts_with("connected");
+            let (state, reason, retry_at_ms) = if waits {
+                ("paused".to_string(), String::new(), None)
+            } else {
+                (p.state.clone(), p.reason.clone(), p.retry_at_ms)
+            };
             peers.push(crate::proto::PeerDetailStatus {
                 name: name.clone(),
                 fingerprint: p.fingerprint.clone(),
                 address: p.address.clone(),
                 all_addrs,
                 source,
-                state: p.state.clone(),
-                reason: p.reason.clone(),
+                state,
+                reason,
                 pinned: p.pinned,
                 configured: p.configured,
                 last_seen_ms,
-                retry_at_ms: p.retry_at_ms,
+                retry_at_ms,
                 remote_sessions: remote_count,
                 tls_kx: p.tls_kx.clone(),
                 rtt_ms: p.rtt_ms,
@@ -769,6 +779,7 @@ impl Runtime {
                     .filter(|r| p.state.starts_with("connected") && r.fingerprint.eq_ignore_ascii_case(&p.fingerprint))
                     .and_then(|r| r.last_ip.clone())
                     .unwrap_or_default(),
+                paused,
             });
         }
         let relay = match &self.cfg.relay {
@@ -839,6 +850,31 @@ impl Runtime {
         };
         peers_wake.notify_one();
         wake.notify_waiters();
+    }
+
+    /// Stop, resume or hurry the dialling of the device `fp`, or of `address`
+    /// when no device is known there.
+    pub async fn mesh_peer(
+        &self,
+        action: crate::proto::MeshPeerAction,
+        fp: String,
+        address: String,
+    ) -> Result<(), String> {
+        let paused = action == crate::proto::MeshPeerAction::Pause;
+        let (state_dir, now) = (self.cfg.state_dir.clone(), self.clock.now_ms());
+        let key = if fp.is_empty() { address.clone() } else { fp.clone() };
+        tokio::task::spawn_blocking(move || mesh::peers::set_paused(&state_dir, &fp, &address, paused, now))
+            .await
+            .map_err(|error| error.to_string())??;
+        let peers_wake = {
+            let mut state = self.state.lock().unwrap();
+            if !paused {
+                state.mesh.redial.insert(key);
+            }
+            state.mesh.peers_wake.clone()
+        };
+        peers_wake.notify_one();
+        Ok(())
     }
 
     pub async fn mesh_transfer_root(self: &Arc<Self>, target: &str) -> Result<(String, String), String> {

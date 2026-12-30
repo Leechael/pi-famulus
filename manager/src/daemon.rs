@@ -2187,6 +2187,9 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::MessagingReconnect => {
             respond(&tx, &id, handle_messaging_reconnect(&state)).await
         }
+        RequestKind::MeshPeer { action, fingerprint, address } => {
+            respond(&tx, &id, handle_mesh_peer(&state, action, fingerprint, address).await).await
+        }
         RequestKind::ReloadMessaging => {
             respond(&tx, &id, handle_reload_messaging(&state).await).await
         }
@@ -4471,6 +4474,23 @@ async fn handle_network_status(state: &Shared) -> Result<NetworkStatusOk, ProtoE
 /// Wake mesh dialers out of backoff. Refuses when mesh is inactive,
 /// messaging failed to start, or messaging is local-only.
 fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
+    dialling_bridge(state)?.mesh_reconnect_now();
+    Ok(UnitOk {})
+}
+
+async fn handle_mesh_peer(
+    state: &Shared,
+    action: MeshPeerAction,
+    fingerprint: String,
+    address: String,
+) -> Result<UnitOk, ProtoError> {
+    let rt = dialling_bridge(state)?;
+    rt.mesh_peer(action, fingerprint, address).await.map_err(|error| ProtoError::new(E_INTERNAL, error))?;
+    Ok(UnitOk {})
+}
+
+/// The bridge that dials the mesh peers and the relay, or why there is none.
+fn dialling_bridge(state: &Shared) -> Result<Arc<crate::intercom::Runtime>, ProtoError> {
     let (rt_slot, error_slot) = {
         let st = state.lock().unwrap();
         (st.intercom_rt.clone(), st.intercom_error.clone())
@@ -4488,8 +4508,7 @@ fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
                     "mesh is inactive; there is nothing to reconnect",
                 ));
             }
-            rt.mesh_reconnect_now();
-            Ok(UnitOk {})
+            Ok(rt)
         }
         None => {
             let error = error_slot

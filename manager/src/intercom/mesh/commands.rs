@@ -35,7 +35,7 @@ impl std::fmt::Debug for CommandOutput {
 }
 
 impl CommandOutput {
-    fn line(text: impl Into<String>) -> Self {
+    pub fn line(text: impl Into<String>) -> Self {
         Self {
             stdout: text.into(),
             stderr: String::new(),
@@ -955,7 +955,12 @@ pub fn revoke(
     authority
         .revoke_fingerprint(&wanted)
         .map_err(|error| error.to_string())?;
-    Ok(CommandOutput::line(format!("revoked {wanted}")))
+    // The daemon dials no revoked device, so the record is of no more use.
+    let mut output = CommandOutput::line(format!("revoked {wanted}"));
+    if let Err(error) = super::peers::forget_device(&config.state_dir, &wanted) {
+        output.stderr = format!("its addresses stay in the peer book, which could not be changed: {error}");
+    }
+    Ok(output)
 }
 
 /// Give a device another name in the root's registry. `device` is a member

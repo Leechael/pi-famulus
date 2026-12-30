@@ -290,6 +290,77 @@ pub async fn reload_messaging(home: &Path) -> Result<Option<ReloadMessagingOk>, 
 /// starts dials at once. "Not running" is said only when nothing listens on
 /// the manager socket; any other failure to reach the manager is passed on.
 pub async fn reconnect_messaging(home: &Path) -> Result<String, String> {
+    let mut conn = running_manager(home, "reconnect").await?;
+    // Read before asking: the request changes these states at once. A
+    // daemon that predates `network_status` still reconnects.
+    let before = conn
+        .roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus)
+        .await
+        .ok();
+    conn.roundtrip::<UnitOk>(RequestKind::MessagingReconnect)
+        .await
+        .map_err(|error| refused("reconnect", &error))?;
+    reconnect_summary(before.as_ref())
+}
+
+/// Stop, resume or hurry the dialling of one mesh device: `mesh peers pause`,
+/// `mesh peers resume` and `mesh reconnect <device>`, and the keys of the
+/// Network tab of `top`. `target` is a name, a fingerprint or the start of
+/// one, or an address.
+pub async fn mesh_peer(home: &Path, action: MeshPeerAction, target: &str) -> Result<String, String> {
+    use crate::intercom::mesh::devices;
+    let verb = match action {
+        MeshPeerAction::Pause => "pause",
+        MeshPeerAction::Resume => "resume",
+        MeshPeerAction::Reconnect => "reconnect",
+    };
+    let mut conn = running_manager(home, verb).await?;
+    let net = conn
+        .roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus)
+        .await
+        .map_err(|error| refused(verb, &error))?;
+    let devices = devices::devices(&net.peers);
+    let device = devices::find(&devices, target)?;
+    let (title, connected, paused) = (device.title(), device.connected(), device.paused());
+    if device.row.state == "self" {
+        return Err(format!("{title} is this machine"));
+    }
+    if action != MeshPeerAction::Pause && !connected && device.rows.iter().all(|row| row.address.is_empty()) {
+        return Err(format!("no address is recorded for {title}: this machine cannot dial it"));
+    }
+    let request = RequestKind::MeshPeer {
+        action,
+        fingerprint: device.fingerprint().to_string(),
+        address: device.row.address.clone(),
+    };
+    conn.roundtrip::<UnitOk>(request).await.map_err(|error| {
+        if error.starts_with(crate::proto::E_BAD_REQUEST) {
+            format!("cannot {verb}: the running daemon is an earlier version that has no such request; `pi-famulus upgrade` replaces it")
+        } else {
+            refused(verb, &error)
+        }
+    })?;
+    Ok(match action {
+        MeshPeerAction::Pause if connected => format!("paused {title}: its link stays, and it is not dialled again after that"),
+        MeshPeerAction::Pause => format!("paused {title}: it is no longer dialled"),
+        _ if connected && paused => format!("resumed {title}, which is connected"),
+        _ if connected => format!("{title} is already connected"),
+        _ if paused => format!("resumed {title}: dialling it now"),
+        _ => format!("reconnect requested for {title}"),
+    })
+}
+
+/// The daemon's sentence says why; its code adds nothing for a reader.
+fn refused(verb: &str, error: &str) -> String {
+    let reason = ["E_INTERCOM_DISABLED: ", "E_INTERCOM_UNAVAILABLE: "]
+        .iter()
+        .find_map(|code| error.strip_prefix(code))
+        .unwrap_or(error);
+    format!("cannot {verb}: {reason}")
+}
+
+/// A connection to the daemon that runs, or why there is none to `verb` with.
+async fn running_manager(home: &Path, verb: &str) -> Result<Conn, String> {
     let stream = crate::ipc::connect(home)
         .await
         .map_err(|error| match error.kind() {
@@ -299,32 +370,15 @@ pub async fn reconnect_messaging(home: &Path) -> Result<String, String> {
                 "pi-famulus daemon is not running; start it with 'pi-famulus serve'".to_string()
             }
             _ => format!(
-                "cannot reconnect: connect {}: {error}",
+                "cannot {verb}: connect {}: {error}",
                 lifecycle::socket_path(home).display()
             ),
         })?;
     // A manager that answers, if only to refuse, is running: what it said
     // is the reason, and starting another would not help.
-    let mut conn = say_hello(stream, &HelloMode::Cli)
+    say_hello(stream, &HelloMode::Cli)
         .await
-        .map_err(|error| format!("cannot reconnect: {error}"))?;
-    // Read before asking: the request changes these states at once. A
-    // daemon that predates `network_status` still reconnects.
-    let before = conn
-        .roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus)
-        .await
-        .ok();
-    conn.roundtrip::<UnitOk>(RequestKind::MessagingReconnect)
-        .await
-        .map_err(|error| {
-            // The daemon's sentence says why; its code adds nothing for a reader.
-            let reason = ["E_INTERCOM_DISABLED: ", "E_INTERCOM_UNAVAILABLE: "]
-                .iter()
-                .find_map(|code| error.strip_prefix(code))
-                .unwrap_or(&error);
-            format!("cannot reconnect: {reason}")
-        })?;
-    reconnect_summary(before.as_ref())
+        .map_err(|error| format!("cannot {verb}: {error}"))
 }
 
 /// What an accepted reconnect covers, from the status read just before it.
@@ -336,7 +390,12 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
         return Ok("reconnect requested for mesh peers and relay".into());
     };
     let mut targets = Vec::new();
-    let (peers, connected) = peers_to_reconnect(&net.peers);
+    let (peers, connected, paused) = peers_to_reconnect(&net.peers);
+    let skipped = match paused {
+        0 => String::new(),
+        1 => "1 paused peer is skipped".to_string(),
+        n => format!("{n} paused peers are skipped"),
+    };
     if peers > 0 {
         let plural = if peers == 1 { "" } else { "s" };
         targets.push(format!("{peers} mesh peer{plural} ({connected} connected)"));
@@ -356,11 +415,15 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
     }
     if targets.is_empty() {
         let relay = unreadable.unwrap_or_else(|| "no relay is configured".into());
+        let skipped = if paused > 0 { format!("; {skipped}") } else { skipped };
         return Err(format!(
-            "nothing to reconnect: no mesh peer to dial and {relay}"
+            "nothing to reconnect: no mesh peer to dial and {relay}{skipped}"
         ));
     }
-    let asked = format!("reconnect requested for {}", targets.join(" and "));
+    let mut asked = format!("reconnect requested for {}", targets.join(" and "));
+    if paused > 0 {
+        asked = format!("{asked}; {skipped}");
+    }
     Ok(match unreadable {
         Some(relay) => format!("{asked}; {relay}"),
         None => asked,
@@ -374,20 +437,22 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
 /// a row with a link or an address, other than this machine's own address
 /// (`self`) and one that is not tried again, because its key gives no pin
 /// (`backoff` without a time to retry at). Asking for a reconnect does
-/// nothing for a device without such a row.
-fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize) {
+/// nothing for a device without such a row. The last number is how many are
+/// left out because they are paused.
+fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize, usize) {
     let dialled = |row: &&PeerDetailStatus| match row.state.as_str() {
         "self" => false,
         "backoff" if row.retry_at_ms.is_none() => false,
         state => state.starts_with("connected") || !row.address.is_empty(),
     };
-    let peers: Vec<_> = crate::intercom::mesh::devices::devices(rows)
+    let (paused, peers): (Vec<_>, Vec<_>) = crate::intercom::mesh::devices::devices(rows)
         .into_iter()
         .filter(|device| device.rows.iter().any(dialled))
-        .collect();
+        .partition(|device| device.paused() && !device.connected());
     (
         peers.len(),
         peers.iter().filter(|device| device.connected()).count(),
+        paused.len(),
     )
 }
 
@@ -1786,6 +1851,20 @@ mod reconnect_tests {
                 "1 mesh peer (0 connected)".into()
             )
         );
+    }
+
+    #[test]
+    fn paused_peers_are_left_out_and_counted() {
+        let paused = |fingerprint: &str| PeerDetailStatus {
+            paused: true,
+            ..row(fingerprint, "10.0.0.5:7447", "paused")
+        };
+        let asked = |peers| reconnect_summary(Some(&NetworkStatusOk { peers, ..Default::default() }));
+        assert_eq!(
+            asked(vec![paused("cc"), paused("dd"), row("bb", "10.0.0.3:7447", "backoff")]).unwrap(),
+            "reconnect requested for 1 mesh peer (0 connected); 2 paused peers are skipped"
+        );
+        assert_eq!(asked(vec![paused("cc")]).unwrap_err(), format!("{NOTHING}; 1 paused peer is skipped"));
     }
 
     #[test]
