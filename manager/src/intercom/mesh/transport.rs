@@ -446,12 +446,32 @@ pub async fn supervise(rt: Shared) {
             continue;
         }
         let Some(local) = snapshot.local else {
+            report_lost_identity(&rt);
             set_inactive(&rt, snapshot.reason);
             wait_stamp_or_stop(&rt, &mut stop, &snapshot.stamp).await;
             continue;
         };
         run(rt.clone(), local, &work).await;
     }
+}
+
+/// Says so in the log when the identity this bridge runs with is no longer
+/// on disk. Whatever removed it, the machine is out of the mesh from here on.
+pub(in crate::intercom) fn report_lost_identity(rt: &Shared) {
+    let device = {
+        let state = rt.state.lock().unwrap();
+        let local = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok());
+        local.map(|local| fingerprint(local.device_spki()))
+    };
+    let dir = rt.cfg.state_dir.join("mesh");
+    let (Some(device), MeshIdentity::Absent) = (device, load_mesh(&dir)) else {
+        return;
+    };
+    mesh_log(&format!(
+        "[{}] the mesh identity of device {device} is gone from {}: this machine is no longer in the mesh and must join it again (`mesh join`)",
+        crate::proto::now_ms(),
+        dir.display()
+    ));
 }
 
 /// Receipts are owed to devices of the mesh this machine is in, the one

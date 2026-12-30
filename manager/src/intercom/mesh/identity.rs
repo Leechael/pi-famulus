@@ -1687,6 +1687,48 @@ pub(super) fn forget_mesh(dir: &Path, _lock: &RegistryLock) -> Result<(), Identi
     Ok(())
 }
 
+/// `mesh leave` keeps the identity it takes away in `mesh-left-<epoch ms>`,
+/// next to the mesh directory. Nothing loads an identity from there.
+const LEFT_PREFIX: &str = "mesh-left-";
+
+/// The identities that `mesh leave` kept, with the time of each, newest first.
+pub fn left_identities(state_dir: &Path) -> Vec<(u64, PathBuf)> {
+    let mut kept: Vec<(u64, PathBuf)> = std::fs::read_dir(state_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let left_at = entry.file_name().to_str()?.strip_prefix(LEFT_PREFIX)?.parse().ok()?;
+            entry.file_type().ok()?.is_dir().then(|| (left_at, entry.path()))
+        })
+        .collect();
+    kept.sort_unstable_by(|a, b| b.cmp(a));
+    kept
+}
+
+/// Take the identity out of use but keep it, readable by its owner only.
+/// The one kept before is deleted once this one is in its place.
+pub(super) fn set_mesh_aside(
+    dir: &Path,
+    _lock: &RegistryLock,
+    now_ms: u64,
+) -> Result<PathBuf, IdentityError> {
+    let parent = dir.parent().ok_or(IdentityError::Io)?;
+    let earlier = left_identities(parent);
+    // Never the name of one that is there: two may be left within a millisecond.
+    let left_at = earlier.first().map_or(now_ms, |(last, _)| now_ms.max(last + 1));
+    let kept = parent.join(format!("{LEFT_PREFIX}{left_at}"));
+    private_dir(dir)?;
+    std::fs::rename(dir, &kept).map_err(|_| IdentityError::Io)?;
+    sync_directory(parent)?;
+    for (_, old) in earlier {
+        if let Err(error) = std::fs::remove_dir_all(&old) {
+            eprintln!("could not remove {}: {error}", old.display());
+        }
+    }
+    Ok(kept)
+}
+
 /// Restore a root backup. Reuse a same-mesh device key and name, or provision
 /// a new device in a clean home; issue a fresh Member credential either way.
 pub fn restore_root(

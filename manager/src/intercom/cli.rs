@@ -392,7 +392,12 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
             let text = if json {
                 serde_json::to_string_pretty(&net).map_err(|e| e.to_string())?
             } else {
-                format_network_status(&net)
+                let mut text = format_network_status(&net);
+                if let Some(note) = left_note(cfg, &net) {
+                    text.push('\n');
+                    text.push_str(&note);
+                }
+                text
             };
             super::mesh::commands::CommandOutput {
                 stdout: text,
@@ -535,7 +540,21 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
             force,
         } => {
             should_reload = true;
-            super::mesh::commands::leave(cfg, yes, forget_root, force)?
+            let device = own_fingerprint(cfg);
+            let left = super::mesh::commands::leave(cfg, yes, forget_root, force);
+            crate::lifecycle::log_line(
+                home,
+                &format!(
+                    "mesh leave (yes={yes} forget-root={forget_root} force={force}) by {}, version {}, device {device}: {}",
+                    invoked_by(),
+                    crate::VERSION,
+                    match &left {
+                        Ok(output) => &output.stdout,
+                        Err(error) => error,
+                    }
+                ),
+            );
+            left?
         }
     };
     if should_reload {
@@ -550,6 +569,55 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
         crate::out::line(&output.stdout);
     }
     Ok(())
+}
+
+/// The fingerprint of this machine's device, for the log.
+fn own_fingerprint(cfg: &Config) -> String {
+    use super::mesh::identity::{fingerprint, load_mesh, MeshIdentity};
+    match load_mesh(&cfg.state_dir.join("mesh")) {
+        MeshIdentity::Ready(loaded) => fingerprint(loaded.device.spki()),
+        MeshIdentity::Absent => "none".into(),
+        MeshIdentity::Corrupt(reason) => format!("unreadable ({reason})"),
+    }
+}
+
+/// This process and the programs that started it, nearest first. Programs
+/// only: the arguments of a shell can hold an invite or a passphrase.
+fn invoked_by() -> String {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut chain = format!("pid {}", std::process::id());
+    #[cfg(unix)]
+    {
+        let mut pid = std::os::unix::process::parent_id();
+        for _ in 0..8 {
+            if pid <= 1 {
+                break;
+            }
+            let shown = crate::sys::command_std("ps")
+                .args(["-o", "ppid=", "-o", "comm=", "-p", &pid.to_string()])
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+                .unwrap_or_default();
+            let (parent, program) = shown.split_once(char::is_whitespace).unwrap_or(("", "?"));
+            let program: String = program.trim().chars().filter(|ch| !ch.is_control()).collect();
+            chain.push_str(&format!(" < {pid} {program}"));
+            pid = parent.parse().unwrap_or(0);
+        }
+    }
+    chain
+}
+
+/// Why this machine has no mesh identity, when one that it left is kept.
+fn left_note(cfg: &Config, net: &crate::proto::NetworkStatusOk) -> Option<String> {
+    if net.mesh.as_ref().is_some_and(|mesh| !mesh.device_fp.is_empty()) {
+        return None;
+    }
+    let (left_at, kept) = super::mesh::identity::left_identities(&cfg.state_dir).into_iter().next()?;
+    Some(format!(
+        "left mesh: {} by `mesh leave`; the identity is kept in {}",
+        crate::fmt::datetime(left_at),
+        kept.display()
+    ))
 }
 
 fn format_rtt_ms(ms: u64) -> String {

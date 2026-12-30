@@ -271,6 +271,20 @@ fn wait_messaging(fixture: &Fixture, state: &str, mesh_state: &str, daemon_ms: u
     })
 }
 
+fn manager_log(fixture: &Fixture) -> String {
+    fs::read_to_string(fixture.root.join("manager/manager.log")).unwrap()
+}
+
+/// How often the log says that `device` lost its identity.
+fn identity_lost(log: &str, device: &str) -> usize {
+    let lost = format!("the mesh identity of device {device} is gone from ");
+    log.lines().filter(|line| line.contains(&lost) && line.contains("must join it again")).count()
+}
+
+fn text(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// `mesh init`, `mesh leave` and `mesh import-root` run in a process of
 /// their own and write the identity on disk; the running daemon's bridge
 /// loaded its identity when it started. Each command asks the daemon to
@@ -371,7 +385,19 @@ fn mesh_join_and_leave_connect_and_disconnect_the_running_daemon() {
         root.tick_within(&deadline);
     }
 
+    let device = mesh_status(&leaf)["mesh"]["device_fp"].as_str().unwrap().to_string();
+    assert!(!text(&leaf.run(&["mesh", "status"])).contains("left mesh:"));
     assert_cli_ok(&leaf.run(&["mesh", "leave", "--yes"]));
+    // The log says who left the mesh, and that the daemon lost its identity.
+    let log = manager_log(&leaf);
+    let left: Vec<&str> = log.lines().filter(|line| line.contains("mesh leave (yes=true")).collect();
+    let [left] = left[..] else { panic!("{log}") };
+    assert!(left.contains(&device), "{left}");
+    assert!(left.contains(&format!(" < {} ", std::process::id())), "the program that ran it: {left}");
+    assert_eq!(identity_lost(&log, &device), 1, "{log}");
+    // `mesh status` says why there is no identity, and where it went.
+    let shown = text(&leaf.run(&["mesh", "status"]));
+    assert!(shown.contains("left mesh:") && shown.contains("state/mesh-left-"), "{shown}");
     let status = wait_messaging(&leaf, "inactive", "inactive", 0);
     assert_eq!(status["error"], "mesh identity is missing", "{status}");
     assert_eq!(status["connected_peers"], 0, "{status}");
@@ -399,12 +425,16 @@ fn an_identity_changed_behind_the_daemon_is_noticed_within_a_poll() {
     wait_messaging(&fixture, "active", "active", 0);
     let listening = super::mesh::wait_listening(&fixture);
 
+    let device = mesh_status(&fixture)["mesh"]["device_fp"].as_str().unwrap().to_string();
+    assert_eq!(identity_lost(&manager_log(&fixture), &device), 0);
     fs::remove_dir_all(fixture.root.join("state/mesh")).unwrap();
     assert_eq!(messaging(&fixture)["mesh_state"], "active");
     super::mesh::wait_timer(&fixture, "intercom-mesh-stamp", 250);
     fixture.let_pass(250);
     wait_messaging(&fixture, "localOnly", "inactive", 0);
     assert!(TcpStream::connect(&listening).is_err(), "the mesh it left still listens on {listening}");
+    let log = manager_log(&fixture);
+    assert_eq!(identity_lost(&log, &device), 1, "{log}");
     assert_eq!(fixture.daemon_pid(), pid, "the daemon was restarted");
 }
 

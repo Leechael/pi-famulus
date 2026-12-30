@@ -498,6 +498,9 @@ impl Running {
     pub async fn shutdown_for_handover(self) -> Vec<CarriedInjection> {
         let runtime = self.runtime.clone();
         self.shutdown().await;
+        // The bridge that starts next never had an identity that is gone by
+        // now, so this one says it was lost.
+        mesh::transport::report_lost_identity(&runtime);
         let settled = tokio::time::timeout(Duration::from_secs(2), async {
             while runtime.state.lock().unwrap().incoming.injecting() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
