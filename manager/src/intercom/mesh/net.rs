@@ -350,7 +350,9 @@ pub fn encode_beacon(mesh_id_hex: &str, device_fp: &str, port: u16) -> Option<Ve
     (bytes.len() <= BEACON_MAX_BYTES).then_some(bytes)
 }
 
-pub fn decode_beacon(bytes: &[u8], own_mesh_id_hex: &str, own_device_fp: &str) -> Option<u16> {
+/// The port a beacon of another device of this mesh names, and the start of
+/// the fingerprint that device gives itself.
+pub fn decode_beacon(bytes: &[u8], own_mesh_id_hex: &str, own_device_fp: &str) -> Option<(u16, String)> {
     if bytes.len() > BEACON_MAX_BYTES {
         return None;
     }
@@ -367,7 +369,7 @@ pub fn decode_beacon(bytes: &[u8], own_mesh_id_hex: &str, own_device_fp: &str) -
     if beacon.device.eq_ignore_ascii_case(prefix16(own_device_fp)) {
         return None;
     }
-    Some(beacon.port)
+    Some((beacon.port, beacon.device.to_ascii_lowercase()))
 }
 
 #[cfg(unix)]
@@ -449,7 +451,7 @@ mod tests {
         let dev_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
         let bytes = encode_beacon(mesh, dev_a, 7447).unwrap();
-        assert_eq!(decode_beacon(&bytes, mesh, dev_b), Some(7447));
+        assert_eq!(decode_beacon(&bytes, mesh, dev_b), Some((7447, prefix16(dev_a).to_string())));
         assert_eq!(decode_beacon(&bytes, mesh, dev_a), None);
         assert_eq!(decode_beacon(&bytes, other_mesh, dev_b), None);
         assert_eq!(decode_beacon(b"not-json", mesh, dev_b), None);

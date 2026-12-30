@@ -1190,6 +1190,12 @@ impl RootAuthority {
         Ok(registry.device_revoked(device_spki))
     }
 
+    /// The fingerprints of the devices the registry revokes.
+    pub fn revoked_devices(&self) -> std::collections::HashSet<String> {
+        let entries = self.registry.revoked.iter();
+        entries.map(|entry| super::peers::device_fingerprint(entry)).collect()
+    }
+
     /// The name the registry holds for a device, unless it is revoked.
     pub fn member_name(&self, device_spki: &[u8]) -> Option<String> {
         self.list()

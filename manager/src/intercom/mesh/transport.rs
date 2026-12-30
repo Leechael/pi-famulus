@@ -15,7 +15,7 @@ use crate::intercom::link::LinkId;
 use crate::intercom::{str_field, Shared, State};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -537,9 +537,8 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             peer.address
         ));
     }
-    let book = super::peers::load_peers(&rt.cfg.state_dir);
-    let initial_targets = super::peers::merged_dial_targets(&static_peers, &book, &own_fp);
-    let registered = registered_names(local.identity_dir());
+    let Registered { names: registered, revoked } = registered(local.identity_dir());
+    let initial_targets = dial_targets(&rt, &static_peers, &own_fp, &revoked);
     {
         let mut state = rt.state.lock().unwrap();
         state.mesh.state = "active".into();
@@ -609,18 +608,9 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             listener_loop(rt, local, listen, inbound, work).await;
         }));
     }
-    let mut dialers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut dialers: HashMap<String, Dialer> = HashMap::new();
     for target in initial_targets {
-        let addr = target.peer.address.clone();
-        let rt = rt.clone();
-        let local = local.clone();
-        let work = work.clone();
-        dialers.insert(
-            addr,
-            tokio::spawn(async move {
-                dialer_loop(rt, local, target.peer, work).await;
-            }),
-        );
+        dialers.insert(target.peer.address.clone(), Dialer::start(&rt, &local, target.peer, work));
     }
     if rt.cfg.lan_discovery_enabled()
         && !super::net::lan_discovery_disabled_by_env()
@@ -663,9 +653,9 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             _ = rt.clock.sleep("intercom-mesh-stamp", Duration::from_millis(250)) => {}
         }
     }
-    for (_, task) in dialers {
-        task.abort();
-        let _ = task.await;
+    for (_, dialer) in dialers {
+        dialer.abort();
+        let _ = dialer.task.await;
     }
     for task in tasks {
         task.abort();
@@ -734,6 +724,11 @@ async fn take_registry_change(rt: &Shared) -> bool {
         state.mesh.stamp = current;
         name_devices_from_registry(&mut state, &root.list());
         state.mesh.renew_wake.notify_one();
+        // A device revoked now is no longer dialled or listed either.
+        let revoked = root.revoked_devices();
+        if state.mesh.peers.iter().any(|row| revoked.contains(&row.fingerprint)) {
+            state.mesh.peers_wake.notify_one();
+        }
         true
     });
     taken.await.unwrap_or(false)
@@ -885,31 +880,71 @@ fn end_link(state: &mut State, peer_id: [u8; 32]) -> bool {
     true
 }
 
+/// The dialer of one address, and the key it was started with.
+struct Dialer {
+    key: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Dialer {
+    fn start(rt: &Shared, local: &Arc<LocalIdentity>, peer: MeshPeer, work: &Arc<MeshWork>) -> Self {
+        let (rt, local, work) = (rt.clone(), local.clone(), work.clone());
+        Self {
+            key: peer.key.clone(),
+            task: tokio::spawn(async move { dialer_loop(rt, local, peer, work).await }),
+        }
+    }
+
+    fn abort(&self) {
+        self.task.abort();
+    }
+}
+
+/// The addresses to dial: the configured ones and those in the peer book,
+/// without those of the devices this root has `revoked`. An address that a
+/// revoked device shares with another device is dialled for the other one.
+fn dial_targets(
+    rt: &Shared,
+    static_peers: &[MeshPeer],
+    own_fp: &str,
+    revoked: &HashSet<String>,
+) -> Vec<super::peers::DialTarget> {
+    let mut book = super::peers::load_peers(&rt.cfg.state_dir);
+    book.peers
+        .retain(|peer| !revoked.contains(&super::peers::device_fingerprint(&peer.fingerprint)));
+    let mut targets = super::peers::merged_dial_targets(static_peers, &book, own_fp);
+    targets.retain(|target| !revoked.contains(&target.fingerprint));
+    targets
+}
+
 fn sync_dynamic_dialers(
     rt: &Shared,
     local: &Arc<LocalIdentity>,
     static_peers: &[MeshPeer],
     own_fp: &str,
     work: &Arc<MeshWork>,
-    dialers: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    dialers: &mut HashMap<String, Dialer>,
 ) {
-    let book = super::peers::load_peers(&rt.cfg.state_dir);
-    let targets = super::peers::merged_dial_targets(static_peers, &book, own_fp);
-    let registered = registered_names(&rt.cfg.state_dir.join("mesh"));
+    let Registered { names: registered, revoked } = registered(&rt.cfg.state_dir.join("mesh"));
+    let targets = dial_targets(rt, static_peers, own_fp, &revoked);
     let wanted: HashMap<String, super::peers::DialTarget> = targets
         .into_iter()
         .map(|t| (t.peer.address.clone(), t))
         .collect();
-    dialers.retain(|addr, task| {
-        if wanted.contains_key(addr) {
-            true
-        } else {
-            task.abort();
-            false
+    dialers.retain(|addr, dialer| {
+        // A dialer that pins the address to a device it no longer belongs to
+        // would refuse the one that has it now.
+        let keep = wanted
+            .get(addr)
+            .is_some_and(|target| dialer.key.is_empty() || dialer.key == target.peer.key);
+        if !keep {
+            dialer.abort();
         }
+        keep
     });
     {
         let mut state = rt.state.lock().unwrap();
+        state.mesh.peers.retain(|row| !revoked.contains(&row.fingerprint));
         state
             .mesh
             .address_owner
@@ -969,12 +1004,7 @@ fn sync_dynamic_dialers(
     }
     for (addr, target) in wanted {
         if let std::collections::hash_map::Entry::Vacant(e) = dialers.entry(addr) {
-            let rt = rt.clone();
-            let local = local.clone();
-            let work = work.clone();
-            e.insert(tokio::spawn(async move {
-                dialer_loop(rt, local, target.peer, work).await;
-            }));
+            e.insert(Dialer::start(rt, local, target.peer, work));
         }
     }
 }
@@ -1026,12 +1056,17 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
                 _ = &mut sleep => break,
                 res = sock.recv_from(&mut buf) => {
                     if let Ok((n, src)) = res {
-                        if let Some(peer_port) = super::net::decode_beacon(&buf[..n], &mesh_hex, &dev_hex) {
+                        if let Some((peer_port, device)) = super::net::decode_beacon(&buf[..n], &mesh_hex, &dev_hex) {
                             let peer_addr = super::net::format_host_port(src.ip(), peer_port);
                             let state_dir = rt.cfg.state_dir.clone();
                             let now_ms = rt.clock.now_ms();
                             let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
                             let _ = tokio::task::spawn_blocking(move || {
+                                // A device that was revoked goes on announcing itself.
+                                let revoked = registered(&state_dir.join("mesh")).revoked;
+                                if device.len() == 16 && revoked.iter().any(|fp| fp.starts_with(&device)) {
+                                    return;
+                                }
                                 let _ = super::peers::upsert_runtime_peer_addr(&state_dir, "", "", &peer_addr, "lan", now_ms);
                             }).await;
                             peers_wake.notify_one();
@@ -1366,22 +1401,31 @@ fn own_name_is_new(state: &mut State, members: &[identity::MemberInfo]) -> bool 
     new
 }
 
-/// On the root, the name its registry has for each member, by fingerprint.
-/// Empty on any other machine. The root lists the addresses of a member it
-/// has no link to under this name, not under the one in its peer book.
-fn registered_names(dir: &Path) -> HashMap<String, String> {
+/// What the root's registry says of the other devices. Empty on any machine
+/// that is not the root.
+#[derive(Default)]
+struct Registered {
+    /// The name of each member, by fingerprint. The root lists the addresses
+    /// of a member it has no link to under this name, not under the one in
+    /// its peer book.
+    names: HashMap<String, String>,
+    /// The fingerprints of the revoked devices.
+    revoked: HashSet<String>,
+}
+
+fn registered(dir: &Path) -> Registered {
     if !root_key_present(dir) {
-        return HashMap::new();
+        return Registered::default();
     }
-    let members = RootAuthority::load(dir)
-        .map(|root| root.list())
-        .unwrap_or_default();
-    let named = members.into_iter().map(|member| {
+    let Ok(root) = RootAuthority::load(dir) else {
+        return Registered::default();
+    };
+    let named = root.list().into_iter().map(|member| {
         let fp = fingerprint(&member.spki);
         let name = shown_name(&fp, &member.name);
         (fp, name)
     });
-    named.collect()
+    Registered { names: named.collect(), revoked: root.revoked_devices() }
 }
 
 fn write_membership_under_gate<T, E>(
@@ -4209,7 +4253,10 @@ async fn tell_endpoints(
     let listen = rt.cfg.effective_mesh_listen().to_string();
     let (addrs, known) = tokio::task::spawn_blocking(move || {
         let addrs = super::net::advertised_addrs(&listen, bound);
-        (addrs, gossip(super::peers::load_peers(&state_dir)))
+        let revoked = registered(&state_dir.join("mesh")).revoked;
+        let mut book = super::peers::load_peers(&state_dir);
+        book.peers.retain(|peer| !revoked.contains(&peer.fingerprint));
+        (addrs, gossip(book))
     })
     .await
     .unwrap_or_default();
@@ -4326,7 +4373,10 @@ async fn handle_mesh_endpoints(
             );
             any = true;
         }
-        for (kfp, kname, kaddrs) in gossip_rows {
+        // The other machines are not told of a revocation and go on passing
+        // the device on.
+        let revoked = registered(&state_dir.join("mesh")).revoked;
+        for (kfp, kname, kaddrs) in gossip_rows.into_iter().filter(|(kfp, ..)| !revoked.contains(kfp)) {
             for kaddr in kaddrs {
                 let _ = super::peers::upsert_runtime_peer_addr(
                     &state_dir, &kfp, &kname, &kaddr, "gossip", now_ms,
@@ -4445,6 +4495,9 @@ fn reload_live_identity_from_disk(
         mesh_log(&format!("the new root could not ask its registry about the devices it is linked to, and keeps their links: {error}"));
     }
     end_revoked(rt, revoked);
+    // Nor does a new root dial or list a device that registry revokes.
+    let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
+    peers_wake.notify_one();
     Ok(())
 }
 
@@ -6286,6 +6339,70 @@ mod tests {
             2,
             "and carry its fingerprint"
         );
+        for (_, task) in dialers {
+            task.abort();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// A machine that lost its identity joined again under its name: the root
+    /// has both devices on record, at one address they share and at one that
+    /// only the former identity has.
+    #[tokio::test]
+    async fn a_revoked_device_is_no_longer_dialled_or_listed_and_gossip_does_not_bring_it_back() {
+        use super::super::peers::{load_peers, PeerAddressRecord, PeerBook, RecordedPeer};
+        let (rt, local, temp) = root_runtime();
+        let work = new_work(&rt);
+        let (gone, back) = ("a".repeat(64), "b".repeat(64));
+        let at = |addr: &str, seen| PeerAddressRecord { addr: addr.into(), source: "handshake".into(), last_seen_ms: seen };
+        let twin = |fp: &str, addresses| RecordedPeer {
+            fingerprint: fp.into(),
+            name: "twin".into(),
+            addresses,
+            last_connected_ms: None,
+            last_ip: None,
+        };
+        let book = PeerBook {
+            version: 1,
+            peers: vec![
+                twin(&gone, vec![at("127.0.0.1:1", 1), at("127.0.0.1:2", 1)]),
+                twin(&back, vec![at("127.0.0.1:1", 2)]),
+            ],
+        };
+        std::fs::write(temp.join("mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+        rt.state.lock().unwrap().mesh.stamp = super::mesh_dir_stamp(local.identity_dir());
+        rt.state.lock().unwrap().mesh.is_root = true;
+        rt.state.lock().unwrap().mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+        let mut dialers = std::collections::HashMap::new();
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        let listed = || {
+            let state = rt.state.lock().unwrap();
+            let mut rows: Vec<_> = state.mesh.peers.iter().map(|p| (p.address.clone(), p.fingerprint.clone())).collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(listed(), [("127.0.0.1:1".to_string(), gone.clone()), ("127.0.0.1:2".to_string(), gone.clone())]);
+
+        super::super::commands::revoke(&rt.cfg, Some(&gone), None).unwrap();
+        assert!(load_peers(&temp).peers.iter().all(|p| p.fingerprint == back), "its record is forgotten");
+        let wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
+        assert!(super::take_registry_change(&rt).await);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), wake.notified()).await.is_ok(),
+            "the mesh loop is told"
+        );
+        // A member that was not told of the revocation passes the device on.
+        let frame = super::json!({"type": "mesh_endpoints", "v": 1, "listen_port": 0, "addrs": [],
+            "known": [{"fp": gone, "name": "twin", "addrs": ["10.255.255.1:1"]}]});
+        super::handle_mesh_endpoints(&rt, &back, "twin", None, frame).await;
+        assert!(load_peers(&temp).peers.iter().all(|p| p.fingerprint == back), "nor is it recorded again");
+        // Nor is it dialled when a book of an earlier version still has it.
+        std::fs::write(temp.join("mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        assert_eq!(listed(), [("127.0.0.1:1".to_string(), back.clone())]);
+        let dialled: Vec<_> = dialers.iter().map(|(addr, dialer)| (addr.as_str(), dialer.key.as_str())).collect();
+        assert_eq!(dialled, [("127.0.0.1:1", back.as_str())], "the shared address is dialled for the other device");
         for (_, task) in dialers {
             task.abort();
         }

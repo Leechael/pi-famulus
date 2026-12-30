@@ -321,6 +321,15 @@ pub fn remove_peer(state_dir: &Path, target: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
+/// Forget the device `fp`: its record, with all its addresses.
+pub fn forget_device(state_dir: &Path, fp: &str) -> Result<(), String> {
+    with_locked_book(state_dir, |book| {
+        let before = book.peers.len();
+        book.peers.retain(|peer| !device_fingerprint(&peer.fingerprint).eq_ignore_ascii_case(fp));
+        book.peers.len() != before
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct DialTarget {
     pub peer: MeshPeer,
