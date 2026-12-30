@@ -392,7 +392,12 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
             let text = if json {
                 serde_json::to_string_pretty(&net).map_err(|e| e.to_string())?
             } else {
-                format_network_status(&net)
+                let mut text = format_network_status(&net);
+                if let Some(note) = left_note(cfg, &net) {
+                    text.push('\n');
+                    text.push_str(&note);
+                }
+                text
             };
             super::mesh::commands::CommandOutput {
                 stdout: text,
@@ -600,6 +605,19 @@ fn invoked_by() -> String {
         }
     }
     chain
+}
+
+/// Why this machine has no mesh identity, when one that it left is kept.
+fn left_note(cfg: &Config, net: &crate::proto::NetworkStatusOk) -> Option<String> {
+    if net.mesh.as_ref().is_some_and(|mesh| !mesh.device_fp.is_empty()) {
+        return None;
+    }
+    let (left_at, kept) = super::mesh::identity::left_identities(&cfg.state_dir).into_iter().next()?;
+    Some(format!(
+        "left mesh: {} by `mesh leave`; the identity is kept in {}",
+        crate::fmt::datetime(left_at),
+        kept.display()
+    ))
 }
 
 fn format_rtt_ms(ms: u64) -> String {
