@@ -946,12 +946,12 @@ fn bottom_segments(state: &TopState, room: usize) -> Vec<Span<'static>> {
         }
         line
     };
-    if let Some(id) = &state.confirm_stop {
+    if let Some(asked) = state.prompt() {
         return prompt(seg_bottom(
             BOX_MAIN,
             vec![sp(
                 fg(ERR).add_modifier(Modifier::BOLD),
-                format!("■ stop {id}?"),
+                format!("■ {asked}"),
             )],
         ));
     }
@@ -981,7 +981,7 @@ fn bottom_segments(state: &TopState, room: usize) -> Vec<Span<'static>> {
 
 /// Key hints for the main view's footer, in display order.
 pub fn main_keys(state: &TopState) -> Vec<KeyHint> {
-    if state.confirm_stop.is_some() {
+    if state.prompt().is_some() {
         return vec![("y ⏎", "confirm", 0), ("n esc", "cancel", 0)];
     }
     if state.tab == Tab::Network {
@@ -991,6 +991,13 @@ pub fn main_keys(state: &TopState) -> Vec<KeyHint> {
             ("c", "copy", 0),
             ("⏎", "details", 0),
         ];
+        if let Some((_, paused)) = state.selected_peer() {
+            keys.extend([
+                ("d", "dial", 3),
+                ("P", if paused { "resume" } else { "pause" }, 4),
+                ("x", "remove", 5),
+            ]);
+        }
         // Named only while REMOTE AGENTS has rows off screen that way.
         let (above, below) = state.remote_hidden();
         if above > 0 {
@@ -1552,15 +1559,15 @@ pub const HELP: &[(&str, &str)] = &[
     ("PgUp PgDn  g G", "scroll remote agents"),
     ("←→ h l  z", "fold · unfold · all"),
     ("Enter  dbl-click", "open detail"),
-    ("v", "preview pane"),
-    ("e", "events for selection"),
+    ("v  e", "preview · events of selection"),
+    ("d  P", "dial · pause/resume peer"),
     ("a", "cycle scope"),
     ("s >  S <  I", "sort next · prev · invert"),
     ("/", "filter rows"),
     ("p Space  + -", "pause · refresh rate"),
     ("[ ]", "maxLoad down / up"),
     ("N", "renice 0→10→19 or admit queued"),
-    ("x  Ctrl+X  F9", "stop task (y or ⏎)"),
+    ("x  Ctrl+X  F9", "stop task · remove peer"),
     ("Esc", "clear filter / events"),
     ("q  Ctrl+C", "quit"),
     ("", "detail"),

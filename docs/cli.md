@@ -470,6 +470,7 @@ pi-famulus top [--once] [--interval 1s] [--session PREFIX] [--cwd DIR] [--json]
 - `MEM` is a running task's current resident memory (summed over its process group, sampled with live CPU) and, dimmed, a finished task's peak RSS of its largest process; tree rows sum the running tasks below them, and the header shows the total for all running tasks.
 - `v` toggles a bottom preview; `Enter` opens a full-screen detail. Detail titles are `<id> · <label>`.
 - `x` stops a selected running `sh_`/`mon_` task (`stopped:tui`) after confirmation, and never starts the daemon to do it.
+- In `5` network, `d` dials the selected peer now and `P` pauses or resumes dialling it, as `mesh reconnect <device>` and `mesh peers pause|resume <device>` do; `r` reconnects all peers but the paused ones. `x` removes the selected peer after confirmation. On the root that is `mesh revoke`; on a member it names the command to run on the root. An address where no device is known is forgotten, as with `mesh peers rm`. The `PEERS` header says when this machine is the root. A member cannot tell which of its peers is the root.
 - `+`/`-` steps the refresh interval across 500ms, 1s, 2s, 5s (default `--interval 1s`). `p` or `Space` pauses and resumes refreshing.
 - `q` quits; `Ctrl+C` quits from anywhere. Status messages clear on the next key.
 - Mouse: click a row to select it (click again to fold or open, double-click for detail), click tabs, Scope, or Sort, and use the wheel to move.

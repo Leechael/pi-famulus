@@ -157,6 +157,7 @@ pub struct Frame {
     pub filter: String,
     pub filter_editing: bool,
     pub message: Option<String>,
+    /// What the open prompt asks, as `stop sh_1?`.
     pub confirm_stop: Option<String>,
     pub keys: Vec<Key>,
     pub preview: Option<(Runs, Vec<Runs>)>,
@@ -529,7 +530,7 @@ pub fn build(state: &mut TopState, view: &Viewport, binary_found: bool) -> Frame
         filter: state.filter.clone(),
         filter_editing: state.filter_editing,
         message: state.message.clone(),
-        confirm_stop: state.confirm_stop.clone(),
+        confirm_stop: state.prompt(),
         keys: keys(&ui::main_keys(state)),
         preview,
         help: state.help,

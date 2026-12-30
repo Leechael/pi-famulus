@@ -6,7 +6,7 @@
 use crate::events::EventLine;
 use crate::fmt;
 use crate::inspect::{self, AgentRecord, Row, SessionView, Snapshot, TranscriptTurn};
-use crate::proto::{TaskRecord, TaskStatus};
+use crate::proto::{MeshPeerAction, TaskRecord, TaskStatus};
 use crate::stats::{self, By};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -715,6 +715,29 @@ pub enum Ask {
     Nice { task_id: String, queued: bool },
     /// `y` at the stop prompt.
     Stop { task_id: String },
+    /// `P` and `d` on a peer: stop, resume or hurry dialling it.
+    Peer { action: MeshPeerAction, peer: PeerRef },
+    /// `y` at the prompt of `x` on a peer.
+    Remove { peer: PeerRef },
+}
+
+/// The device a PEERS row stands for, as it was when a key was pressed on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRef {
+    /// The whole fingerprint: two devices can have the same name. Empty for
+    /// an address where no device is known.
+    pub fingerprint: String,
+    pub address: String,
+    /// How the lines about it name it.
+    pub title: String,
+    pub state: String,
+}
+
+impl PeerRef {
+    /// What tells it from every other peer.
+    pub fn key(&self) -> &str {
+        if self.fingerprint.is_empty() { &self.address } else { &self.fingerprint }
+    }
 }
 
 impl Ask {
@@ -730,6 +753,12 @@ impl Ask {
             } => format!("admit {task_id}"),
             Ask::Nice { task_id, .. } => format!("renice {task_id}"),
             Ask::Stop { task_id } => format!("stop {task_id}"),
+            Ask::Peer { action, peer } => match action {
+                MeshPeerAction::Pause => format!("pause {}", peer.title),
+                MeshPeerAction::Resume => format!("resume {}", peer.title),
+                MeshPeerAction::Reconnect => format!("dial {}", peer.title),
+            },
+            Ask::Remove { peer } => format!("remove {}", peer.title),
         }
     }
 
@@ -745,6 +774,12 @@ impl Ask {
             } => format!("admitting {task_id}…"),
             Ask::Nice { task_id, .. } => format!("renicing {task_id}…"),
             Ask::Stop { task_id } => format!("stopping {task_id}…"),
+            Ask::Peer { action, peer } => match action {
+                MeshPeerAction::Pause => format!("pausing {}…", peer.title),
+                MeshPeerAction::Resume => format!("resuming {}…", peer.title),
+                MeshPeerAction::Reconnect => format!("dialling {}…", peer.title),
+            },
+            Ask::Remove { peer } => format!("removing {}…", peer.title),
         }
     }
 
@@ -761,6 +796,12 @@ impl Ask {
             Ask::Nice { queued: true, .. } => "it may not have been admitted",
             Ask::Nice { .. } => "it may not have been reniced",
             Ask::Stop { .. } => "it may not have been stopped",
+            Ask::Peer { action, .. } => match action {
+                MeshPeerAction::Pause => "it may not have been paused",
+                MeshPeerAction::Resume => "it may not have been resumed",
+                MeshPeerAction::Reconnect => "it may not have been dialled",
+            },
+            Ask::Remove { .. } => "it may not have been removed",
         })
     }
 
@@ -808,6 +849,8 @@ pub struct TopState {
     pub help: bool,
     pub detail: Option<Detail>,
     pub confirm_stop: Option<String>,
+    /// The peer that `x` asks to remove.
+    pub confirm_remove: Option<PeerRef>,
     pub message: Option<String>,
     pub session_prefix: Option<String>,
     pub cwd_prefix: Option<String>,
@@ -910,6 +953,7 @@ impl TopState {
             help: false,
             detail: None,
             confirm_stop: None,
+            confirm_remove: None,
             message: None,
             session_prefix: session,
             cwd_prefix: cwd.as_deref().map(inspect::normalize_dir),
@@ -1735,6 +1779,29 @@ impl TopState {
                 })
                 .unwrap_or(0),
         }
+    }
+
+    /// What the open prompt asks, if one is open.
+    pub fn prompt(&self) -> Option<String> {
+        let stop = self.confirm_stop.as_ref().map(|id| format!("stop {id}?"));
+        stop.or_else(|| {
+            let peer = self.confirm_remove.as_ref()?;
+            Some(format!("remove {} · {}?", peer.title, peer.state))
+        })
+    }
+
+    /// The device under the PEERS cursor, and whether it is paused.
+    pub fn selected_peer(&self) -> Option<(PeerRef, bool)> {
+        let net = self.network.as_ref()?;
+        let devices = crate::intercom::mesh::devices::devices(&net.peers);
+        let device = devices.get(self.network_sel)?;
+        let peer = PeerRef {
+            fingerprint: device.fingerprint().to_string(),
+            address: device.row.address.clone(),
+            title: device.title(),
+            state: device.row.state.clone(),
+        };
+        Some((peer, device.paused()))
     }
 
     /// The rows PEERS lists: one for each device or unidentified address.
