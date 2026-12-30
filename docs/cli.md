@@ -95,7 +95,8 @@ pi-famulus mesh join <token|'-'> [--name NAME]  # '-' reads stdin; an argument i
 pi-famulus mesh status [--json]               # identity, advertised addresses, relay, one row per peer device
 pi-famulus mesh pubkey [--format text|hex|der] [--out PATH]
 pi-famulus mesh peers ls|add|rm [ADDR]        # manage configured/recorded peers
-pi-famulus mesh reconnect                     # wake mesh dialers & relay immediately
+pi-famulus mesh peers pause|resume <name|fingerprint|address>   # stop dialling a device; dial it again
+pi-famulus mesh reconnect [<name|fingerprint|address>]   # wake mesh dialers & relay immediately, or dial one device
 pi-famulus mesh relay set <url> --pin <hex> [--transport rpk|https|ohttp] [--ohttp-relay <url>] [--ohttp-gateway <url>] [--ohttp-streaming auto|chunked|poll]
 pi-famulus mesh relay clear                   # remove relay config & hot-reload
 pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE] [--demote]
@@ -198,9 +199,12 @@ remote:   54 session(s)                                                         
 | `connecting` | A dial to the address is in progress or about to start. |
 | `backoff` | The last dial failed, or the peer answered and no link was kept; `err=` says why. It is retried after a wait that starts at one second and grows to about 30 seconds while the address cannot be reached. An address whose key gives no pin is not connected to and not retried; `err=` says how to forget it. |
 | `standby` | Not dialled, because the device is linked through another of its addresses. |
+| `paused` | Not dialled, because of `mesh peers pause`. A link that the device opens is taken. |
 | `disconnected` | The link ended; the address is dialled again shortly. |
 | `self` | The address leads back to this machine. It is not retried until the mesh restarts. |
 | `offline` | No daemon is running; the row comes from the peer book. |
+
+`mesh peers pause` stops this machine dialling any address of a device. It does not end a link, and it does not refuse one: a paused device that is linked, or listed while no daemon runs, has `(paused)` after its address. The pause is kept in `mesh-peers.json` across restarts and upgrades, and is not passed on to other machines. It ends with `mesh peers resume` or `mesh reconnect <device>`, both of which dial the device at once, and when the device is forgotten. `mesh reconnect` without a device leaves paused devices out and says how many. A version before this one ignores the pause, and drops it when it next writes the file. A name that two devices share is refused, with their fingerprints.
 
 `kx=` is the TLS key exchange of the link (`X25519MLKEM768` or `X25519`) and `rtt=` the round trip of the last ping (`<1ms` or `Nms`).
 

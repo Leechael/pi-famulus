@@ -20,6 +20,27 @@ impl Device<'_> {
         self.row.state.starts_with("connected")
     }
 
+    /// Whether this machine leaves dialling it (`mesh peers pause`).
+    pub fn paused(&self) -> bool {
+        self.rows.iter().any(|row| row.paused)
+    }
+
+    /// The fingerprint its rows carry; empty for an unidentified address.
+    pub fn fingerprint(&self) -> &str {
+        self.rows.iter().map(|row| row.fingerprint.as_str()).find(|fp| !fp.is_empty()).unwrap_or("")
+    }
+
+    /// How a message names it: `leaf (0123456789ab)`, or its address.
+    pub fn title(&self) -> String {
+        let fp: String = self.fingerprint().chars().take(12).collect();
+        match (self.name, fp.as_str()) {
+            ("", "") => self.address().to_string(),
+            ("", fp) => fp.to_string(),
+            (name, "") => name.to_string(),
+            (name, fp) => format!("{name} ({fp})"),
+        }
+    }
+
     /// False for an address that was only heard of (a LAN beacon, `mesh
     /// peers add`) and where no device has authenticated.
     pub fn identified(&self) -> bool {
@@ -83,8 +104,9 @@ fn rank(row: &PeerDetailStatus) -> (u8, u64) {
         "connecting" => 1,
         "backoff" => 2,
         "disconnected" => 3,
-        "standby" => 4,
-        _ => 5,
+        "paused" => 4,
+        "standby" => 5,
+        _ => 6,
     };
     (order, row.retry_at_ms.unwrap_or(u64::MAX))
 }
@@ -117,6 +139,29 @@ pub fn devices(rows: &[PeerDetailStatus]) -> Vec<Device<'_>> {
         .collect();
     out.sort_by_key(|device| !device.identified());
     out
+}
+
+/// The device that `target` names: a name, a fingerprint or the start of
+/// one, or an address of its rows.
+pub fn find<'d, 'a>(devices: &'d [Device<'a>], target: &str) -> Result<&'d Device<'a>, String> {
+    let wanted = target.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return Err("a device name, fingerprint or address is required".into());
+    }
+    let named = |device: &&Device<'_>| {
+        device.name.eq_ignore_ascii_case(&wanted)
+            || device.fingerprint().to_ascii_lowercase().starts_with(&wanted)
+            || device.rows.iter().any(|row| row.address.eq_ignore_ascii_case(&wanted))
+    };
+    let found: Vec<_> = devices.iter().filter(named).collect();
+    match found[..] {
+        [] => Err(format!("unknown device {target:?}; `mesh status` lists the devices")),
+        [device] => Ok(device),
+        _ => Err(format!(
+            "ambiguous device {target:?}: pass a fingerprint; candidates: {}",
+            found.iter().map(|device| device.title()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// `3 devices, 2 connected`, and the unidentified addresses when there are any.

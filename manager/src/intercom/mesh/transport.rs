@@ -103,6 +103,11 @@ pub(in crate::intercom) struct MeshLive {
     /// was last started for, while the root does not run under it yet.
     renewed_as: Option<String>,
     pub(in crate::intercom) reconnect_epoch: u64,
+    /// The addresses in the peer book or the configuration that are paused,
+    /// and the fingerprints of the devices they belong to.
+    pub(in crate::intercom) paused: HashSet<String>,
+    /// The devices and addresses to dial again now, whatever their backoff.
+    pub(in crate::intercom) redial: HashSet<String>,
     pub bound: Option<super::net::Bound>,
     pub lan_discovery: String,
     pub local_not_after: Option<u64>,
@@ -215,6 +220,8 @@ impl Default for MeshLive {
             renew_wake: Arc::new(Notify::new()),
             renewed_as: None,
             reconnect_epoch: 0,
+            paused: HashSet::new(),
+            redial: HashSet::new(),
             bound: None,
             lan_discovery: String::new(),
             local_not_after: None,
@@ -584,6 +591,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             .map(|target| (target.peer.address.clone(), target.fingerprint.clone()))
             .collect();
         state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+        state.mesh.paused = paused(&initial_targets);
     }
     keep_receipts_of(&rt, Some(&fingerprint(local.root_spki())));
     // The registry names the root's own device too. After a rename the
@@ -917,6 +925,13 @@ fn dial_targets(
     targets
 }
 
+/// The addresses of `targets` that are paused, and their devices.
+fn paused(targets: &[super::peers::DialTarget]) -> HashSet<String> {
+    let paused = targets.iter().filter(|target| target.paused);
+    let keys = paused.flat_map(|target| [target.peer.address.clone(), target.owner.clone()]);
+    keys.filter(|key| !key.is_empty()).collect()
+}
+
 fn sync_dynamic_dialers(
     rt: &Shared,
     local: &Arc<LocalIdentity>,
@@ -927,16 +942,25 @@ fn sync_dynamic_dialers(
 ) {
     let Registered { names: registered, revoked } = registered(&rt.cfg.state_dir.join("mesh"));
     let targets = dial_targets(rt, static_peers, own_fp, &revoked);
+    let redial = {
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.paused = paused(&targets);
+        std::mem::take(&mut state.mesh.redial)
+    };
     let wanted: HashMap<String, super::peers::DialTarget> = targets
         .into_iter()
         .map(|t| (t.peer.address.clone(), t))
         .collect();
     dialers.retain(|addr, dialer| {
-        // A dialer that pins the address to a device it no longer belongs to
-        // would refuse the one that has it now.
-        let keep = wanted
-            .get(addr)
-            .is_some_and(|target| dialer.key.is_empty() || dialer.key == target.peer.key);
+        let keep = wanted.get(addr).is_some_and(|target| {
+            // A dialer that pins the address to a device it no longer
+            // belongs to would refuse the one that has it now.
+            let pinned = dialer.key.is_empty() || dialer.key == target.peer.key;
+            // A dialer may hold the link of its device, which goes on. Any
+            // other is stopped for a pause, and started anew to dial now.
+            let stopped = target.paused || redial.contains(addr) || redial.contains(&target.owner);
+            pinned && !dialer.task.is_finished() && !(stopped && active_peer_id(rt, &target.peer).is_none())
+        });
         if !keep {
             dialer.abort();
         }
@@ -1755,6 +1779,10 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
     let mut delay = BACKOFF_MIN;
     loop {
         if *stop.borrow() {
+            return;
+        }
+        // Another dialer starts when it is resumed.
+        if rt.state.lock().unwrap().mesh.paused.contains(&peer.address) {
             return;
         }
         if let Some(peer_id) = active_peer_id(&rt, &peer) {
@@ -6361,6 +6389,7 @@ mod tests {
             addresses,
             last_connected_ms: None,
             last_ip: None,
+            paused: false,
         };
         let book = PeerBook {
             version: 1,
@@ -6479,6 +6508,7 @@ mod tests {
             addresses,
             last_connected_ms: None,
             last_ip: None,
+            paused: false,
         };
         let told = super::gossip(super::super::peers::PeerBook {
             version: 1,

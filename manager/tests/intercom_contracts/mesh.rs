@@ -3046,6 +3046,161 @@ fn mesh_reconnect_skips_dial_backoff() {
     );
 }
 
+/// The rows `mesh status --json` prints.
+fn peer_rows(fixture: &Fixture) -> Vec<Value> {
+    let (ok, stdout, stderr) = run_cli(fixture, &["mesh", "status", "--json"]);
+    assert!(ok, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    status["peers"].as_array().unwrap().clone()
+}
+
+fn wait_rows(fixture: &Fixture, why: &str, settled: impl Fn(&[Value]) -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let rows = peer_rows(fixture);
+        if settled(&rows) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{why}: {rows:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn silent_listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    (listener, address)
+}
+
+fn dials(listener: &TcpListener) -> usize {
+    std::iter::from_fn(|| listener.accept().ok()).count()
+}
+
+/// A device at two addresses and another device at one, all of which refuse
+/// the handshake.
+#[test]
+fn a_paused_device_is_not_dialled_at_any_address_until_it_is_resumed() {
+    let mut leaf = Fixture::new();
+    let root = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let (one, two, other) = (silent_listener(), silent_listener(), silent_listener());
+    let (first, second) = (device_fp(&root), "b".repeat(64));
+    let peer = |address: &str, key: &str| format!("[[mesh.peers]]\naddress = '{address}'\nkey = '{key}'\n");
+    configure_mesh(
+        &leaf,
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n{}{}{}",
+            peer(&one.1, &first),
+            format_args!("[[mesh.peers]]\naddress = '{}'\n", two.1),
+            peer(&other.1, &second)
+        ),
+    );
+    // One of its addresses is configured without a key: the peer book says
+    // whose it is.
+    let book = json!({"version":1,"peers":[{
+        "fingerprint":first, "name":"rooty",
+        "addresses":[{"addr":two.1,"source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(leaf.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    leaf.start();
+    let clear = || dials(&one.0) + dials(&two.0) + dials(&other.0);
+    wait_rows(&leaf, "the first dials never failed", |rows| {
+        clear();
+        !rows.is_empty() && rows.iter().all(|row| row["state"] == "backoff")
+    });
+
+    // One device is dialled again on request, and no other.
+    let (ok, stdout, stderr) = run_cli(&leaf, &["mesh", "reconnect", &second[..12]]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout.trim(), format!("reconnect requested for {}", &second[..12]));
+    expect_dial(&other.0, "the named device was not dialled");
+    assert_eq!((dials(&one.0), dials(&two.0)), (0, 0), "the other device was dialled as well");
+
+    let (ok, stdout, stderr) = run_cli(&leaf, &["mesh", "peers", "pause", &first[..12]]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout.trim(), format!("paused rooty ({}): it is no longer dialled", &first[..12]));
+    let is_paused = |rows: &[Value]| {
+        rows.iter().filter(|row| row["fingerprint"] != second.as_str()).all(|row| row["state"] == "paused" && row["paused"] == true)
+    };
+    wait_rows(&leaf, "it is not listed as paused", is_paused);
+    clear();
+    // Longer than the longest backoff.
+    leaf.let_pass(60_000);
+    assert_eq!((dials(&one.0), dials(&two.0)), (0, 0), "a paused device was dialled");
+    assert!(dials(&other.0) > 0, "the other device is dialled as before");
+    wait_rows(&leaf, "it never went back to waiting", |rows| {
+        clear();
+        rows.iter().filter(|row| row["fingerprint"] == second.as_str()).all(|row| row["state"] == "backoff")
+    });
+    let (_, stdout, _) = reconnect_command(&leaf);
+    assert_eq!(stdout, "reconnect requested for 1 mesh peer (0 connected); 1 paused peer is skipped\n");
+    expect_dial(&other.0, "reconnect dials the device that is not paused");
+    assert_eq!((dials(&one.0), dials(&two.0)), (0, 0), "reconnect dialled a paused device");
+
+    // The pause outlives the daemon.
+    leaf.stop();
+    leaf.start();
+    expect_dial(&other.0, "the other device is dialled after a restart");
+    wait_rows(&leaf, "the pause ended with the daemon", is_paused);
+    leaf.let_pass(60_000);
+    assert_eq!((dials(&one.0), dials(&two.0)), (0, 0), "a paused device was dialled after a restart");
+
+    let (ok, stdout, stderr) = run_cli(&leaf, &["mesh", "peers", "resume", &first[..12]]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout.trim(), format!("resumed rooty ({}): dialling it now", &first[..12]));
+    expect_dial(&one.0, "it was not dialled on resuming");
+    expect_dial(&two.0, "its other address was not dialled on resuming");
+    wait_rows(&leaf, "the dials never failed", |rows| {
+        clear();
+        rows.iter().all(|row| row["state"] == "backoff")
+    });
+    clear();
+    let (ok, _, stderr) = run_cli(&leaf, &["mesh", "reconnect", "rooty"]);
+    assert!(ok, "{stderr}");
+    expect_dial(&one.0, "reconnect did not dial it");
+    expect_dial(&two.0, "reconnect did not dial its address without a key");
+    assert_eq!(dials(&other.0), 0, "the other device was dialled as well");
+}
+
+#[test]
+fn a_pause_keeps_the_link_and_a_paused_device_may_link_again() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let linked = |fixture: &Fixture| {
+        wait_rows(fixture, "the link of a paused device is not shown", |rows| {
+            rows.iter().any(|row| row["paused"] == true && row["state"].as_str().unwrap().starts_with("connected"))
+        });
+    };
+    // Each side pauses the other: the one that dialled, and the one that did not.
+    for (fixture, peer) in [(&leaf, "rooty"), (&root, "leaf")] {
+        let (ok, stdout, stderr) = run_cli(fixture, &["mesh", "peers", "pause", peer]);
+        assert!(ok && stdout.contains("its link stays"), "{stdout}{stderr}");
+        linked(fixture);
+        fixture.let_pass(2_000);
+        linked(fixture);
+    }
+    // Once the link has ended, the leaf does not dial the root again.
+    let addr = wait_listening(&root);
+    root.stop();
+    wait_peer_state(&leaf, "disconnected");
+    let listener = TcpListener::bind(&addr).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    leaf.let_pass(60_000);
+    assert_eq!(dials(&listener), 0, "the paused device was dialled after its link ended");
+    drop(listener);
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), addr);
+    // The leaf resumes: the root, which still pauses it, takes its link.
+    let (ok, _, stderr) = run_cli(&leaf, &["mesh", "peers", "resume", "rooty"]);
+    assert!(ok, "{stderr}");
+    wait_peer_state(&leaf, "connected");
+    linked(&root);
+}
+
 /// What `pi-famulus mesh reconnect` printed and how it ended.
 fn reconnect_command(fixture: &Fixture) -> (Option<i32>, String, String) {
     let out = fixture.run(&["mesh", "reconnect"]);

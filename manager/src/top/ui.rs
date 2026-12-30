@@ -1385,7 +1385,10 @@ fn network_lines(state: &mut TopState, area: Rect) -> Vec<Line<'static>> {
             } else {
                 device.name
             };
-            let addr = device.address_cell();
+            let mut addr = device.address_cell();
+            if device.paused() && p.state != "paused" {
+                addr.push_str(" (paused)");
+            }
             let (rtt_text, rtt_color) = format_rtt(p.rtt_ms);
             let mut row = vec![
                 marker(sel),
@@ -5606,6 +5609,7 @@ mod tests {
                 tls_kx: "X25519MLKEM768".into(),
                 rtt_ms: None,
                 remote_ip: String::new(),
+                paused: false,
             }],
             remote_sessions: vec![],
         });
@@ -5646,6 +5650,7 @@ mod tests {
             tls_kx: String::new(),
             rtt_ms,
             remote_ip: String::new(),
+            paused: false,
         };
 
         let mut state = TopState::new(1000, None, None);

@@ -35,7 +35,7 @@ impl std::fmt::Debug for CommandOutput {
 }
 
 impl CommandOutput {
-    fn line(text: impl Into<String>) -> Self {
+    pub fn line(text: impl Into<String>) -> Self {
         Self {
             stdout: text.into(),
             stderr: String::new(),

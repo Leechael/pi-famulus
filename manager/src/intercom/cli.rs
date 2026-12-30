@@ -1,4 +1,5 @@
 use super::config::Config;
+use crate::proto::MeshPeerAction;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -192,6 +193,10 @@ pub enum MeshPeersCommand {
     Add { addr: String },
     /// Remove a peer address from config and peer book, then hot-reload. Takes an address, or the IP a device last linked from; not a name or a fingerprint.
     Rm { addr: String },
+    /// Stop dialling a device, until `resume` or `mesh reconnect <device>`. A link that is up stays, and one the device opens is taken. Takes a name, a fingerprint or an address.
+    Pause { device: String },
+    /// Dial a paused device again, now.
+    Resume { device: String },
 }
 
 /// What `mesh status` prints, line by line. A test holds this and the
@@ -229,6 +234,9 @@ States of a peer row:
                         whose key gives no pin is not dialled, and not retried
     standby             not dialled, because the device is linked through
                         another of its addresses
+    paused              not dialled, because of `mesh peers pause`; a link
+                        that the device opens is taken. A linked or offline
+                        device that is paused has `(paused)` after its address
     disconnected        the link ended; the address is dialled again shortly
     self                the address leads back to this machine; not retried
     offline             no daemon is running; the row comes from the peer book
@@ -279,8 +287,11 @@ pub enum MeshCommand {
         #[usage(subcommand)]
         action: MeshPeersCommand,
     },
-    /// Force an immediate reconnect attempt on mesh peers and relay.
-    Reconnect,
+    /// Force an immediate reconnect attempt on mesh peers and relay, or on one device only. All of them leaves paused devices out; naming one resumes it.
+    Reconnect {
+        /// Device name, fingerprint or address
+        device: Option<String>,
+    },
     /// Configure or inspect the client's relay connection.
     Relay {
         #[usage(subcommand)]
@@ -418,12 +429,17 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
                 should_reload = true;
                 super::mesh::commands::peers_rm(home, cfg, &addr)?
             }
+            MeshPeersCommand::Pause { device } => super::mesh::commands::CommandOutput::line(
+                crate::client::mesh_peer(home, MeshPeerAction::Pause, &device).await?,
+            ),
+            MeshPeersCommand::Resume { device } => super::mesh::commands::CommandOutput::line(
+                crate::client::mesh_peer(home, MeshPeerAction::Resume, &device).await?,
+            ),
         },
-        MeshCommand::Reconnect => super::mesh::commands::CommandOutput {
-            stdout: crate::client::reconnect_messaging(home).await?,
-            stderr: String::new(),
-            secret: false,
-        },
+        MeshCommand::Reconnect { device } => super::mesh::commands::CommandOutput::line(match device {
+            Some(device) => crate::client::mesh_peer(home, MeshPeerAction::Reconnect, &device).await?,
+            None => crate::client::reconnect_messaging(home).await?,
+        }),
         MeshCommand::Relay { action } => match action {
             MeshRelayCommand::Set {
                 url,
@@ -716,6 +732,7 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
             } else {
                 device.name
             };
+            let paused = if device.paused() && p.state != "paused" { " (paused)" } else { "" };
             let kx = if p.tls_kx.is_empty() {
                 String::new()
             } else {
@@ -731,7 +748,7 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
                 format!("  err={}", p.reason)
             };
             lines.push(format!(
-                "  {name:<16}  {:<18}  {}{kx}{rtt}{err}",
+                "  {name:<16}  {:<18}  {}{paused}{kx}{rtt}{err}",
                 p.state,
                 device.address_cell()
             ));
