@@ -221,7 +221,9 @@ Lines:
               address being dialled, or the one retried next, and `(+N more)`
               for its other recorded addresses. Devices with the same name
               have the start of their fingerprint after it. An address where no device
-              has answered is counted as unidentified and listed as `-`
+              has answered is counted as unidentified and listed as `-`.
+              `(root)` after the address marks the device that is the mesh
+              root, as the root itself has stated; no mark: not known here
     remote    sessions on other machines that this one can reach
 
 States of a peer row:
@@ -246,7 +248,8 @@ States of a peer row:
     rtt=  the round trip of the last ping: <1ms, or milliseconds
 
 --json prints one row for each address instead of one for each device, with
-the same states.
+the same states. mesh.root_device_fp is the fingerprint of the root device,
+and is left out when it is not known.
 ";
 
 #[derive(usage::Subcommands)]
@@ -728,6 +731,7 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
         ));
         for (device, name) in devices.iter().zip(super::mesh::devices::labels(&devices)) {
             let p = device.row;
+            let root = if device.is_root(net.mesh.as_ref()) { " (root)" } else { "" };
             let paused = if device.paused() && p.state != "paused" { " (paused)" } else { "" };
             let kx = if p.tls_kx.is_empty() {
                 String::new()
@@ -744,7 +748,7 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
                 format!("  err={}", p.reason)
             };
             lines.push(format!(
-                "  {name:<16}  {:<18}  {}{paused}{kx}{rtt}{err}",
+                "  {name:<16}  {:<18}  {}{root}{paused}{kx}{rtt}{err}",
                 p.state,
                 device.address_cell()
             ));
@@ -1604,6 +1608,29 @@ mod tests {
                 "  castle            backoff             192.168.50.248:7447 (+3 more)  err=No route to host (os error 113)",
             ]
         );
+    }
+
+    #[test]
+    fn mesh_status_marks_the_device_that_is_known_to_be_the_root() {
+        let mut net = four_machine_mesh();
+        let castle = net.peers[3].fingerprint.clone();
+        let marked = |net: &crate::proto::NetworkStatusOk| -> Vec<String> {
+            let rows = peers_section(net);
+            rows.into_iter().filter(|row| row.contains("(root)")).collect()
+        };
+        net.mesh = Some(crate::proto::MeshDetailStatus {
+            root_device_fp: castle,
+            ..Default::default()
+        });
+        assert_eq!(
+            marked(&net),
+            ["  castle            backoff             192.168.50.248:7447 (+3 more) (root)  err=No route to host (os error 113)"]
+        );
+        // Not known: no row has the mark, and one without a fingerprint
+        // is no match for that.
+        net.mesh = Some(Default::default());
+        net.peers.push(peer_row("root", "", "192.168.50.9:7447", "backoff"));
+        assert_eq!(marked(&net), [""; 0]);
     }
 
     #[test]

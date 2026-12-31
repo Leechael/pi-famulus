@@ -977,6 +977,10 @@ pub struct MeshDetailStatus {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device_fp: String,
     pub is_root: bool,
+    /// The fingerprint of the device that is the root; empty when unknown,
+    /// as it is to an older daemon.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root_device_fp: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub credential_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

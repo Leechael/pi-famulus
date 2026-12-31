@@ -227,6 +227,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             state: "inactive".into(),
             reason,
             mesh_id,
+            root_device_fp: if is_root { device_fp.clone() } else { String::new() },
             device_fp,
             is_root,
             credential_kind: cred_kind,
@@ -663,7 +664,7 @@ impl Runtime {
         relay_link::merge(self, &mut rows);
         let book = mesh::peers::load_peers(&self.cfg.state_dir);
         let mesh_dir = self.cfg.state_dir.join("mesh");
-        let (mesh_id_hex, device_fp, is_root, cred_kind, not_after, renewal_due, lan_discovery, peers_live, paused) = {
+        let (mesh_id_hex, device_fp, root_device_fp, is_root, cred_kind, not_after, renewal_due, lan_discovery, peers_live, paused) = {
             let state = self.state.lock().unwrap();
             let mesh = &state.mesh;
             let loaded = mesh::identity::load_mesh(&mesh_dir);
@@ -674,9 +675,17 @@ impl Runtime {
                 ),
                 _ => (String::new(), String::new()),
             };
+            let root_fp = match &loaded {
+                mesh::identity::MeshIdentity::Ready(_) if mesh.is_root => dfp.clone(),
+                mesh::identity::MeshIdentity::Ready(l) => mesh
+                    .known_root(&l.root_spki, &dfp, self.clock.now_ms())
+                    .map_or_else(String::new, |root| root.device_fp),
+                _ => String::new(),
+            };
             (
                 mid,
                 dfp,
+                root_fp,
                 mesh.is_root,
                 mesh.local_kind.clone().unwrap_or_default(),
                 mesh.local_not_after,
@@ -824,6 +833,7 @@ impl Runtime {
                 },
                 mesh_id: mesh_id_hex,
                 device_fp,
+                root_device_fp,
                 is_root,
                 credential_kind: cred_kind,
                 credential_not_after_ms: not_after,

@@ -118,6 +118,10 @@ pub(in crate::intercom) struct MeshLive {
     pub is_root: bool,
     pub identity_gate: Arc<std::sync::Mutex<()>>,
     bundle: HashMap<String, Vec<u8>>,
+    /// The newest statement of the root about which device it is on, as it
+    /// was signed. It is checked again wherever it is used: it expires, and
+    /// this machine may have gone to another mesh since.
+    root_device: Option<Vec<u8>>,
     /// What became of the messages other devices sent, for the devices that
     /// have not been told yet.
     pub(in crate::intercom) receipts: crate::intercom::link::Receipts,
@@ -145,6 +149,25 @@ struct ReceiptsDropped {
     /// The write to the session of a Pi sender failed or was not confirmed
     /// in time, and the status of the message stays as it was.
     local_write_failed: u64,
+}
+
+impl MeshLive {
+    /// What the newest statement held says, if it is valid at `now_ms`.
+    fn stated_root(&self, root_spki: &[u8], now_ms: u64) -> Option<identity::RootDevice> {
+        identity::verify_root_device(root_spki, self.root_device.as_deref()?, now_ms).ok()
+    }
+
+    /// The device known to be the root. A machine that has handed the root
+    /// over knows better than a statement that still names it.
+    pub(in crate::intercom) fn known_root(
+        &self,
+        root_spki: &[u8],
+        own_fp: &str,
+        now_ms: u64,
+    ) -> Option<identity::RootDevice> {
+        self.stated_root(root_spki, now_ms)
+            .filter(|root| self.is_root || root.device_fp != own_fp)
+    }
 }
 
 impl ReceiptsDropped {
@@ -219,6 +242,7 @@ impl Default for MeshLive {
             peers_wake: Arc::new(Notify::new()),
             renew_wake: Arc::new(Notify::new()),
             renewed_as: None,
+            root_device: None,
             reconnect_epoch: 0,
             paused: HashSet::new(),
             redial: HashSet::new(),
@@ -1490,6 +1514,7 @@ fn advance_own_stamp(
 async fn renew_loop(rt: Shared) {
     let mut stop = rt.stop.subscribe();
     let wake = rt.state.lock().unwrap().mesh.renew_wake.clone();
+    state_root_device(&rt).await;
     loop {
         if *stop.borrow() {
             return;
@@ -1500,7 +1525,70 @@ async fn renew_loop(rt: Shared) {
             _ = rt.clock.sleep("intercom-mesh-renew", Duration::from_secs(60)) => {}
         }
         tick_renewal(&rt).await;
+        state_root_device(&rt).await;
     }
+}
+
+/// On the root, state that this device is the root, unless the newest
+/// statement held says so and is not due for renewal. The new one is issued
+/// later than the one it replaces, also when the machine that was the root
+/// before has a clock that is ahead.
+async fn state_root_device(rt: &Shared) {
+    let dir = rt.cfg.state_dir.join("mesh");
+    if !root_key_present(&dir) {
+        return;
+    }
+    let Some(own_spki) = local_device_spki(rt) else {
+        return;
+    };
+    let now = rt.clock.now_ms();
+    let signed = tokio::task::spawn_blocking({
+        let rt = rt.clone();
+        move || {
+            let root = RootAuthority::load(&dir).ok()?;
+            let held = rt.state.lock().unwrap().mesh.stated_root(root.root_spki(), now);
+            let own_fp = fingerprint(&own_spki);
+            if held.as_ref().is_some_and(|held| held.device_fp == own_fp && !held.renewal_due(now)) {
+                return None;
+            }
+            let issued_at = held.map_or(now, |held| now.max(held.issued_at.saturating_add(1)));
+            root.sign_root_device(&own_spki, issued_at, DEFAULT_MEMBER_VALIDITY_MS).ok()
+        }
+    })
+    .await;
+    if let Ok(Some(signed)) = signed {
+        keep_root_device(rt, signed);
+    }
+}
+
+/// Keep a statement about the root's device if it is valid and newer than
+/// the one held, and tell every linked device. A device it is not news to
+/// does not pass it on again.
+fn keep_root_device(rt: &Shared, signed: Vec<u8>) {
+    let now = rt.clock.now_ms();
+    let mut state = rt.state.lock().unwrap();
+    let Some(root_spki) = state
+        .mesh
+        .live_identity
+        .as_ref()
+        .and_then(|slot| slot.read().ok().map(|local| local.root_spki().to_vec()))
+    else {
+        return;
+    };
+    let Ok(stated) = identity::verify_root_device(&root_spki, &signed, now) else {
+        return;
+    };
+    let held = state.mesh.stated_root(&root_spki, now);
+    if held.is_some_and(|held| held.issued_at >= stated.issued_at) {
+        return;
+    }
+    let frame = json!({
+        "type": "mesh_endpoints",
+        "v": 1,
+        "root_device": base64_encode(&signed),
+    });
+    state.mesh.root_device = Some(signed);
+    state.links.try_send_all_mesh(frame);
 }
 
 async fn tick_renewal(rt: &Shared) {
@@ -4267,8 +4355,9 @@ async fn publish_snapshot(
 }
 
 /// Tell the peer of a link where the listener of this machine takes
-/// connections, and the addresses it has on record for other devices. The
-/// peer adds what it is told to what it has: it can be told again.
+/// connections, the addresses it has on record for other devices, and which
+/// device is the root if that is known. The peer adds what it is told to
+/// what it has: it can be told again.
 async fn tell_endpoints(
     rt: &Shared,
     out: &mpsc::Sender<Message>,
@@ -4291,13 +4380,24 @@ async fn tell_endpoints(
     // The peer records this port with the address the link comes from,
     // which is the one it leaves this machine from.
     let listen_port = super::net::port_at(bound, local_ip).unwrap_or(0);
-    let frame = json!({
+    let mut frame = json!({
         "type": "mesh_endpoints",
         "v": 1,
         "listen_port": listen_port,
         "addrs": addrs,
         "known": known,
     });
+    {
+        let state = rt.state.lock().unwrap();
+        let local = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok());
+        let known_root = local.and_then(|local| {
+            let own_fp = fingerprint(local.device_spki());
+            state.mesh.known_root(local.root_spki(), &own_fp, rt.clock.now_ms())
+        });
+        if let (Some(_), Some(signed)) = (known_root, &state.mesh.root_device) {
+            frame["root_device"] = json!(base64_encode(signed));
+        }
+    }
     if !stale_generation(rt, peer_id, generation) {
         let _ = out.try_send(Message::Text(frame.to_string().into()));
     }
@@ -4335,6 +4435,11 @@ async fn handle_mesh_endpoints(
 ) {
     if frame["v"].as_u64() != Some(1) {
         return;
+    }
+    // Older versions do not send this field. A statement that is not valid
+    // is left out, and the rest of the frame counts all the same.
+    if let Some(signed) = frame["root_device"].as_str().and_then(base64_decode) {
+        keep_root_device(rt, signed);
     }
     let allow_loopback = remote_ip.is_some_and(|ip| ip.is_loopback());
     let listen_port = frame["listen_port"]
@@ -4797,7 +4902,10 @@ async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, from: [u
     })
     .await;
     match res {
-        Ok(Ok(())) => send_root_transfer_ack(out, rpc_id, true, None).await,
+        Ok(Ok(())) => {
+            send_root_transfer_ack(out, rpc_id, true, None).await;
+            state_root_device(rt).await;
+        }
         Ok(Err(err)) => send_root_transfer_ack(out, rpc_id, false, Some(&err)).await,
         Err(err) => {
             send_root_transfer_ack(
@@ -6927,6 +7035,40 @@ mod tests {
         super::super::commands::create(&rt.cfg, Some("root"), rt.clock.now_ms()).unwrap();
         let local = super::load_snapshot(&rt.cfg).local.unwrap();
         (rt, local, temp)
+    }
+
+    #[tokio::test]
+    async fn a_new_root_replaces_the_statement_of_one_whose_clock_is_ahead() {
+        let (rt, local, temp) = root_runtime();
+        let own_fp = super::fingerprint(local.device_spki());
+        let root = super::RootAuthority::load(&temp.join("mesh")).unwrap();
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+            state.mesh.is_root = true;
+        }
+        let known = || {
+            let state = rt.state.lock().unwrap();
+            state.mesh.known_root(local.root_spki(), &own_fp, rt.clock.now_ms())
+        };
+        let ahead = rt.clock.now_ms() + 120_000;
+        let former = root.sign_root_device(b"former root", ahead, 86_400_000).unwrap();
+        super::keep_root_device(&rt, former.clone());
+        assert_eq!(known().unwrap().device_fp, super::fingerprint(b"former root"));
+
+        super::state_root_device(&rt).await;
+        let stated = known().unwrap();
+        assert_eq!((&stated.device_fp, stated.issued_at), (&own_fp, ahead + 1));
+        // It stands until it is due for renewal, and no older one replaces it.
+        super::keep_root_device(&rt, former);
+        super::state_root_device(&rt).await;
+        assert_eq!(known(), Some(stated));
+
+        // Once the root has moved on, to a version that states nothing, the
+        // statement that names this machine is known to be wrong here.
+        rt.state.lock().unwrap().mesh.is_root = false;
+        assert_eq!(known(), None);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     /// A link can end while the addresses its peer reported are being written

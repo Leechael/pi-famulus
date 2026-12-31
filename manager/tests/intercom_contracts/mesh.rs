@@ -11473,6 +11473,127 @@ fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
     assert_eq!(peer_names(&hub), sorted(&["atlas", "twig"]));
 }
 
+/// The device `fixture` shows as the root, by its fingerprint.
+fn shown_root(fixture: &Fixture) -> Option<String> {
+    let (ok, stdout, stderr) = run_cli(fixture, &["mesh", "status", "--json"]);
+    assert!(ok, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    status["mesh"]["root_device_fp"].as_str().map(str::to_string)
+}
+
+#[test]
+fn a_member_shows_which_device_is_the_root_until_the_statement_expires() {
+    let [mut root, mut leaf] = [(); 2].map(|()| Fixture::new());
+    connect_listed_pair(&mut root, &mut leaf);
+    let root_fp = Some(device_fp(&root));
+    settle(&[&root, &leaf], "the member never learned of the root", || {
+        shown_root(&leaf) == root_fp
+    });
+    assert_eq!(shown_root(&root), root_fp);
+
+    // Four days on, the root has stated it again, for seven days from then.
+    // By the clock of the member the first statement expires after that.
+    const DAY: u64 = 86_400_000;
+    for fixture in [&root, &leaf] {
+        advance_clock(fixture, 4 * DAY);
+    }
+    advance_clock(&leaf, 5 * DAY);
+    settle(&[&root, &leaf], "the root did not renew its statement", || {
+        shown_root(&leaf) == root_fp
+    });
+    // A root that is gone, or runs a version that states nothing.
+    root.stop();
+    advance_clock(&leaf, 8 * DAY);
+    assert_eq!(shown_root(&leaf), None);
+}
+
+#[test]
+fn a_member_learns_of_the_root_and_of_its_transfer_through_another_member() {
+    let [root, hub, leaf] = root_hub_and_leaf();
+    let mesh = [&root, &hub, &leaf];
+    let all_show = |fp: String| mesh.iter().all(|fixture| shown_root(fixture).as_ref() == Some(&fp));
+    settle(&mesh, "a member never learned of the root", || {
+        all_show(device_fp(&root))
+    });
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "{stderr}");
+    settle(&mesh, "a machine still shows the former root", || {
+        all_show(device_fp(&hub))
+    });
+    // The former root does not claim it back.
+    for _ in 0..3 {
+        for fixture in mesh {
+            fixture.let_pass(61_000);
+        }
+    }
+    assert!(all_show(device_fp(&hub)));
+}
+
+/// The root's end of the link is played here, with statements it would not
+/// send. None of them is taken, and what else is in their frames is.
+#[test]
+fn a_statement_about_the_root_that_is_not_valid_is_left_out_of_its_frame() {
+    use pi_famulus::intercom::mesh::identity::RootAuthority;
+    let [root, mut leaf, other] = [(); 3].map(|()| Fixture::new());
+    provision_root(&root, "atlas");
+    provision_root(&other, "other");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    leaf.let_pass(10 * 60_000);
+    let now = 10 * 60_000;
+    let rt = mesh_rt();
+    let mut link = dial_on(&rt, local_identity(&root), &addr, now).unwrap();
+    wait_peer_state(&leaf, "connected");
+
+    let load = |fixture: &Fixture| RootAuthority::load(&fixture.root.join("state/mesh")).unwrap();
+    let (authority, foreign) = (load(&root), load(&other));
+    let device = local_identity(&root).device_spki().to_vec();
+    let signed = |by: &RootAuthority, at: u64, validity: u64| {
+        json!(test_b64(&by.sign_root_device(&device, at, validity).unwrap()))
+    };
+    const DAY: u64 = 86_400_000;
+    let mut forged = authority.sign_root_device(&device, now, DAY).unwrap();
+    *forged.last_mut().unwrap() ^= 1;
+    let frames = [
+        ("no statement", Value::Null),
+        ("not text", json!({"fp": "root"})),
+        ("not base64", json!("?")),
+        ("not a statement", json!(test_b64(b"root"))),
+        ("a forged one", json!(test_b64(&forged))),
+        ("one of another mesh", signed(&foreign, now, DAY)),
+        ("one that has expired", signed(&authority, 0, 60_000)),
+        ("one from the future", signed(&authority, now + 3_600_000, DAY)),
+    ];
+    let mut send = |statement: &Value, known: &str, addr: &str| {
+        let mut frame = json!({"type": "mesh_endpoints", "v": 1, "listen_port": 0, "addrs": [],
+            "known": [{"fp": known, "name": "", "addrs": [addr]}]});
+        if !statement.is_null() {
+            frame["root_device"] = statement.clone();
+        }
+        rt.block_on(link.send_text(&frame.to_string())).unwrap();
+    };
+    for (i, (what, statement)) in frames.iter().enumerate() {
+        // The peer book has the address once the frame is dealt with.
+        let addr = format!("203.0.113.{}:7447", i + 1);
+        send(statement, &format!("{i:064x}"), &addr);
+        let book = leaf.root.join("state/mesh/mesh-peers.json");
+        within(&[&leaf], 5_000, &format!("the frame with {what} was not read"), || {
+            fs::read_to_string(&book).is_ok_and(|book| book.contains(&addr))
+        });
+        assert_eq!(shown_root(&leaf), None, "{what} was taken");
+    }
+    // The link is the one it was: a valid statement on it is taken.
+    send(&signed(&authority, now, DAY), &"a".repeat(64), "203.0.113.99:7447");
+    within(&[&leaf], 5_000, "the valid statement was not taken", || {
+        shown_root(&leaf) == Some(device_fp(&root))
+    });
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+}
+
 /// Two devices of one name, of which the second answers at the address the
 /// first had. The root keeps an entry for the first, whose session it has
 /// an idle subscription on. A change of the registry does not make that

@@ -1,7 +1,7 @@
 //! One entry per mesh device. The daemon reports a row for every dial
 //! address; `mesh status` and `top` show each device once.
 
-use crate::proto::PeerDetailStatus;
+use crate::proto::{MeshDetailStatus, PeerDetailStatus};
 
 /// A device of the mesh, or an address where no device has answered yet.
 pub struct Device<'a> {
@@ -28,6 +28,13 @@ impl Device<'_> {
     /// The fingerprint its rows carry; empty for an unidentified address.
     pub fn fingerprint(&self) -> &str {
         self.rows.iter().map(|row| row.fingerprint.as_str()).find(|fp| !fp.is_empty()).unwrap_or("")
+    }
+
+    /// Whether it is known to be the root of the mesh.
+    pub fn is_root(&self, mesh: Option<&MeshDetailStatus>) -> bool {
+        mesh.is_some_and(|mesh| {
+            !mesh.root_device_fp.is_empty() && self.fingerprint().eq_ignore_ascii_case(&mesh.root_device_fp)
+        })
     }
 
     /// How a message names it: `leaf (0123456789ab)`, or its address.
