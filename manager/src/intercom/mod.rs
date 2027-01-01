@@ -895,6 +895,12 @@ impl Runtime {
     /// then stop the bridges.
     pub async fn drain(&self) {
         self.closing.send_replace(true);
+        // Queued messages were answered `accepted`: say what became of them
+        // while the links are still up to carry that.
+        let lanes = self.state.lock().unwrap().incoming.replay.lanes.upgrade();
+        if lanes.is_some_and(|lanes| lanes.abandon_queued() > 0) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         self.finish_idle("unavailable").await;
         self.native.stop_accepting();
     }

@@ -1,4 +1,5 @@
 use super::{
+    ingress::PathTaken,
     link::LinkId,
     str_field, Runtime, Shared,
 };
@@ -109,6 +110,23 @@ impl<T: Send + 'static> Lanes<T> {
             // exceeds its own timeout; detachment bounds reconnect teardown.
             workers.detach_all();
         }
+    }
+
+    /// Hands every item that no worker has taken to `abandon` and refuses
+    /// new ones. Returns how many there were.
+    pub(super) fn abandon_queued(&self) -> usize {
+        let stranded: Vec<T> = {
+            let mut queues = self.inner.queues.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.closing.store(true, std::sync::atomic::Ordering::Release);
+            queues.bytes = 0;
+            queues.items = 0;
+            queues.lanes.values_mut().flat_map(std::mem::take).collect()
+        };
+        let count = stranded.len();
+        if count > 0 {
+            (self.inner.abandon)(stranded);
+        }
+        count
     }
 
     #[cfg(test)]
@@ -260,7 +278,15 @@ fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
     let rt = rt.clone();
     handle.spawn(async move {
         for MeshDelivery { from_link, frame, replay, webhook_ack, .. } in frames {
-            if replay.is_some() {
+            if let Some(verified) = replay {
+                // No worker took this item. The relay keeps its own and
+                // delivers them again; a Direct one is gone unless an earlier
+                // copy already started an injection.
+                if matches!(verified.path, PathTaken::Direct { .. })
+                    && matches!(rt.with_ingress(|db| db.holds(&verified.key)), Ok(Ok(false)))
+                {
+                    rt.settle_replay_rejection(&verified, deliver_target(&frame), "dropped").await;
+                }
                 continue;
             }
             if let Some(ack) = webhook_ack {
@@ -556,5 +582,46 @@ mod tests {
                 while requests.recv().await.unwrap().value["type"] != "idle_subscribe" {}
             } => {}
         }
+    }
+
+    /// Only a Direct message that no worker took is proven unwritten: the
+    /// relay redelivers its own, and a started injection may have written.
+    #[tokio::test]
+    async fn abandoned_replay_items_are_dropped_only_when_nothing_was_written() {
+        use super::super::ingress::{Key, Lifetime, PathTaken, Semantics};
+        use super::super::replay::Verified;
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+        let (rt, _plugin, mut sent) = runtime(&dir);
+        let origin = "ab".repeat(32);
+        let link = super::super::mesh::transport::device_link(&origin).unwrap();
+        let (writer, mut receipts) = mpsc::channel(8);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let connection = &mut state.links.insert(link).connection;
+            connection.mesh_root = "cd".repeat(32);
+            connection.writer = Some(writer);
+        }
+        let lifetime: Lifetime = serde_json::from_value(json!({"created_at_ms":1_000_000,"expires_at_ms":1_060_000})).unwrap();
+        let direct = PathTaken::Direct { generation: 1, epoch: rt.persistence.epoch.to_string() };
+        let key = |id: &str| Key { root: "cd".repeat(32), origin: origin.clone(), id: id.into() };
+        let item = |id: &str, path: PathTaken| MeshDelivery {
+            from_link: link,
+            peer_label: "peer".into(),
+            replay: Some(Verified { key: key(id), path, lifetime }),
+            frame: json!({"session_id":TARGET,"message_id":id}),
+            webhook_ack: None,
+        };
+        let semantics = Semantics { target: TARGET, from: "", reply_to: "", mode: "", body: "body", lifetime };
+        rt.with_ingress(|db| db.reserve(key("started"), &semantics, direct.clone(), 1_000_000).map(drop))
+            .unwrap()
+            .unwrap();
+        let relay = PathTaken::Relay { scope: "scope".into(), generation: 1, recipient: "ef".repeat(32), commitment: [0; 32] };
+        abandon_deliveries(&rt, vec![item("started", direct.clone()), item("relayed", relay), item("queued", direct)]);
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(1), receipts.recv()).await.unwrap().unwrap().value;
+        assert_eq!((str_field(&receipt, "message_id"), str_field(&receipt, "status")), ("queued", "dropped"), "{receipt}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(receipts.try_recv().is_err());
+        assert!(sent.try_recv().is_err());
     }
 }

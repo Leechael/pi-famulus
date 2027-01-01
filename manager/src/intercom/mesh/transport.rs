@@ -442,8 +442,10 @@ struct MeshWork {
 
 impl MeshWork {
     fn new(rt: &Shared) -> Self {
+        let deliveries = Arc::new(engine::delivery_lanes(rt));
+        rt.state.lock().unwrap().incoming.replay.lanes = Arc::downgrade(&deliveries);
         Self {
-            deliveries: Arc::new(engine::delivery_lanes(rt)),
+            deliveries,
             ops: std::sync::Mutex::new(JoinSet::new()),
             sends: Arc::new(Semaphore::new(SENDS_PENDING)),
         }
@@ -7926,6 +7928,61 @@ mod tests {
             "accepted delivery work still retains the runtime at fixture cleanup"
         );
         drop(rt);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// A Direct message was answered `accepted`: a clean shutdown that never
+    /// hands it to its session must still tell the sender, before the links go.
+    #[tokio::test]
+    async fn a_clean_shutdown_reports_a_queued_direct_message_as_dropped() {
+        use super::json;
+        let (rt, local, temp) = device_runtime();
+        // A link is named by the fingerprint of its device, and a receipt
+        // finds its way back by that.
+        rt.state.lock().unwrap().links.get_mut(TEST_LINK).mesh_fingerprint = "07".repeat(32);
+        let (tx, mut plugin) = tokio::sync::mpsc::channel(8);
+        rt.state.lock().unwrap().sessions.insert(
+            "pi/target".into(),
+            crate::intercom::Session {
+                value: json!({"id":"pi/target","harness":"pi"}),
+                owner: 1,
+                epoch: 1,
+                tx,
+                disconnect: None,
+                caps: Default::default(),
+                idle_since: None,
+            },
+        );
+        let (frames, incoming) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(incoming, |mut rx| async move {
+            rx.recv().await.map(|frame| (Ok(frame), rx))
+        }));
+        let work = new_work(&rt);
+        let (session, mut outgoing) = drive_test_socket(&rt, local, work.clone(), incoming);
+        let now = rt.clock.now_ms();
+        for mid in ["in-flight", "queued"] {
+            frames
+                .send(text(json!({"type":"send","id":mid,"message_id":mid,"to":"pi/target","body":"body",
+                    "created_at_ms":now,"expires_at_ms":now + 60_000})))
+                .await
+                .unwrap();
+            let ack = socket_text_until(&mut outgoing, |frame| frame["id"] == mid).await;
+            assert_eq!(ack["status"], "accepted", "{ack}");
+        }
+        // The session never confirms the first write, so the second waits.
+        let _unconfirmed = tokio::time::timeout(Duration::from_secs(1), plugin.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The order of `Running::shutdown`.
+        rt.drain().await;
+        rt.stop.send_replace(true);
+
+        let receipt = socket_text_until(&mut outgoing, |frame| frame["type"] == "receipt").await;
+        assert_eq!(receipt["message_id"], "queued", "{receipt}");
+        assert_eq!(receipt["status"], "dropped", "{receipt}");
+        tokio::time::timeout(Duration::from_secs(5), session).await.unwrap().unwrap();
         std::fs::remove_dir_all(temp).unwrap();
     }
 

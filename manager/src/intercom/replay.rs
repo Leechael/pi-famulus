@@ -21,6 +21,8 @@ const COLLECT_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 6
 
 #[derive(Default)]
 pub(super) struct Ingress {
+    /// The mesh delivery queues, for `Runtime::drain`.
+    pub(super) lanes: std::sync::Weak<Lanes<MeshDelivery>>,
     pub(super) unavailable: bool,
     pub(super) direct_only_fallback: bool,
     changed: std::sync::Arc<tokio::sync::Notify>,
@@ -33,7 +35,7 @@ pub(super) struct Ingress {
 
 pub(super) struct Persistence {
     pub(super) ledger: std::sync::Mutex<Option<Ledger>>,
-    epoch: uuid::Uuid,
+    pub(super) epoch: uuid::Uuid,
     pub(super) receipts: tokio::sync::Notify,
 }
 
