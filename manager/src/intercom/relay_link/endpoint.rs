@@ -125,7 +125,7 @@ pub(super) async fn send(
             result: tx,
         })
         .map_err(|_| "relay queue unavailable")?;
-    tokio::time::timeout_at(deadline + ANSWER_SLACK, rx)
+    tokio::time::timeout_at(deadline + TRANSFER_MOST + ANSWER_SLACK, rx)
         .await
         .ok()
         .and_then(Result::ok)

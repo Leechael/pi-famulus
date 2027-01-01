@@ -7415,6 +7415,31 @@ fn replaced_connection_delivers_an_idle_notice_written_to_it() {
 }
 
 #[test]
+fn replaced_connection_that_is_still_receiving_is_read_past_the_grace_period() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let _second = redial(&rt, &leaf, &addr);
+    // Stands for a large frame the peer is still sending: bytes keep arriving.
+    let frame = json!({"type":"idle_cancel","subscription_id":"unknown"}).to_string();
+    for _ in 0..3 {
+        rt.block_on(first.send_text(&frame)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        root.let_pass(DRAIN_GRACE_MS - 1_000);
+    }
+    assert!(
+        open_and_quiet(&rt, &mut first),
+        "a replaced connection was closed while bytes were still arriving on it"
+    );
+    for _ in 0..2 {
+        root.let_pass(DRAIN_GRACE_MS);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        closed(&rt, &mut first),
+        "a silent replaced connection outlived its grace period"
+    );
+}
+
+#[test]
 fn send_written_to_a_replaced_connection_is_acknowledged_and_not_repeated() {
     let (root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut sender = root.plugin("root-session", "idle");

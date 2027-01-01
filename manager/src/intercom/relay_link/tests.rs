@@ -1083,3 +1083,60 @@ async fn an_rpc_outlasts_a_relay_that_answers_after_six_seconds() {
     );
     assert!(matches!(outcome, Ok(Outcome::List { .. })));
 }
+
+/// A listing is answered behind the delivery the relay is writing.
+#[tokio::test]
+async fn an_rpc_waits_while_a_large_delivery_is_still_arriving() {
+    use crate::relay::{client::Client, submission::Submission, tests::delivery_wire::add_member};
+    let mut fixture = Fixture::start().await;
+    let (sender, member) = add_member(&mut fixture, "sender");
+    let root = fixture.mesh.authority.root_spki().to_vec();
+    let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, 40 * 1024).await;
+    let mut rx = Client::connect(
+        slow.addr,
+        fixture.pin,
+        &root,
+        &fixture.mesh.device,
+        fixture.mesh.credential.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut tx = Client::connect(fixture.addr, fixture.pin, &root, &sender.device, member.as_bytes())
+        .await
+        .unwrap();
+    crate::relay::tests::delivery_wire::publish_pair(&fixture, &mut tx, &mut rx, &sender.device, member.as_bytes()).await;
+    let routing = Routing {
+        message_id: rpc_id(),
+        expected_recipient_device_id: identity::fingerprint(fixture.mesh.device.spki()),
+        to_session: TARGET.into(),
+        from_session: None,
+        reply_to: None,
+        from_mode: "prompting".into(),
+        created_at_ms: NOW,
+        expires_at_ms: NOW + 10_000,
+    };
+    let submission =
+        Submission::sign(&root, &sender.device, member.as_bytes(), routing, &vec![7; 600 * 1024]).unwrap();
+    let sent = call(
+        &mut tx,
+        Request::Send {
+            v: VERSION,
+            id: rpc_id(),
+            submission,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(sent, Outcome::Accepted { .. }));
+    // The relay pushes on its next poll; ask once it is on its way.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let listed = call(
+        &mut rx,
+        Request::List {
+            v: VERSION,
+            id: rpc_id(),
+        },
+    )
+    .await;
+    assert!(matches!(listed, Ok(Outcome::List { .. })));
+}

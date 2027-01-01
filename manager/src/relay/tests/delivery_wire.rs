@@ -190,7 +190,7 @@ async fn expect_receipt(
     assert_eq!(signed, exact);
 }
 
-async fn publish_pair(
+pub(crate) async fn publish_pair(
     fixture: &Fixture,
     tx: &mut Client,
     rx: &mut Client,

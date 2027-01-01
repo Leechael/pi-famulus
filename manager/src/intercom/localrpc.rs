@@ -180,7 +180,7 @@ pub async fn call_raw(cfg: &Config, mut req: Value) -> Result<Value, String> {
     loop {
         let mut bytes = Vec::new();
         let n = tokio::time::timeout(
-            Duration::from_secs(65),
+            Duration::from_secs(120),
             (&mut reader)
                 .take(1024 * 1024 + 1)
                 .read_until(b'\n', &mut bytes),

@@ -29,10 +29,11 @@ use ring::{
 };
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 pub(super) use supervisor::{start, LinkStatus};
+use super::frame::transfer_time;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -46,6 +47,9 @@ const BUDGET: Duration = Duration::from_secs(15);
 /// How long a caller waits past the deadline of its queued command, so that it
 /// never gives up on an answer the link is about to report.
 const ANSWER_SLACK: Duration = Duration::from_secs(1);
+/// The most a queued command is given beyond `BUDGET` while its bytes move: a
+/// largest frame out, and one ahead of its reply, at the minimum rate.
+const TRANSFER_MOST: Duration = Duration::from_secs(64);
 type Response = Result<Value, &'static str>;
 
 #[cfg(test)]
@@ -271,13 +275,46 @@ fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Resu
 }
 
 async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid> {
-    call_by(client, request, Instant::now() + BUDGET).await
+    timed(client, request, Instant::now() + BUDGET, None).await
 }
 
+/// `call` for a queued command, which has its deadline already.
 async fn call_by(client: &mut Client, request: Request, deadline: Instant) -> Result<Outcome, Invalid> {
-    tokio::time::timeout_at(deadline, client.call(request))
-        .await
-        .map_err(|_| Invalid)?
+    timed(client, request, deadline, Some(deadline + TRANSFER_MOST)).await
+}
+
+/// An RPC has until `deadline`, and the transfer time of what it sends and of
+/// what arrives meanwhile: its reply waits behind any frame the relay is
+/// writing. With nothing arriving, the deadline stands.
+async fn timed(
+    client: &mut Client,
+    request: Request,
+    deadline: Instant,
+    most: Option<Instant>,
+) -> Result<Outcome, Invalid> {
+    let sent = serde_json::to_vec(&request).map_err(|_| Invalid)?.len();
+    let inbound = client.inbound();
+    let before = inbound.load(Ordering::Relaxed);
+    let until = |moved: usize| {
+        let until = deadline + transfer_time(moved);
+        most.map_or(until, |most| until.min(most))
+    };
+    let mut expires = until(sent);
+    let reply = client.call(request);
+    tokio::pin!(reply);
+    loop {
+        tokio::select! {
+            biased;
+            reply = &mut reply => return reply,
+            _ = tokio::time::sleep_until(expires) => {
+                let later = until(sent + (inbound.load(Ordering::Relaxed) - before) as usize);
+                if later <= expires {
+                    return Err(Invalid);
+                }
+                expires = later;
+            }
+        }
+    }
 }
 
 async fn list(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
@@ -1221,7 +1258,7 @@ async fn send_resolved(
         let (tx,rx) = oneshot::channel();
         let deadline = Instant::now() + BUDGET;
         h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),deadline,result:tx}).map_err(|_| "relay queue unavailable")?;
-        tokio::time::timeout_at(deadline + ANSWER_SLACK,rx).await.ok().and_then(Result::ok).unwrap_or_else(|| Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})))
+        tokio::time::timeout_at(deadline + TRANSFER_MOST + ANSWER_SLACK,rx).await.ok().and_then(Result::ok).unwrap_or_else(|| Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})))
     }.await;
     if let Ok(value) = &response {
         let mut state = rt.state.lock().unwrap();

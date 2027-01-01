@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -265,6 +265,17 @@ pub struct Admitted {
     pub renewal_only: bool,
     pub presented: Vec<u8>,
     pub tls_kx: String,
+    pub(crate) traffic: Arc<super::transport::Traffic>,
+}
+
+impl Admitted {
+    /// Take the counter of the socket the peer was admitted on.
+    fn counting(mut self, inbound: Arc<AtomicU64>) -> Self {
+        let mut traffic = super::transport::Traffic::default();
+        traffic.inbound = inbound;
+        self.traffic = Arc::new(traffic);
+        self
+    }
 }
 
 impl std::fmt::Debug for Admitted {
@@ -791,6 +802,8 @@ impl Drop for AbortOnDrop {
 
 struct TrackedTls {
     inner: TlsStream<TcpStream>,
+    /// Bytes read so far: a frame still arriving moves it.
+    inbound: Arc<AtomicU64>,
     tickets_received: Arc<AtomicU32>,
     tls_failed: Arc<AtomicBool>,
 }
@@ -800,9 +813,11 @@ impl TrackedTls {
         inner: TlsStream<TcpStream>,
         tickets_received: Arc<AtomicU32>,
         tls_failed: Arc<AtomicBool>,
+        inbound: Arc<AtomicU64>,
     ) -> Self {
         let stream = Self {
             inner,
+            inbound,
             tickets_received,
             tls_failed,
         };
@@ -827,7 +842,10 @@ impl AsyncRead for TrackedTls {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buffer);
+        let read = buffer.filled().len() - before;
+        self.inbound.fetch_add(read as u64, Ordering::Relaxed);
         self.refresh_tickets();
         if matches!(&result, Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData)
         {
@@ -868,6 +886,8 @@ enum PreRole {
 
 pub(crate) struct PreWebSocket {
     io: TokioIo<hyper::upgrade::Upgraded>,
+    /// See `TrackedTls::inbound`. Not counted on the relay server.
+    inbound: Arc<AtomicU64>,
     role: PreRole,
 }
 
@@ -875,6 +895,7 @@ impl PreWebSocket {
     pub(crate) fn from_upgraded_server(upgraded: hyper::upgrade::Upgraded) -> Self {
         Self {
             io: TokioIo::new(upgraded),
+            inbound: Arc::default(),
             role: PreRole::Server,
         }
     }
@@ -1124,7 +1145,13 @@ async fn client_websocket_upgrade_on(
     host: &str,
 ) -> Result<PreWebSocket, HandshakeError> {
     let tls_failed = Arc::new(AtomicBool::new(false));
-    let io = TokioIo::new(TrackedTls::new(tls, tickets_received, tls_failed.clone()));
+    let inbound = Arc::<AtomicU64>::default();
+    let io = TokioIo::new(TrackedTls::new(
+        tls,
+        tickets_received,
+        tls_failed.clone(),
+        inbound.clone(),
+    ));
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(HELLO_MAX_BYTES)
         .handshake::<_, Empty<Bytes>>(io)
@@ -1169,6 +1196,7 @@ async fn client_websocket_upgrade_on(
         .map_err(|_| HandshakeError::Protocol)?;
     Ok(PreWebSocket {
         io: TokioIo::new(upgraded),
+        inbound,
         role: PreRole::Client,
     })
 }
@@ -1185,7 +1213,13 @@ async fn server_websocket_upgrade_on(
 ) -> Result<PreWebSocket, HandshakeError> {
     let tickets_received = Arc::new(AtomicU32::new(0));
     let tls_failed = Arc::new(AtomicBool::new(false));
-    let io = TokioIo::new(TrackedTls::new(tls, tickets_received, tls_failed.clone()));
+    let inbound = Arc::<AtomicU64>::default();
+    let io = TokioIo::new(TrackedTls::new(
+        tls,
+        tickets_received,
+        tls_failed.clone(),
+        inbound.clone(),
+    ));
     let (upgrade_tx, upgrade_rx) = oneshot::channel();
     let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
@@ -1245,6 +1279,7 @@ async fn server_websocket_upgrade_on(
     })?;
     Ok(PreWebSocket {
         io: TokioIo::new(upgraded),
+        inbound,
         role: PreRole::Server,
     })
 }
@@ -1313,7 +1348,7 @@ pub(crate) async fn dial_pinned_relay(
 ) -> Result<MeshStream, HandshakeError> {
     dial_pinned_relay_with_kx(tcp, device, pin, authority, deadline)
         .await
-        .map(|(stream, _)| stream)
+        .map(|(stream, ..)| stream)
 }
 
 pub(crate) async fn dial_pinned_relay_with_kx(
@@ -1322,7 +1357,7 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     pin: [u8; 32],
     authority: &str,
     deadline: Instant,
-) -> Result<(MeshStream, String), HandshakeError> {
+) -> Result<(MeshStream, String, Arc<AtomicU64>), HandshakeError> {
     let config = rpk_client_config(device_key(device)?, Some(pin))?;
     let tls = dial_tls_with_config(tcp, config, deadline).await?;
     if tls.handshake_kind != HandshakeKind::Full || tls.tickets_received != 0 {
@@ -1339,7 +1374,8 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     if tickets.load(Ordering::Relaxed) != 0 {
         return Err(HandshakeError::Tls);
     }
-    Ok((socket.into_established().await, tls_kx))
+    let inbound = socket.inbound.clone();
+    Ok((socket.into_established().await, tls_kx, inbound))
 }
 
 fn native_root_store() -> Result<&'static RootCertStore, HandshakeError> {
@@ -1362,7 +1398,7 @@ pub(crate) async fn dial_https_relay_with_kx(
     server_name: &str,
     authority: &str,
     deadline: Instant,
-) -> Result<(MeshStream, String), HandshakeError> {
+) -> Result<(MeshStream, String, Arc<AtomicU64>), HandshakeError> {
     let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
     let roots = native_root_store()?.clone();
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -1388,7 +1424,8 @@ pub(crate) async fn dial_https_relay_with_kx(
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
-    Ok((socket.into_established().await, tls_kx))
+    let inbound = socket.inbound.clone();
+    Ok((socket.into_established().await, tls_kx, inbound))
 }
 
 #[cfg(test)]
@@ -1457,6 +1494,7 @@ async fn client_websocket_upgrade_plain(
         .map_err(|_| HandshakeError::Protocol)?;
     Ok(PreWebSocket {
         io: TokioIo::new(upgraded),
+        inbound: Arc::default(),
         role: PreRole::Client,
     })
 }
@@ -1713,6 +1751,7 @@ async fn verify_peer(
         .map_err(|_| HandshakeError::Io)??;
 
     let admitted = Admitted {
+        traffic: Default::default(),
         peer_spki: verified.spki.clone(),
         peer_name: verified.name.clone(),
         kind: verified.kind,
@@ -1865,6 +1904,7 @@ pub async fn dial(
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
+    let admitted = admitted.counting(stream.inbound.clone());
     let stream = stream.into_established().await;
     Ok(Established { stream, admitted })
 }
@@ -1933,6 +1973,7 @@ async fn accept_timed(
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
+    let admitted = admitted.counting(stream.inbound.clone());
     let stream = stream.into_established().await;
     Ok(Established { stream, admitted })
 }
@@ -3895,6 +3936,7 @@ mod tests {
 
         let key_bytes = b"key-byte-marker".to_vec();
         let admitted = Admitted {
+            traffic: Default::default(),
             peer_spki: key_bytes.clone(),
             peer_name: "presentation-byte-marker".into(),
             kind: CredentialKind::First,
@@ -4836,7 +4878,7 @@ mod tests {
         };
         let client_side = async {
             let tcp = timed_connect(address).await;
-            let (_ws, kx) = dial_pinned_relay_with_kx(
+            let (_ws, kx, _) = dial_pinned_relay_with_kx(
                 tcp,
                 &pair.member.device,
                 relay_pin,

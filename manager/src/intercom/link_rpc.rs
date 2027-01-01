@@ -1,5 +1,5 @@
 use super::{
-    frame::MAX_FRAME,
+    frame::{transfer_time, MAX_FRAME},
     link::{log_lost_receipt, LinkId, LinkState, RECEIPTS_HELD},
     str_field, Runtime, State,
 };
@@ -206,6 +206,11 @@ pub(super) fn status_from_call_error(error: &str) -> &'static str {
     }
 }
 
+/// How long the answer to a request may take: the request has to get there.
+fn ack_wait(request: &Value) -> Duration {
+    Duration::from_secs(15) + transfer_time(request.to_string().len())
+}
+
 #[allow(clippy::too_many_arguments)] // Keep link selection explicit at the transport boundary.
 pub(super) async fn send_on(
     rt: &Runtime,
@@ -343,6 +348,7 @@ pub(super) async fn call_on(
 ) -> Result<Value, String> {
     let id = uuid::Uuid::new_v4().to_string();
     req["id"] = json!(id);
+    let ack_wait = ack_wait(&req);
     let (tx, rx) = oneshot::channel();
     let writer = {
         let mut state = rt.state.lock().unwrap();
@@ -384,7 +390,7 @@ pub(super) async fn call_on(
                 Ok(v) => Ok(v),
                 Err(_) => Err("peer send outcome unknown".into()),
             },
-            _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => {
+            _ = rt.clock.sleep("intercom-send-ack", ack_wait) => {
                 Err("peer send outcome unknown".into())
             }
         }
@@ -419,6 +425,7 @@ pub(super) async fn device_attempt(
     };
     let id = uuid::Uuid::new_v4().to_string();
     request["id"] = json!(id);
+    let ack_wait = ack_wait(&request);
     if request.to_string().len() > MAX_FRAME {
         return unavailable("encoded send frame exceeds limit");
     }
@@ -494,7 +501,7 @@ pub(super) async fn device_attempt(
             Ok(reply) => Reply(reply),
             Err(_) => unknown(),
         },
-        _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => unknown(),
+        _ = rt.clock.sleep("intercom-send-ack", ack_wait) => unknown(),
     }
 }
 

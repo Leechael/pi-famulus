@@ -10,7 +10,7 @@ mod deliveries;
 mod endpoints;
 pub(crate) mod delivery;
 pub(crate) mod envelope;
-mod frame;
+pub(crate) mod frame;
 mod herdr;
 mod http;
 mod idle;

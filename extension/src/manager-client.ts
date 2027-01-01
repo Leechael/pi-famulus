@@ -843,7 +843,9 @@ export class ManagerClient {
           `${this.protocolLevel_}; need 7). Restart pi so it starts the current daemon.`,
       );
     }
-    return this.request({ type: "intercom", op });
+    // A send answers only once a large body has crossed a slow link: the
+    // daemon waits up to 80s for that, so wait longer than the daemon does.
+    return this.request({ type: "intercom", op }, op.op === "send" ? 120_000 : DEFAULT_REQUEST_TIMEOUT_MS);
   }
 
   /** Daemon status, including optional in-place upgrade metadata. The session
