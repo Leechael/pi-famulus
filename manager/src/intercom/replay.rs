@@ -307,15 +307,9 @@ impl Runtime {
                     attempt: Some(attempt),
                 };
                 let attempt = guard.attempt.as_ref().unwrap();
-                // Keep the signed bare ids in the dedup digest shared with
-                // direct mesh. Expose a device-bound route only at injection.
-                let qualify = |id: &str| {
-                    if !id.is_empty() && matches!(verified.path, PathTaken::Relay { .. }) {
-                        format!("{id}@{}", verified.key.origin)
-                    } else {
-                        id.to_owned()
-                    }
-                };
+                // Keep the signed bare ids in the dedup digest shared by both
+                // paths. Expose a device-bound route only at injection.
+                let qualify = |id: &str| qualify(id, &verified.key.origin);
                 let from = if semantics.from.is_empty() { label.to_owned() } else { qualify(semantics.from) };
                 let local_frame = json!({"type":"deliver","session_id":target,
                     "from":from, "machine_id": label,
@@ -361,6 +355,16 @@ impl Runtime {
                 .await;
         }
         outcome
+    }
+}
+
+/// `id` as the route back to the device it came from. A bare id could be
+/// taken by a session of this machine that has the same one.
+pub(super) fn qualify(id: &str, device: &str) -> String {
+    if id.is_empty() || id.contains('@') {
+        id.to_owned()
+    } else {
+        format!("{id}@{device}")
     }
 }
 

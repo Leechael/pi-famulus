@@ -317,7 +317,13 @@ impl Runtime {
             return Err("idle subscription id must be a UUID".into());
         }
         let (rows, routes) = self.directory_with_routes().await;
-        let row = target_row(&rows, target, !relay_origin.is_empty())?;
+        // Rows carry machine labels: a fingerprint resolves as for `send`.
+        let row = match super::split_id_label(target) {
+            Some((_, device)) if relay_origin.is_empty() && crate::relay::manifest::fingerprint(device) => {
+                self.resolve_with_link(target).await?.0
+            }
+            _ => target_row(&rows, target, !relay_origin.is_empty())?,
+        };
         let target = str_field(&row, "id").to_string();
         let origin = rows
             .iter()

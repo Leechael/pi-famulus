@@ -331,8 +331,16 @@ async fn deliver(rt: Shared, delivery: MeshDelivery) {
     } else {
         match rt.resolve_with_link(target).await {
             Ok((row, None)) if rt.local_agent(&row) => {
-                let mut from = str_field(&v, "from").to_string();
-                let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
+                // As in `inject_replay`: name the sender's device.
+                let device = rt.state.lock().unwrap().links.try_get(link_id)
+                    .map(|link| link.mesh_fingerprint.clone())
+                    .filter(|device| !device.is_empty());
+                let qualify = |id: &str| match &device {
+                    Some(device) => super::replay::qualify(id, device),
+                    None => id.to_string(),
+                };
+                let mut from = qualify(str_field(&v, "from"));
+                let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":qualify(origin),"message_id":mid});
                 if from.is_empty() {
                     from = label.clone();
                     frame["from"] = json!(from);
@@ -481,5 +489,72 @@ mod tests {
         drop(plugin);
         let result = rt.send("pi/sender", TARGET, "body", "", "").await.unwrap();
         assert_eq!(result["status"], "dropped", "{result}");
+    }
+
+    /// A peer with this fingerprint on `LINK`, listing `pi/far`.
+    fn link_peer(rt: &Shared) -> String {
+        let device = "ab".repeat(32);
+        assert!(crate::relay::manifest::fingerprint(&device));
+        let mut state = rt.state.lock().unwrap();
+        let link = state.links.insert(LINK);
+        link.mesh_label = "peer".into();
+        link.mesh_fingerprint = device.clone();
+        link.connection.mesh_root = "cd".repeat(32);
+        link.connection.generation = 1;
+        link.connection.directory = vec![json!({"id":"pi/far","machine_id":"peer","name":"far one","harness":"pi","notify_idle":true})];
+        device
+    }
+
+    /// A local session with the same id as the sender must not get the reply.
+    #[tokio::test]
+    async fn direct_deliveries_name_the_device_of_their_reply_route() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+        let (rt, mut plugin, _sent) = runtime(&dir);
+        let device = link_peer(&rt);
+        let lanes = engine::delivery_lanes(&rt);
+        for (mid, origin) in [("bare", "pi/far".to_string()), ("qualified", format!("pi/far@{device}"))] {
+            let response = super::super::replay::direct(&rt, LINK, 1, &json!({"id":"rpc","message_id":mid,"to":TARGET,
+                "body":"body","reply_to":origin,"created_at_ms":1_000_000,"expires_at_ms":1_060_000}), &lanes).await;
+            assert_eq!(response["status"], "accepted", "{response}");
+            let push = plugin.recv().await.unwrap();
+            // The durable ledger path names its injections itself.
+            assert!(str_field(&push.value, "message_id").starts_with("remote-"), "{}", push.value);
+            assert_eq!(push.value["reply_to"], format!("pi/far@{device}"), "{}", push.value);
+            assert_eq!(push.value["from"], format!("pi/far@{device}"), "{}", push.value);
+            push.written.unwrap().send(Ok(())).unwrap();
+        }
+        // The path without the durable ledger.
+        let delivery = MeshDelivery {
+            from_link: LINK,
+            peer_label: "peer".into(),
+            replay: None,
+            frame: json!({"session_id":TARGET,"from":"pi/far","reply_to":"pi/far","body":"body","message_id":"plain"}),
+            webhook_ack: None,
+        };
+        let check = async {
+            let push = plugin.recv().await.unwrap();
+            assert_eq!(push.value["reply_to"], format!("pi/far@{device}"), "{}", push.value);
+            assert_eq!(push.value["from"], format!("pi/far@{device}"), "{}", push.value);
+            push.written.unwrap().send(Ok(())).unwrap();
+        };
+        tokio::join!(deliver(rt.clone(), delivery), check);
+    }
+
+    /// The id a session was given to answer is also one it can watch.
+    #[tokio::test]
+    async fn an_idle_subscription_takes_a_device_qualified_id() {
+        let dir = TempDir::new();
+        let (rt, _plugin, _sent) = runtime(&dir);
+        let device = link_peer(&rt);
+        let (writer, mut requests) = mpsc::channel(8);
+        rt.state.lock().unwrap().links.get_mut(LINK).connection.writer = Some(writer);
+        let target = format!("pi/far@{device}");
+        tokio::select! {
+            result = rt.subscribe("pi/sender", &target) => panic!("no request to the peer: {result:?}"),
+            () = async {
+                while requests.recv().await.unwrap().value["type"] != "idle_subscribe" {}
+            } => {}
+        }
     }
 }
