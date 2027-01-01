@@ -108,6 +108,8 @@ pub(super) struct Ledger {
     pub(super) receipt_dirty: bool,
     #[cfg(test)]
     fail_next_finish: bool,
+    #[cfg(test)]
+    fail_next_reserve: bool,
     // One recovery writer per manager state directory, including across exec.
     _owner: OwnerLock,
 }
@@ -216,6 +218,8 @@ impl Ledger {
                 receipt_dirty: false,
                 #[cfg(test)]
                 fail_next_finish: false,
+                #[cfg(test)]
+                fail_next_reserve: false,
                 digest_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
                 _owner: owner,
             })
@@ -322,6 +326,10 @@ impl Ledger {
         path: PathTaken,
         now: u64,
     ) -> Result<Reservation, Unavailable> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_reserve) {
+            return Err(Unavailable);
+        }
         let Some(boundary) = semantic.lifetime.boundary() else {
             return Ok(Reservation::Expired);
         };
@@ -404,6 +412,11 @@ impl Ledger {
 
     // A read racing the local write can independently prove injection. Never
     // release or downgrade that row, even if the write's waiter later fails.
+    #[cfg(test)]
+    pub(super) fn fail_next_reserve(&mut self) {
+        self.fail_next_reserve = true;
+    }
+
     #[cfg(test)]
     pub(super) fn fail_next_finish(&mut self) {
         self.fail_next_finish = true;

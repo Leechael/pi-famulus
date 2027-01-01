@@ -1337,3 +1337,65 @@ async fn traffic_does_not_keep_an_unanswered_send_waiting_for_ever() {
     assert!(sent.is_finished(), "still waiting");
     assert_eq!(sent.await.unwrap()["status"], "unknown");
 }
+
+/// A reservation that fails has written nothing. Reported `unknown`, the
+/// message would be given up and later ones would pass it.
+#[tokio::test]
+async fn a_relay_delivery_whose_reservation_fails_is_left_to_be_retried() {
+    let tmp = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&tmp.0, TARGET);
+    rt.with_ingress(|ledger| ledger.fail_next_reserve()).unwrap();
+    let verified = Verified {
+        key: Key {
+            root: identity::fingerprint(&[3; 32]),
+            origin: identity::fingerprint(&[4; 32]),
+            id: "reserve-fails".into(),
+        },
+        path: PathTaken::Relay {
+            scope: "scope".into(),
+            generation: 1,
+            recipient: identity::fingerprint(&[5; 32]),
+            commitment: [0; 32],
+        },
+        lifetime: Lifetime {
+            created_at_ms: NOW,
+            expires_at_ms: NOW + 1_000,
+        },
+    };
+    let frame = json!({"session_id":TARGET,"from":SOURCE,"reply_to":SOURCE,
+        "from_mode":"prompting","body":"once"});
+    assert_eq!(
+        rt.inject_replay(verified.clone(), "machine", &frame).await,
+        replay::InjectionOutcome::RetryableNoWrite,
+    );
+    assert!(plugin.try_recv().is_err());
+    let receipts: i64 = rusqlite::Connection::open(tmp.0.join("mesh/device-ingress.sqlite3"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM receipt_outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(receipts, 0, "a receipt would end the message");
+}
+
+/// Direct has no redelivery: with nothing reserved the sender is told so.
+#[tokio::test]
+async fn a_direct_delivery_whose_reservation_fails_is_reported_dropped() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&dir.0, TARGET);
+    let (link, mut writer) = install_mesh(&rt, &[14; 32], &[13; 32], "peer", TARGET);
+    let lanes = engine::delivery_lanes(&rt);
+    rt.with_ingress(|ledger| ledger.fail_next_reserve()).unwrap();
+    let response = replay::direct(
+        &rt,
+        link,
+        1,
+        &json!({"type":"send","id":"rpc","message_id":"not-reserved","to":TARGET,
+            "body":"body","created_at_ms":NOW,"expires_at_ms":NOW+1000}),
+        &lanes,
+    )
+    .await;
+    assert_eq!(response["status"], "accepted", "{response}");
+    let receipt = next(&mut writer).await.value;
+    assert_eq!(receipt["status"], "dropped", "{receipt}");
+    assert!(plugin.try_recv().is_err());
+    lanes.shutdown().await;
+}

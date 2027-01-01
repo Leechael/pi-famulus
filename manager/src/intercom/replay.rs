@@ -354,6 +354,21 @@ impl Runtime {
             Ok(Ok(Reservation::Capacity)) => {
                 return self.reject_retryable_relay(&verified, target).await
             }
+            // The reservation itself failed, so nothing was written. A receipt
+            // would end a relay message: leave it to be delivered again.
+            _ if matches!(verified.path, PathTaken::Relay { .. }) => {
+                let _ = self.with_ingress(|ledger| ledger.release_open(&verified.key));
+                return RetryableNoWrite;
+            }
+            // Direct delivers once. `dropped` needs proof that no earlier
+            // attempt reserved it either.
+            _ if matches!(
+                self.with_ingress(|ledger| ledger.holds(&verified.key)),
+                Ok(Ok(false))
+            ) =>
+            {
+                (ProvenNoWrite, "dropped")
+            }
             _ => (Uncertain, "unknown"),
         };
         if let Some(boundary) = verified.lifetime.boundary() {
