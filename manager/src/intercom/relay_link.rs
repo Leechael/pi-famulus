@@ -505,9 +505,12 @@ async fn follow_directory(
 ) -> Result<(), Invalid> {
     let stale = {
         let mut listing = handle.listing.lock().unwrap();
-        listing.pushed.take().is_some_and(|pushed| {
-            pushed != listing.revision && !(listing.overflow && pushed == OVERFLOW_REVISION)
-        })
+        match listing.pushed.take() {
+            None => false,
+            // Any directory at all, also the one still held, ends an overflow.
+            Some(pushed) if listing.overflow => pushed != OVERFLOW_REVISION,
+            Some(pushed) => pushed != listing.revision,
+        }
     };
     if stale {
         list(rt, handle, client).await?;

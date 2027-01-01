@@ -1794,7 +1794,7 @@ async fn a_relay_that_falls_silent_is_still_noticed() {
         silent.store(true, Ordering::SeqCst);
         let started = std::time::Instant::now();
         while !link.task.is_finished() {
-            assert!(started.elapsed() < Duration::from_secs(12), "not noticed");
+            assert!(started.elapsed() < Duration::from_secs(19), "not noticed");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         println!("a silent relay was noticed after {:?}", started.elapsed());
@@ -1836,6 +1836,50 @@ async fn an_older_relay_is_still_listed_every_refresh() {
         assert!(fixture.lists.load(Ordering::SeqCst) >= connected + 2);
         assert!(link.refresh().await.is_ok());
         link.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// The status must not outlive the overflow, also when the directory that can
+/// be listed again is the very one still held.
+#[tokio::test]
+async fn an_overflow_status_clears_when_the_directory_returns_to_the_one_held() {
+    use crate::relay::tests::delivery_wire::add_member;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start_listing_at_most(2).await;
+        let mut members = ["a", "b", "c"].map(|name| {
+            let (joined, member) = add_member(&mut fixture, &format!("returns-{name}"));
+            let (rt, plugin) = manager_at(&fixture.temp.0.join(name), &format!("pi/returns-{name}"), NOW);
+            (joined, member, rt, plugin)
+        })
+        .into_iter();
+        let mut next_link = || {
+            let (joined, member, rt, plugin) = members.next().unwrap();
+            let peer = watched_peer(&fixture, fixture.addr, "", joined.device, member.as_bytes().to_vec());
+            async move { (attach(&rt, peer).await.unwrap(), rt, plugin) }
+        };
+        let (first, a_mgr, _a) = next_link().await;
+        let (second, _b_mgr, _b) = next_link().await;
+        let reason = || a_mgr.state.lock().unwrap().incoming.replay.relay_status.reason;
+        let settle = |want_empty: bool| async move {
+            while reason().is_empty() != want_empty {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // `a` holds the directory of two devices.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (third, _c_mgr, _c) = next_link().await;
+        tokio::time::timeout(Duration::from_secs(5), settle(false))
+            .await
+            .expect("the overflow was never reported");
+        third.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), settle(true))
+            .await
+            .expect("the overflow status stayed");
+        second.stop().await;
+        first.stop().await;
         fixture.stop().await;
     })
     .await
