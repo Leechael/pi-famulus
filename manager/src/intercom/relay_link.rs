@@ -64,9 +64,6 @@ const TRANSFER_MOST: Duration = Duration::from_secs(64);
 const WAKE_ANSWER: Duration = Duration::from_secs(5);
 /// With a relay that pushes revisions, `list` anyway after this long without one.
 const SILENT_DIRECTORY: Duration = Duration::from_secs(60);
-/// HTTP has no probe, so there an unchanged `list` shows that the relay lives.
-/// Every second refresh tick.
-const HTTP_LIST: Duration = Duration::from_millis(5500);
 type Response = Result<Value, &'static str>;
 
 /// A queued command's turn. Whoever takes it first decides whether it was sent:
@@ -476,23 +473,30 @@ async fn verify(rt: &Shared, handle: &Handle) -> Result<(), Invalid> {
 }
 
 /// The refresh tick's part in the directory. A relay that pushes revisions is
-/// only listed when silent; any other is listed every time.
+/// only listed when silent; any other is listed every time. So is every relay
+/// over OHTTP, where nothing else would show within `BUDGET` that it is gone.
 async fn tick_directory(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
-    if !client.features().directory_push {
+    if !client.features().directory_push || client.is_ohttp() {
         return list(rt, handle, client).await;
     }
     let due = {
         let listing = handle.listing.lock().unwrap();
-        let at_least = |at: Option<tokio::time::Instant>, age| at.is_none_or(|at| at.elapsed() >= age);
-        at_least(listing.push_at.max(listing.listed_at), SILENT_DIRECTORY)
-            || (client.is_ohttp() && at_least(listing.listed_at, HTTP_LIST))
+        listing
+            .push_at
+            .max(listing.listed_at)
+            .is_none_or(|at| at.elapsed() >= SILENT_DIRECTORY)
     };
     if due {
         list(rt, handle, client).await?;
     } else {
         verify(rt, handle).await?;
     }
-    tokio::time::timeout(BUDGET, client.probe())
+    probe(client, BUDGET).await
+}
+
+/// Asks for a sign of life; `drive` gives up on the link if none comes.
+async fn probe(client: &mut Client, within: Duration) -> Result<(), Invalid> {
+    tokio::time::timeout(within, client.probe(within))
         .await
         .map_err(|_| Invalid)?
 }
@@ -571,7 +575,13 @@ async fn drive(
             let woke = rt.state.lock().unwrap().mesh.wake_epoch;
             if woke != wake_epoch {
                 wake_epoch = woke;
-                list_within(&rt, &handle, &mut client, WAKE_ANSWER).await?;
+                // The same probe as at each refresh, with less patience. HTTP
+                // has none, so there a list asks.
+                if client.is_ohttp() {
+                    list_within(&rt, &handle, &mut client, WAKE_ANSWER).await?;
+                } else {
+                    probe(&mut client, WAKE_ANSWER).await?;
+                }
             }
             let unheard = client.probe_deadline();
             tokio::select! {

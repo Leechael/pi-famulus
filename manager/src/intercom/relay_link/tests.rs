@@ -1885,3 +1885,55 @@ async fn an_overflow_status_clears_when_the_directory_returns_to_the_one_held() 
     .await
     .unwrap();
 }
+
+/// A frame that is still arriving is a sign of life, however long it takes.
+#[tokio::test]
+async fn a_large_delivery_on_a_slow_link_arrives_once_without_a_reconnect() {
+    use crate::relay::tests::delivery_wire::add_member;
+    for rate in [64 * 1024, 32 * 1024] {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let mut fixture = Fixture::start().await;
+            let (a, am) = add_member(&mut fixture, "slow-sender");
+            let (b, bm) = add_member(&mut fixture, "slow-receiver");
+            let (tx_mgr, _tx_plugin) = manager(&fixture.temp.0.join("tx"), SOURCE);
+            let (rx_mgr, mut rx_plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+            let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, rate).await;
+            let route = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
+            let receiver = attach(&rx_mgr, watched_peer(&fixture, slow.addr, "", b.device, bm.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            let sender = attach(&tx_mgr, watched_peer(&fixture, fixture.addr, "", a.device, am.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            sender.refresh().await.unwrap();
+            let body = "x".repeat(600 * 1024);
+            let started = std::time::Instant::now();
+            tx_mgr
+                .send(SOURCE, &route, &body, "", "bypass")
+                .await
+                .unwrap();
+            let push = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    tokio::select! {
+                        push = rx_plugin.recv() => break push.unwrap(),
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            assert!(!receiver.task.is_finished(), "dropped after {:?} at {rate} B/s", started.elapsed());
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            println!("{rate} B/s: arrived after {:?}", started.elapsed());
+            assert_eq!(push.value["body"].as_str().unwrap().len(), body.len());
+            push.written.unwrap().send(Ok(())).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(4), rx_plugin.recv()).await.is_err());
+            assert!(!receiver.task.is_finished(), "dropped after delivery");
+            receiver.stop().await;
+            sender.stop().await;
+            fixture.stop().await;
+        })
+        .await
+        .unwrap();
+    }
+}

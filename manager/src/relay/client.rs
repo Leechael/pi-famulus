@@ -27,7 +27,7 @@ use crate::intercom::mesh::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use crate::intercom::frame::transfer_time;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::{
@@ -87,9 +87,8 @@ const TOTAL_WINDOW: Window = Window {
 /// last delivery for a moment.
 const TOTAL_SESSIONS: usize =
     delivery::DELIVERY_TARGETS - RECEIVE_WINDOW - delivery::DELIVERY_WORKERS;
-/// How long a probe may go without anything from the relay.
-const PROBE_WAIT: Duration = Duration::from_secs(5);
-/// Time to read what arrived while the caller was busy elsewhere.
+/// The end of a probe's wait, kept to read what arrived while the caller was
+/// busy elsewhere.
 const PROBE_GRACE: Duration = Duration::from_millis(500);
 /// How soon a receive that held something back asks again.
 const PAUSED_WAIT: Duration = Duration::from_secs(1);
@@ -166,14 +165,24 @@ impl Drop for OhttpClient {
     }
 }
 
+/// A ping whose answer, or anything else, has yet to arrive.
+struct Probe {
+    sent: Instant,
+    /// How long the relay may send nothing at all.
+    within: Duration,
+    deadline: Instant,
+    /// Bytes read from the socket when `deadline` was set.
+    read: u64,
+    /// The wait has run out, and only the grace is left.
+    late: bool,
+}
+
 pub(crate) struct Client {
     transport: Transport,
     features: wire::Features,
     /// When the last WebSocket frame was read.
     heard: Instant,
-    /// When the last probe was sent, and whether its wait has run out once.
-    probe: Option<Instant>,
-    late: bool,
+    probe: Option<Probe>,
     tls_kx: String,
     pushes: VecDeque<BufferedPush>,
     push_bytes: usize,
@@ -376,7 +385,6 @@ impl Client {
                 features: wire::Features::parse(features.as_deref()),
                 heard: Instant::now(),
                 probe: None,
-                late: false,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -438,7 +446,6 @@ impl Client {
                 features: wire::Features::parse(features.as_deref()),
                 heard: Instant::now(),
                 probe: None,
-                late: false,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -484,7 +491,6 @@ impl Client {
             features: wire::Features::parse(features.as_deref()),
             heard: Instant::now(),
             probe: None,
-            late: false,
             tls_kx: String::new(),
             pushes: VecDeque::new(),
             push_bytes: 0,
@@ -792,7 +798,6 @@ impl Client {
             features,
             heard: Instant::now(),
             probe: None,
-            late: false,
             transport: Transport::Ohttp(Box::new(OhttpClient {
                 ctx,
                 events_rx,
@@ -956,17 +961,31 @@ impl Client {
         matches!(self.transport, Transport::Ohttp(_))
     }
 
-    /// Asks a WebSocket relay for a sign of life. Nothing over HTTP, whose
-    /// requests have their own limits.
-    pub(crate) async fn probe(&mut self) -> Result<(), Invalid> {
-        if self.in_flight || self.probe_deadline().is_some() {
+    /// Asks a WebSocket relay for a sign of life within `within`. A probe
+    /// already out is held to the shorter of the two waits. Nothing over HTTP,
+    /// whose requests have their own limits.
+    pub(crate) async fn probe(&mut self, within: Duration) -> Result<(), Invalid> {
+        let now = Instant::now();
+        let waiting = self.probe_deadline().is_some();
+        if let Some(probe) = self.probe.as_mut().filter(|_| waiting) {
+            probe.within = probe.within.min(within);
+            probe.deadline = probe.deadline.min(now + probe.within - PROBE_GRACE);
             return Ok(());
         }
+        if self.in_flight {
+            return Ok(());
+        }
+        let read = self.inbound.load(Ordering::Relaxed);
         let Some(socket) = self.transport.socket_mut() else {
             return Ok(());
         };
-        self.probe = Some(Instant::now());
-        self.late = false;
+        self.probe = Some(Probe {
+            sent: now,
+            within,
+            deadline: now + within - PROBE_GRACE,
+            read,
+            late: false,
+        });
         socket
             .send(Message::Ping(Vec::new().into()))
             .await
@@ -975,15 +994,31 @@ impl Client {
 
     /// While a probe is unanswered.
     pub(crate) fn probe_deadline(&self) -> Option<Instant> {
-        let grace = if self.late { PROBE_GRACE } else { Duration::ZERO };
         self.probe
-            .filter(|sent| self.heard < *sent)
-            .map(|sent| sent + PROBE_WAIT + grace)
+            .as_ref()
+            .filter(|probe| self.heard < probe.sent)
+            .map(|probe| probe.deadline)
     }
 
-    /// To be called at the deadline: true once the relay counts as gone.
+    /// To be called at the deadline: true once the relay counts as gone. A
+    /// frame that is still arriving is a sign of life, however large it is.
     pub(crate) fn probe_expired(&mut self) -> bool {
-        std::mem::replace(&mut self.late, true)
+        let read = self.inbound.load(Ordering::Relaxed);
+        let Some(probe) = self.probe.as_mut() else {
+            return false;
+        };
+        let now = Instant::now();
+        if read != probe.read {
+            probe.read = read;
+            probe.late = false;
+            probe.deadline = now + probe.within - PROBE_GRACE;
+        } else if !probe.late {
+            probe.late = true;
+            probe.deadline = now + PROBE_GRACE;
+        } else {
+            return true;
+        }
+        false
     }
 
     pub(crate) fn take_rtt_ms(&mut self) -> Option<u64> {

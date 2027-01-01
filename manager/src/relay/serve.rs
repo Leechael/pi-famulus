@@ -3285,8 +3285,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 }
                 Some(Ok(Message::Pong(_))) => {}
                 Some(Ok(Message::Ping(_))) => {
+                    // The answer waits behind what is still on its way out.
+                    let budget = WRITE_TIME + push_state.backlog.add(2);
                     if !matches!(
-                        timeout_at(Instant::now() + WRITE_TIME, socket.flush()).await,
+                        timeout_at(Instant::now() + budget, socket.flush()).await,
                         Ok(Ok(()))
                     ) {
                         return;
