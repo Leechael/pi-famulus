@@ -26,7 +26,7 @@ use crate::intercom::frame::{transfer_time, Backlog, MAX_FRAME};
 use crate::intercom::mesh::handshake::{
     base64_encode, rpk_server_config, valid_websocket_request, MeshStream, PreWebSocket, RelayTls,
 };
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Body as _, Bytes, Frame, Incoming};
 use hyper::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, SEC_WEBSOCKET_ACCEPT, UPGRADE};
@@ -37,7 +37,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{sign::CertifiedKey, ServerConfig};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::Duration;
 use std::{
@@ -257,6 +257,8 @@ struct ConnectionPushState {
     /// Deliveries, and bytes of their frames, written on this connection.
     sent_deliveries: u64,
     sent_bytes: u64,
+    /// The link speaks the v2 wire protocol.
+    wire2: bool,
 }
 
 /// The last `flow` request of a connection.
@@ -1372,9 +1374,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         };
         let request_retired = retired.clone();
         let requests = AssertUnwindSafe(async {
+            let wire2 = socket.wire2;
             let socket = socket.into_established().await;
             self.requests(
                 socket,
+                wire2,
                 &lease,
                 &principal,
                 &slot,
@@ -1577,12 +1581,15 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let io = TokioIo::new(StallGuard::new(tcp, self.http_write_time));
         let (ws_tx, ws_rx) = oneshot::channel();
         let ws_tx = Arc::new(SyncMutex::new(Some(ws_tx)));
+        let wire2 = Arc::new(AtomicBool::new(false));
+        let offered = wire2.clone();
         let this = self.clone();
         let service_guest = guest.clone();
         let req_shutdown = shutdown.clone();
         let service = service_fn(move |request: HyperRequest<Incoming>| {
             let (this, guest) = (this.clone(), service_guest.clone());
             let (ws_tx, handshakes) = (ws_tx.clone(), handshakes.clone());
+            let offered = offered.clone();
             let req_shutdown = req_shutdown.clone();
             async move {
                 if request.method() == Method::GET && request.uri().path() == super::http_api::WS_PATH {
@@ -1614,6 +1621,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         response
                             .headers_mut()
                             .insert(wire::FEATURES_HEADER, HeaderValue::from_static(features));
+                    }
+                    let offers_wire2 = request
+                        .headers()
+                        .get(crate::wire::HEADER)
+                        .is_some_and(|value| value == crate::wire::VERSION);
+                    if offers_wire2 && this.features().is_some() {
+                        response.headers_mut().insert(
+                            crate::wire::HEADER,
+                            HeaderValue::from_static(crate::wire::VERSION),
+                        );
+                        offered.store(true, Ordering::SeqCst);
                     }
                     if let Some(tx) = ws_tx.lock().ok().and_then(|mut slot| slot.take()) {
                         let _ = tx.send((hyper::upgrade::on(request), handshake));
@@ -1660,7 +1678,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 _ => return,
             },
         };
-        let socket = PreWebSocket::from_upgraded_server(upgraded);
+        let mut socket = PreWebSocket::from_upgraded_server(upgraded);
+        socket.wire2 = wire2.load(Ordering::SeqCst);
         let admitted = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
@@ -3220,6 +3239,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     async fn requests(
         &self,
         mut socket: MeshStream,
+        offered: bool,
         lease: &ConnectionLease,
         principal: &Principal,
         slot: &PrincipalSlot,
@@ -3237,7 +3257,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             flow: None,
             sent_deliveries: 0,
             sent_bytes: 0,
+            wire2: false,
         };
+        let mut reader = crate::wire::Reader::default();
+        // A proxy may drop the echo on its way to the client, which then
+        // speaks JSON. So where v2 was offered, the first frame of the client
+        // says which it is, and nothing is pushed before it.
+        let mut decided = !offered;
         let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
         let mut live_until = Instant::now() + LIVENESS_TIME;
@@ -3254,7 +3280,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     }
                     continue;
                 }
-                _ = tokio::time::sleep_until(poll_at) => {
+                _ = tokio::time::sleep_until(poll_at), if decided => {
                     let first = (push_state.sent_deliveries, push_state.sent_bytes);
                     if !self.push_outbound(
                         &mut socket,
@@ -3301,7 +3327,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                                 poll_at = Instant::now() + POLL_TIME;
                                 continue;
                             }
-                            let Some(frame) = wire::frame(&push) else {
+                            let Some(frame) = push_message(push_state.wire2, &push) else {
                                 return;
                             };
                             if !self.generation_current(slot, generation).await
@@ -3321,8 +3347,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                } => {
-                    let Some(frame) = wire::frame(&wire::Push::AuthorityRequest(auth_req)) else {
+                }, if decided => {
+                    let push = wire::Push::AuthorityRequest(auth_req);
+                    let Some(frame) = push_message(push_state.wire2, &push) else {
                         continue;
                     };
                     if !self.generation_current(slot, generation).await
@@ -3360,8 +3387,34 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     let _ = timeout_at(Instant::now() + WRITE_TIME, socket.flush()).await;
                     return;
                 }
-                Some(Ok(text @ Message::Text(_))) => {
-                    let Some(request) = Request::decode(text) else {
+                Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                    if !decided {
+                        decided = true;
+                        push_state.wire2 = matches!(message, Message::Binary(_));
+                        let settings = Message::Binary(crate::wire::settings().into());
+                        if push_state.wire2
+                            && !write(&mut socket, &mut push_state.backlog, settings).await
+                        {
+                            return;
+                        }
+                    }
+                    // Text on a v1 link, protobuf on a v2 link.
+                    let wire2 = push_state.wire2;
+                    let request = match message {
+                        text @ Message::Text(_) if !wire2 => Request::decode(text),
+                        Message::Binary(bytes) if wire2 => match reader.read(&bytes) {
+                            // A chunk that is arriving is a sign of life.
+                            Ok(None) => {
+                                live_until = Instant::now() + LIVENESS_TIME;
+                                continue;
+                            }
+                            Ok(Some((frame, _))) if frame.is_settings() => continue,
+                            Ok(Some((frame, _))) => Request::try_from(frame).ok(),
+                            Err(_) => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(request) = request else {
                         let _ = write(&mut socket, &mut push_state.backlog, wire::protocol_close()).await;
                         return;
                     };
@@ -3404,17 +3457,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                             outcome
                         }
                     };
-                    let Some(reply) = wire::frame(&Reply {
-                        id: &id,
-                        rpc_reply: true,
-                        outcome,
-                    })
-                    .or_else(|| {
-                        wire::frame(&Reply {
-                            id: &id,
-                            rpc_reply: true,
-                            outcome: wire::error(StoreError::ListOverflow, "")?,
-                        })
+                    let Some(reply) = reply_message(wire2, &id, outcome).or_else(|| {
+                        let overflow = wire::error(StoreError::ListOverflow, "")?;
+                        reply_message(wire2, &id, overflow)
                     }) else {
                         return;
                     };
@@ -3435,7 +3480,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         }
                     }
                 }
-                Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
+                Some(Ok(Message::Frame(_))) => {
                     let _ = write(&mut socket, &mut push_state.backlog, wire::protocol_close()).await;
                     return;
                 }
@@ -3563,7 +3608,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return false;
         }
         let push = wire::Push::from(&attempt);
-        let Some(frame) = wire::frame(&push) else {
+        let Some(frame) = push_message(state.wire2, &push) else {
             return false;
         };
         drop(push);
@@ -3676,7 +3721,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let Ok(push) = wire::Push::try_from(&attempt) else {
             return false;
         };
-        let Some(frame) = wire::frame(&push) else {
+        let Some(frame) = push_message(state.wire2, &push) else {
             return false;
         };
         drop(push);
@@ -4089,12 +4134,47 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     }
 }
 
-async fn write(socket: &mut MeshStream, backlog: &mut Backlog, frame: Message) -> bool {
+/// A push as the connection takes it. None past the frame limit.
+fn push_message(wire2: bool, push: &wire::Push) -> Option<Message> {
+    if !wire2 {
+        return wire::frame(push);
+    }
+    let frame = crate::wire::relay::push(push)?;
+    Some(Message::Binary(crate::wire::encode(&frame)?.into()))
+}
+
+fn reply_message(wire2: bool, id: &str, outcome: wire::Outcome) -> Option<Message> {
+    if !wire2 {
+        return wire::frame(&Reply {
+            id,
+            rpc_reply: true,
+            outcome,
+        });
+    }
+    let frame = crate::wire::relay::reply(id, &outcome)?;
+    Some(Message::Binary(crate::wire::encode(&frame)?.into()))
+}
+
+/// Writes a frame, a large one of a v2 link as its chunks. The deadline is
+/// one for the whole frame: a slow peer cannot stretch it piece by piece.
+pub(super) async fn write(
+    socket: &mut (impl Sink<Message> + Unpin),
+    backlog: &mut Backlog,
+    frame: Message,
+) -> bool {
     let budget = WRITE_TIME + backlog.add(frame.len());
-    matches!(
-        timeout_at(Instant::now() + budget, socket.send(frame)).await,
-        Ok(Ok(()))
-    )
+    let written = async {
+        match frame {
+            Message::Binary(bytes) if bytes.len() > crate::wire::CHUNK => {
+                for piece in crate::wire::split(bytes.into()) {
+                    socket.send(Message::Binary(piece.into())).await?;
+                }
+                Ok(())
+            }
+            frame => socket.send(frame).await,
+        }
+    };
+    matches!(timeout_at(Instant::now() + budget, written).await, Ok(Ok(())))
 }
 
 fn full_body(bytes: Bytes) -> UnsyncBoxBody<Bytes, Infallible> {

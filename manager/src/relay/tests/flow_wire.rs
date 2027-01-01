@@ -400,7 +400,7 @@ async fn one_poll_writes_at_most_sixteen_deliveries_or_a_mebibyte() {
     timeout(TEST_LIMIT, async {
         let mut pair = Pair::start().await;
         let mut rx = pair.receiver().await;
-        for (count, size, most) in [(40, 16, 16), (12, 200 * 1024, 4)] {
+        for (count, size, most) in [(40, 16, 16), (12, 256 * 1024, 4)] {
             allow(&mut rx, 0, 0).await;
             for index in 0..count {
                 pair.send_body(STUCK, &format!("{size}-{index:02}"), &vec![7; size])
