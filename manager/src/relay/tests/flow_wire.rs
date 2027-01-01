@@ -81,8 +81,12 @@ impl Pair {
     }
 
     async fn receiver(&self) -> Client {
+        self.receiver_at(self.fixture.addr).await
+    }
+
+    async fn receiver_at(&self, addr: std::net::SocketAddr) -> Client {
         let mut rx = Client::connect(
-            self.fixture.addr,
+            addr,
             self.fixture.pin,
             self.fixture.mesh.authority.root_spki(),
             &self.fixture.mesh.device,
@@ -103,6 +107,10 @@ impl Pair {
     }
 
     async fn send(&mut self, session: &str, message: &str) {
+        self.send_body(session, message, b"opaque").await;
+    }
+
+    async fn send_body(&mut self, session: &str, message: &str, body: &[u8]) {
         let routing = Routing {
             message_id: message.into(),
             expected_recipient_device_id: self.fixture.device(),
@@ -118,7 +126,7 @@ impl Pair {
             &self.sender.device,
             &self.member,
             routing,
-            b"opaque",
+            body,
         )
         .unwrap();
         let reply = self
@@ -272,6 +280,76 @@ async fn a_manager_without_flow_control_gets_one_at_a_time_as_before() {
         }
         let got = within(&mut rx, Duration::from_millis(900)).await;
         assert!(got <= 5, "{got} deliveries in under four polls");
+        pair.fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn allow(rx: &mut Client, deliveries: u64, bytes: u64) {
+    let reply = rx
+        .call(Request::Flow {
+            v: VERSION,
+            id: id(),
+            paused: Vec::new(),
+            deliveries,
+            bytes,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reply, Outcome::FlowAck {}));
+}
+
+#[tokio::test]
+async fn the_relay_stops_at_the_byte_limit_after_the_frame_that_passes_it() {
+    timeout(TEST_LIMIT, async {
+        let mut pair = Pair::start().await;
+        let mut rx = pair.receiver().await;
+        allow(&mut rx, 0, 0).await;
+        // The first is far larger than the limit, and still goes.
+        pair.send_body(STUCK, "large", &vec![7; 600 * 1024]).await;
+        for index in 0..4 {
+            pair.send(STUCK, &format!("small-{index}")).await;
+        }
+        allow(&mut rx, 100, 1024).await;
+        assert_eq!(within(&mut rx, 2 * QUIET).await, 1);
+        allow(&mut rx, 100, 16 * 1024 * 1024).await;
+        assert_eq!(within(&mut rx, 2 * QUIET).await, 4);
+        pair.fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A reply is written behind what the connection was already sent.
+#[tokio::test]
+async fn a_reply_on_a_slow_link_does_not_wait_behind_a_long_backlog() {
+    timeout(Duration::from_secs(120), async {
+        let mut pair = Pair::start().await;
+        let slow = crate::intercom::weak_link::start(pair.fixture.addr, Duration::ZERO, 30 * 1024).await;
+        let mut rx = pair.receiver_at(slow.addr).await;
+        allow(&mut rx, 0, 0).await;
+        for index in 0..200 {
+            pair.send_body(STUCK, &format!("queued-{index}"), &[7; 8 * 1024]).await;
+        }
+        // What a manager with nothing unsettled allows.
+        let request = rx.flow_update().expect("no flow control");
+        assert!(matches!(rx.call(request).await.unwrap(), Outcome::FlowAck {}));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let started = std::time::Instant::now();
+        let reply = rx
+            .call(Request::List {
+                v: VERSION,
+                id: id(),
+                revision: None,
+                watch: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(reply, Outcome::List { .. }));
+        let waited = started.elapsed();
+        println!("reply at 30 KiB/s waited {waited:?}");
+        assert!(waited < Duration::from_secs(15), "{waited:?}");
         pair.fixture.stop().await;
     })
     .await

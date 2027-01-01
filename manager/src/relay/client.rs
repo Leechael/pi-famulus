@@ -90,9 +90,10 @@ const TOTAL_SESSIONS: usize =
 /// The end of a probe's wait, kept to read what arrived while the caller was
 /// busy elsewhere.
 const PROBE_GRACE: Duration = Duration::from_millis(500);
-/// Bytes of deliveries a WebSocket may be sent ahead of what has been read.
-/// Below `PUSH_QUEUE_BYTES` even with the one delivery that may pass it.
-const FLOW_BYTES: u64 = 2 * 1024 * 1024;
+/// Bytes of deliveries a WebSocket may be sent ahead of what has been read; a
+/// larger frame passes it alone. Every reply waits behind them, so on a slow
+/// link they are the delay of each request: 8 s at 32 KiB/s.
+const FLOW_BYTES: u64 = 256 * 1024;
 /// How soon a receive that held something back asks again.
 const PAUSED_WAIT: Duration = Duration::from_secs(1);
 
