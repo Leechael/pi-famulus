@@ -40,11 +40,14 @@ pub const PING_INTERVAL_MS: u64 = 10_000;
 /// The silence that ends a link once a ping is out. Any frame or byte from the
 /// peer starts it again, and it does not run while our own writes are on the
 /// way (`Traffic`).
-pub const PONG_WAIT_MS: u64 = 5_000;
+pub const PONG_WAIT_MS: u64 = 20_000;
 /// A deadline looked at this long after it was due says that we were away
 /// (asleep, or stalled), not that the peer was silent.
 const LATE_TICK_MS: u64 = 1_000;
+/// The wait for the one ping sent to check a link after this machine woke up.
+const WAKE_PONG_WAIT_MS: u64 = 5_000;
 const PING_INTERVAL: Duration = Duration::from_millis(PING_INTERVAL_MS);
+#[cfg(test)]
 const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
@@ -3558,6 +3561,8 @@ async fn drive_session(
 ) {
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut wake_epoch = rt.state.lock().unwrap().mesh.wake_epoch;
+    // The next ping is the check after a wake.
+    let mut waking = false;
     let mut stop = rt.stop.subscribe();
     let writer = SocketWriter {
         rt: &rt,
@@ -3819,6 +3824,7 @@ async fn drive_session(
         if woke != wake_epoch && drain_until.is_none() {
             // Ask now whether the link still is; do not assume either way.
             wake_epoch = woke;
+            waking = true;
             pong_deadline = None;
             ping_deadline = now;
         }
@@ -3966,7 +3972,8 @@ async fn drive_session(
                 let sent_ms = rt.clock.now_ms();
                 inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
                 heard = traffic.inbound.load(Ordering::Relaxed);
-                pong_deadline = Some(sent_ms.saturating_add(PONG_WAIT.as_millis() as u64));
+                let wait = if std::mem::take(&mut waking) { WAKE_PONG_WAIT_MS } else { PONG_WAIT_MS };
+                pong_deadline = Some(sent_ms.saturating_add(wait));
             }
             _ = rt.clock.sleep("intercom-mesh-rtt-probe", until_rtt_probe.unwrap_or(Duration::from_secs(365 * 86400))), if rtt_probe_deadline.is_some() && pong_deadline.is_none() && drain_until.is_none() => {
                 ping_seq = ping_seq.wrapping_add(1);
@@ -12540,8 +12547,20 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_idle_link_is_found_in_fifteen_seconds() {
-        const { assert!(super::PING_INTERVAL_MS + super::PONG_WAIT_MS <= 15_000) };
+    fn a_dead_idle_link_is_found_in_thirty_seconds() {
+        const { assert!(super::PING_INTERVAL_MS + super::PONG_WAIT_MS <= 30_000) };
+    }
+
+    #[tokio::test]
+    async fn a_pong_slowed_by_a_weak_network_does_not_cost_the_link() {
+        let link = unanswered_ping().await;
+        // Retransmissions alone can take this long: nothing at all arrives.
+        // In steps, so that no tick of our own comes late.
+        for _ in 0..3 {
+            link.clock.manual().unwrap().advance(5_000);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        link.stays().await;
     }
 
     #[tokio::test]
@@ -12636,8 +12655,8 @@ mod tests {
         let (rt, link, mut outgoing) = idle_link().await;
         rt.woke();
         pinged_at_once(&mut outgoing).await;
-        link.waiting(super::PONG_WAIT_MS).await;
-        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.waiting(super::WAKE_PONG_WAIT_MS).await;
+        link.clock.manual().unwrap().advance(super::WAKE_PONG_WAIT_MS);
         link.closed().await;
     }
 }

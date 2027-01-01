@@ -7268,7 +7268,7 @@ fn redial(rt: &tokio::runtime::Runtime, leaf: &Fixture, addr: &str) -> RawPeer {
 }
 
 /// Read what has arrived, which answers the pings in it: a peer that the test
-/// only holds is taken for dead after 15s of the daemon's clock.
+/// only holds is taken for dead after 30s of the daemon's clock.
 fn answer_pings(rt: &tokio::runtime::Runtime, peer: &mut RawPeer) {
     rt.block_on(async {
         while let Ok(Ok(_)) =
