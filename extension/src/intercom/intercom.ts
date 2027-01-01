@@ -807,6 +807,8 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     // Let the bridge resolve exact webhook IDs, including @machine, without
     // collapsing qualifiers or fuzzy-matching to an unrelated directory row.
     if (q.startsWith("webhook/")) return { id: q, name: q };
+    // A reply address names its sender's device; the manager resolves it.
+    if (/^(?:pi|claude|codex)\/[^\s@]+@[0-9a-f]{64}$/.test(q)) return { id: q, name: q };
     if (truncated) {
       // A name that looks unique here may be shared with a session that was cut.
       if (isSessionId(q)) return { id: q, name: q };
