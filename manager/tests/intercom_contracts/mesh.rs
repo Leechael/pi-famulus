@@ -7450,6 +7450,21 @@ fn replaced_connection_that_is_still_receiving_is_read_past_the_grace_period() {
 }
 
 #[test]
+fn a_replaced_connection_is_not_read_for_ever() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut second = redial(&rt, &leaf, &addr);
+    let frame = json!({"type":"idle_cancel","subscription_id":"unknown"}).to_string();
+    // Bytes keep arriving past the longest a large frame may take, 37s.
+    for _ in 0..12 {
+        let _ = rt.block_on(first.send_text(&frame));
+        std::thread::sleep(Duration::from_millis(150));
+        answer_pings(&rt, &mut second);
+        root.let_pass(DRAIN_GRACE_MS - 1_000);
+    }
+    assert!(closed(&rt, &mut first), "a replaced connection outlived the cap");
+}
+
+#[test]
 fn send_written_to_a_replaced_connection_is_acknowledged_and_not_repeated() {
     let (root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut sender = root.plugin("root-session", "idle");

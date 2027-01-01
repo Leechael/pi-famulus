@@ -1463,3 +1463,40 @@ async fn production_first_onboards_and_renews_over_relay_only() {
     std::fs::remove_dir(root_sock.parent().unwrap()).unwrap();
     let _ = f.stop().await;
 }
+
+#[tokio::test]
+async fn waking_does_not_make_a_refused_relay_link_knock_again() {
+    let mut f = Fixture::start().await;
+    let mut wrong = f.pin;
+    wrong[0] ^= 1;
+    let (cfg, _) = manager_config(&mut f, "woken-refused", wrong);
+    let running = intercom::start(cfg.clone(), clock()).await.unwrap();
+    relay_status(&cfg, |r| r["status"] == "retrying").await;
+    running.runtime.woke();
+    // The wait between attempts looks at this every second.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    running.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    let phases = f.stop().await;
+    assert_eq!(format!("{phases:?}"), "[ConnectionEnded]", "it dialled again");
+}
+
+#[tokio::test]
+async fn a_started_daemon_watches_for_a_wake() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (cfg, _) = manager_config(&mut f, "wake-watch", pin);
+    let clock = clock();
+    let running = intercom::start(cfg.clone(), clock.clone()).await.unwrap();
+    tokio::time::timeout(LIMIT, async {
+        let manual = clock.manual().unwrap();
+        while !manual.status().pending.iter().any(|timer| timer.label == "intercom-wake") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nothing watches for a wake");
+    running.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    f.stop().await;
+}
