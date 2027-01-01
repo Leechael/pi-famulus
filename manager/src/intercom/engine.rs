@@ -20,6 +20,8 @@ pub(super) use super::link_rpc::{
 };
 #[cfg(test)]
 use super::link_rpc::take_parked_controls;
+#[cfg(test)]
+pub(super) use super::link_rpc::{device_attempt, DirectAttempt};
 
 pub(crate) const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);

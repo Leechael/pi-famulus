@@ -1154,6 +1154,43 @@ fn speaks_wire2(headers: &hyper::HeaderMap) -> bool {
         .is_some_and(|value| value == crate::wire::VERSION)
 }
 
+/// What the socket of a v2 link takes before the kernel has sent it.
+const UNSENT_LIMIT: std::ffi::c_int = 16 * 1024;
+
+/// Keeps the kernel from taking much more of a transfer than it can send, so
+/// that an urgent frame does not wait behind all of it. Only for a v2 link:
+/// there every write is one chunk, and its timeout allows for the wait. Best
+/// effort, and not available everywhere.
+fn limit_unsent(socket: Socket) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // SAFETY: a plain socket option on a descriptor that is open.
+    unsafe {
+        libc::setsockopt(
+            socket,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            std::ptr::from_ref(&UNSENT_LIMIT).cast(),
+            std::mem::size_of_val(&UNSENT_LIMIT) as libc::socklen_t,
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (socket, UNSENT_LIMIT);
+}
+
+#[cfg(unix)]
+type Socket = std::os::fd::RawFd;
+#[cfg(not(unix))]
+type Socket = ();
+
+fn socket_of(tls: &TlsStream<TcpStream>) -> Socket {
+    #[cfg(unix)]
+    {
+        std::os::fd::AsRawFd::as_raw_fd(tls.get_ref().0)
+    }
+    #[cfg(not(unix))]
+    let _ = tls;
+}
+
 /// What a relay advertised on its upgrade response.
 fn relay_features(headers: &hyper::HeaderMap) -> Option<String> {
     headers
@@ -1169,6 +1206,7 @@ async fn client_websocket_upgrade_on(
     host: &str,
     offer_wire2: bool,
 ) -> Result<(PreWebSocket, Option<String>), HandshakeError> {
+    let socket = socket_of(&tls);
     let tls_failed = Arc::new(AtomicBool::new(false));
     let inbound = Arc::<AtomicU64>::default();
     let io = TokioIo::new(TrackedTls::new(
@@ -1222,6 +1260,9 @@ async fn client_websocket_upgrade_on(
     }
     let features = relay_features(response.headers());
     let wire2 = offer_wire2 && speaks_wire2(response.headers());
+    if wire2 {
+        limit_unsent(socket);
+    }
     let upgraded = hyper::upgrade::on(response)
         .await
         .map_err(|_| HandshakeError::Protocol)?;
@@ -1249,6 +1290,7 @@ async fn server_websocket_upgrade_on(
     features: Option<&'static str>,
     accept_wire2: bool,
 ) -> Result<PreWebSocket, HandshakeError> {
+    let socket = socket_of(&tls);
     let tickets_received = Arc::new(AtomicU32::new(0));
     let tls_failed = Arc::new(AtomicBool::new(false));
     let inbound = Arc::<AtomicU64>::default();
@@ -1331,11 +1373,15 @@ async fn server_websocket_upgrade_on(
             .await
             .map_err(|_| upgrade_transport_error(&tls_failed))
     })?;
+    let wire2 = wire2.load(Ordering::Relaxed);
+    if wire2 {
+        limit_unsent(socket);
+    }
     Ok(PreWebSocket {
         io: TokioIo::new(upgraded),
         inbound,
         role: PreRole::Server,
-        wire2: wire2.load(Ordering::Relaxed),
+        wire2,
     })
 }
 

@@ -3,6 +3,7 @@ pub mod devices;
 pub mod handshake;
 pub mod identity;
 pub mod net;
+mod outbox;
 pub mod peers;
 pub mod pqc_kx;
 pub(super) mod transport;
