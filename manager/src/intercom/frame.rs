@@ -46,6 +46,13 @@ impl Backlog {
         self.drain();
         transfer_time(self.bytes as usize)
     }
+
+    /// The peer has answered a ping: of what was written before it, nothing
+    /// is on the way any more. `since` bytes were written after it.
+    pub(crate) fn confirm(&mut self, since: u64) {
+        self.drain();
+        self.bytes = self.bytes.min(since);
+    }
 }
 
 #[cfg(test)]
@@ -61,6 +68,8 @@ mod tests {
         assert_eq!(backlog.add(100), Duration::from_secs(32));
         tokio::time::advance(Duration::from_secs(16)).await;
         assert_eq!(backlog.remaining(), Duration::from_secs(16));
+        backlog.confirm(0);
+        assert_eq!(backlog.add(100), Duration::ZERO);
         for _ in 0..9 {
             backlog.add(MAX_FRAME);
         }

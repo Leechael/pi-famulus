@@ -7267,6 +7267,16 @@ fn redial(rt: &tokio::runtime::Runtime, leaf: &Fixture, addr: &str) -> RawPeer {
     next
 }
 
+/// Read what has arrived, which answers the pings in it: a peer that the test
+/// only holds is taken for dead after 15s of the daemon's clock.
+fn answer_pings(rt: &tokio::runtime::Runtime, peer: &mut RawPeer) {
+    rt.block_on(async {
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(10), peer.read_text()).await
+        {}
+    });
+}
+
 async fn read_frame(peer: &mut RawPeer, wanted: impl Fn(&Value) -> bool) -> Value {
     let read = async {
         loop {
@@ -9887,6 +9897,7 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
             "the renewal never reached the leaf: {}",
             daemon_status(&leaf)
         );
+        answer_pings(&rt, &mut link);
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }
@@ -9902,6 +9913,7 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
             "the link to the root stayed up: {}",
             daemon_status(&leaf)
         );
+        answer_pings(&rt, &mut link);
         leaf.tick_within(&deadline);
     }
     fs::remove_file(&hold).unwrap();

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify, Semaphore};
+use std::sync::atomic::Ordering;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
@@ -34,8 +35,15 @@ pub const PRE_ADMISSION_LIMIT: usize = 8;
 pub const PRE_ADMISSION_PER_SOURCE: usize = 2;
 /// Wait for a TLS ClientHello before spending the 15s handshake budget.
 pub const FIRST_BYTE_MS: u64 = 3_000;
-pub const PING_INTERVAL_MS: u64 = 20_000;
-pub const PONG_WAIT_MS: u64 = 20_000;
+/// A dead idle link is found within `PING_INTERVAL_MS + PONG_WAIT_MS`.
+pub const PING_INTERVAL_MS: u64 = 10_000;
+/// The silence that ends a link once a ping is out. Any frame or byte from the
+/// peer starts it again, and it does not run while our own writes are on the
+/// way (`Traffic`).
+pub const PONG_WAIT_MS: u64 = 5_000;
+/// A deadline looked at this long after it was due says that we were away
+/// (asleep, or stalled), not that the peer was silent.
+const LATE_TICK_MS: u64 = 1_000;
 const PING_INTERVAL: Duration = Duration::from_millis(PING_INTERVAL_MS);
 const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3418,8 +3426,12 @@ fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
 #[derive(Default)]
 pub(crate) struct Traffic {
     outflow: std::sync::Mutex<Backlog>,
-    /// Bytes read from the socket, counted as they arrive.
+    /// Bytes read from the socket so far: a frame still arriving moves it.
     pub(crate) inbound: Arc<std::sync::atomic::AtomicU64>,
+    /// The writer is in the middle of a frame.
+    writing: std::sync::atomic::AtomicBool,
+    /// Bytes written after the last ping.
+    since_ping: std::sync::atomic::AtomicU64,
 }
 
 /// Counters say nothing of who was admitted: two admissions compare alike.
@@ -3451,10 +3463,15 @@ async fn write_frames(
     while let Some(message) = out.recv().await {
         let close = message.is_close();
         let budget = WRITE_TIMEOUT + traffic.outflow.lock().unwrap().add(message.len());
-        if !matches!(
-            tokio::time::timeout(budget, sink.send(message)).await,
-            Ok(Ok(()))
-        ) || close
+        if message.is_ping() {
+            traffic.since_ping.store(0, Ordering::Relaxed);
+        } else {
+            traffic.since_ping.fetch_add(message.len() as u64, Ordering::Relaxed);
+        }
+        traffic.writing.store(true, Ordering::Relaxed);
+        let written = tokio::time::timeout(budget, sink.send(message)).await;
+        traffic.writing.store(false, Ordering::Relaxed);
+        if !matches!(written, Ok(Ok(()))) || close
         {
             break;
         }
@@ -3765,6 +3782,9 @@ async fn drive_session(
         .now_ms()
         .saturating_add(PING_INTERVAL.as_millis() as u64);
     let mut pong_deadline: Option<u64> = None;
+    let traffic = admitted.traffic.clone();
+    // `Traffic::inbound` when the pong deadline was last set.
+    let mut heard = 0;
     let mut ping_seq: u64 = 0;
     let mut inflight_ping: Option<(u64, std::time::Instant, u64)> = None;
     let mut rtt_probe_deadline: Option<u64> =
@@ -3906,6 +3926,19 @@ async fn drive_session(
             // 1 ms would then start again and, on a clock that moves in
             // steps, end a whole step late each time that happens.
             _ = rt.clock.sleep_until("intercom-mesh-pong", pong_deadline.unwrap_or(u64::MAX)), if pong_deadline.is_some() => {
+                let now = rt.clock.now_ms();
+                let read = traffic.inbound.load(Ordering::Relaxed);
+                // The ping or its answer may still be on the way: behind a
+                // frame of ours, or behind one of the peer's that is arriving.
+                let waiting = read != heard
+                    || traffic.writing.load(Ordering::Relaxed)
+                    || !traffic.outflow.lock().unwrap().remaining().is_zero();
+                let late = pong_deadline.is_some_and(|due| now > due.saturating_add(LATE_TICK_MS));
+                if waiting || late {
+                    heard = read;
+                    pong_deadline = Some(now.saturating_add(PONG_WAIT_MS));
+                    continue;
+                }
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
@@ -3921,6 +3954,7 @@ async fn drive_session(
                 }
                 let sent_ms = rt.clock.now_ms();
                 inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
+                heard = traffic.inbound.load(Ordering::Relaxed);
                 pong_deadline = Some(sent_ms.saturating_add(PONG_WAIT.as_millis() as u64));
             }
             _ = rt.clock.sleep("intercom-mesh-rtt-probe", until_rtt_probe.unwrap_or(Duration::from_secs(365 * 86400))), if rtt_probe_deadline.is_some() && pong_deadline.is_none() && drain_until.is_none() => {
@@ -3982,6 +4016,10 @@ async fn drive_session(
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
+                // Whatever the peer sends proves it is there.
+                if matches!(incoming, Some(Ok(_))) && pong_deadline.is_some() {
+                    pong_deadline = Some(rt.clock.now_ms().saturating_add(PONG_WAIT_MS));
+                }
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
                         // A replaced connection is not written; the socket
@@ -4003,6 +4041,8 @@ async fn drive_session(
                                         sent_at.elapsed().as_millis() as u64
                                     };
                                     inflight_ping = None;
+                                    let since = traffic.since_ping.load(Ordering::Relaxed);
+                                    traffic.outflow.lock().unwrap().confirm(since);
                                     if pong_deadline.is_some() {
                                         pong_deadline = None;
                                         ping_deadline = rt
@@ -7650,11 +7690,33 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<super::Message>,
     ) {
+        drive_test_traffic(rt, local, work, peer, generation, room, pushes, Default::default(), incoming)
+    }
+
+    #[allow(clippy::too_many_arguments)] // What `drive_session` is given, as a test sets it.
+    fn drive_test_traffic(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        peer: [u8; 32],
+        generation: u64,
+        room: usize,
+        pushes: super::Pushes,
+        traffic: Arc<super::Traffic>,
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
         let (out, outgoing) = tokio::sync::mpsc::channel(room);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
             let admitted = super::super::handshake::Admitted {
-                traffic: Default::default(),
+                traffic,
                 peer_spki: vec![],
                 peer_name: "trusted".into(),
                 kind: super::CredentialKind::First,
@@ -12408,5 +12470,112 @@ mod tests {
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(generation(&peer_rt), before, "the link was replaced");
         stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// A session whose peer is the test: its ping is sent and unanswered.
+    struct Pinged {
+        clock: crate::clock::Clock,
+        peer: tokio::sync::mpsc::Sender<Result<super::Message, tokio_tungstenite::tungstenite::Error>>,
+        traffic: Arc<super::Traffic>,
+        driver: tokio::task::JoinHandle<()>,
+        temp: std::path::PathBuf,
+    }
+
+    async fn unanswered_ping() -> Pinged {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+        up(&rt);
+        let work = new_work(&rt);
+        let (peer, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let traffic = Arc::<super::Traffic>::default();
+        let (driver, mut outgoing) =
+            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), incoming);
+        let ping = super::PING_INTERVAL.as_millis() as u64;
+        armed(&clock, &[("intercom-mesh-ping", ping)]).await;
+        clock.manual().unwrap().advance(ping);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(outgoing.recv().await, Some(super::Message::Ping(_))) {}
+        })
+        .await
+        .expect("no ping");
+        tokio::spawn(async move { while outgoing.recv().await.is_some() {} });
+        let pinged = Pinged { clock, peer, traffic, driver, temp };
+        pinged.waiting(super::PONG_WAIT_MS).await;
+        pinged
+    }
+
+    impl Pinged {
+        async fn waiting(&self, left: u64) {
+            armed(&self.clock, &[("intercom-mesh-pong", left)]).await;
+        }
+        async fn closed(self) {
+            tokio::time::timeout(Duration::from_secs(2), self.driver)
+                .await
+                .expect("the link stayed")
+                .unwrap();
+            std::fs::remove_dir_all(self.temp).unwrap();
+        }
+        async fn stays(self) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!self.driver.is_finished(), "the link was closed");
+            self.driver.abort();
+            std::fs::remove_dir_all(self.temp).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dead_idle_link_is_found_in_fifteen_seconds() {
+        const { assert!(super::PING_INTERVAL_MS + super::PONG_WAIT_MS <= 15_000) };
+    }
+
+    #[tokio::test]
+    async fn a_silent_peer_is_dropped_when_the_pong_is_overdue() {
+        let link = unanswered_ping().await;
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.closed().await;
+    }
+
+    #[tokio::test]
+    async fn any_frame_from_the_peer_proves_it_alive() {
+        let link = unanswered_ping().await;
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS - 1000);
+        link.peer.send(Ok(super::Message::Pong(vec![0; 8].into()))).await.unwrap();
+        link.waiting(super::PONG_WAIT_MS).await;
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS - 1000);
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn a_frame_still_arriving_proves_the_peer_alive() {
+        let link = unanswered_ping().await;
+        link.traffic.inbound.fetch_add(16 * 1024, std::sync::atomic::Ordering::Relaxed);
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.waiting(super::PONG_WAIT_MS).await;
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn a_ping_behind_our_own_large_frame_is_not_overdue() {
+        let link = unanswered_ping().await;
+        link.traffic.outflow.lock().unwrap().add(1 << 20);
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.waiting(super::PONG_WAIT_MS).await;
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_tick_of_our_own_is_not_silence_of_the_peer() {
+        let link = unanswered_ping().await;
+        // Asleep for a minute: the deadline is long past when we look.
+        link.clock.manual().unwrap().advance(60_000);
+        link.waiting(super::PONG_WAIT_MS).await;
+        // Still silent afterwards: now it counts.
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.closed().await;
     }
 }
