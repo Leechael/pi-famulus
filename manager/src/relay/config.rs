@@ -688,6 +688,8 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
         plaintext_endpoints: opts.plaintext_endpoints
             || stored.plaintext_endpoints.unwrap_or(false),
         #[cfg(test)]
+        list_rows: None,
+        #[cfg(test)]
         handshake: None,
         #[cfg(test)]
         http_lease_ttl: None,
@@ -865,6 +867,8 @@ async fn serve(path: &Path) -> io::Result<()> {
     let options = Options {
         limits: config.limits,
         plaintext_endpoints: config.plaintext_endpoints,
+        #[cfg(test)]
+        list_rows: None,
         #[cfg(test)]
         handshake: None,
         #[cfg(test)]

@@ -445,6 +445,8 @@ pub struct Options {
     pub limits: Limits,
     pub plaintext_endpoints: bool,
     #[cfg(test)]
+    pub list_rows: Option<usize>,
+    #[cfg(test)]
     pub handshake: Option<Duration>,
     #[cfg(test)]
     pub http_lease_ttl: Option<Duration>,

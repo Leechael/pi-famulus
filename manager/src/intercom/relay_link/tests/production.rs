@@ -624,6 +624,7 @@ fn link_config(cfg: &Config) -> Arc<LinkConfig> {
 fn make_handle(cfg: &Config, config: Arc<LinkConfig>, keys: Arc<e2ee::Keys>) -> Handle {
     Handle {
         published: Default::default(),
+        listing: Default::default(),
         identity_stamp: identity::mesh_stamp(&cfg.state_dir),
         directory: Arc::new(Mutex::new(
             Directory::open(&config.root, &cfg.state_dir.join("mesh"), vec![]).unwrap(),

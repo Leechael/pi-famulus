@@ -193,6 +193,10 @@ pub(crate) enum Outcome {
     },
 }
 
+/// Names the refusal of a directory too large to list. A client keeps its link
+/// and its last directory on it, so the text is part of the protocol.
+pub(crate) const LIST_OVERFLOW: &str = "directory too large";
+
 pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
     use StoreError::*;
     let (code, message) = match error {
@@ -202,7 +206,7 @@ pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome>
             ("invalid_argument", invalid)
         }
         Capacity => ("unavailable", "session message capacity reached"),
-        ListOverflow => ("unavailable", "directory too large"),
+        ListOverflow => ("unavailable", LIST_OVERFLOW),
         Busy | Unavailable => ("unavailable", "operation unavailable"),
     };
     Some(Outcome::Error {

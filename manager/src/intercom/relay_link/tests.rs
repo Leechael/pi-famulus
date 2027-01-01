@@ -710,6 +710,7 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     let keys = Arc::new(e2ee::Keys::load(&mesh_dir, &receiver).unwrap());
     let handle = Handle {
         published: Default::default(),
+        listing: Default::default(),
         config: receiver.clone(),
         crypto: Crypto::Hpke(keys.clone()),
         directory: Arc::new(Mutex::new(
@@ -1453,6 +1454,64 @@ async fn nothing_overtakes_a_delivery_left_to_be_retried() {
         receiver.stop().await;
         sender.stop().await;
         fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A directory the relay cannot list must not cost the connection.
+#[tokio::test]
+async fn an_oversized_directory_keeps_the_link_and_the_last_directory() {
+    use crate::relay::tests::delivery_wire::add_member;
+    const OTHER: &str = "pi/other";
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start_listing_at_most(2).await;
+        let (a, am) = add_member(&mut fixture, "overflow-a");
+        let (b, bm) = add_member(&mut fixture, "overflow-b");
+        let (a_mgr, _a_plugin) = manager_at(&fixture.temp.0.join("a"), SOURCE, NOW);
+        let (b_mgr, _b_plugin) = manager_at(&fixture.temp.0.join("b"), TARGET, NOW);
+        let peer = |device, credential| {
+            Arc::new(Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: fixture.mesh.authority.root_spki().to_vec(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: FIXTURE_KEY,
+                ohttp: None,
+            })
+        };
+        let b_device = identity::fingerprint(b.device.spki());
+        let second = attach(&b_mgr, peer(b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let first = attach(&a_mgr, peer(a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        first.refresh().await.unwrap();
+        let route = format!("{TARGET}@{b_device}");
+        let resolves = || first.handle.directory.lock().unwrap().resolve(&route, NOW).is_ok();
+        assert!(resolves());
+        let reason = || a_mgr.state.lock().unwrap().incoming.replay.relay_status.reason;
+        // A third row takes the directory over what the relay lists.
+        let mut more = add_session(&b_mgr, OTHER);
+        b_mgr.state.lock().unwrap().mesh.wake.clone().notify_waiters();
+        tokio::time::timeout(BUDGET * 2, async {
+            loop {
+                assert!(first.refresh().await.is_ok(), "the relay link ended");
+                if !reason().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the overflow was never reported");
+        assert!(reason().contains("directory too large"), "{}", reason());
+        assert!(resolves(), "the last verified directory was dropped");
+        more.close();
+        second.stop().await;
+        first.stop().await;
     })
     .await
     .unwrap();

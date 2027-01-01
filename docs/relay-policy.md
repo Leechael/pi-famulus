@@ -52,6 +52,8 @@ The relay scans a device's queued messages in the order it admitted them: a sequ
 
 A receive may set `max_deliveries` and list up to 64 `paused` sessions. Deliveries beyond that stay queued at the relay, while receipts and authority requests still arrive. The manager uses this so that sessions that stopped reading can neither overflow its queues and force a reconnect nor keep other sessions from receiving: one is paused at 128 unsettled deliveries or 4 MiB, and at 16 or 1 MiB once half of the manager's queue space is taken.
 
+The manager lists the mesh directory every 3 seconds. A relay refuses to list one larger than its 1 MiB reply; the manager then keeps its link and the last verified directory, which expires as usual, and `pi-famulus` shows `relay directory too large` as the link reason.
+
 Limits of the HTTP listener:
 
 - At most `2 * (admitted + handshakes)` connections that are not doing authenticated work. A new one beyond that closes the oldest such connection instead of being refused. Upgraded WebSockets, running requests, waiting receives, and the protected answers described below do not count.

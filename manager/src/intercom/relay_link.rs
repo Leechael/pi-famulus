@@ -20,7 +20,7 @@ use crate::relay::{
     manifest::{self, Invalid, Publisher},
     store::recipient_receipt::{Binding, Status},
     submission::{Routing, Submission},
-    wire::{Authority, Outcome, Push, Request, VERSION},
+    wire::{Authority, Listed, Outcome, Push, Request, LIST_OVERFLOW, VERSION},
 };
 #[cfg(test)]
 use ring::{
@@ -143,11 +143,22 @@ pub(super) struct Handle {
     crypto: Crypto,
     directory: Arc<Mutex<Directory>>,
     published: Arc<Mutex<Option<Published>>>,
+    listing: Arc<Mutex<Listing>>,
     identity_stamp: identity::MeshStamp,
     scope: String,
     generation: u64,
     commands: mpsc::Sender<Command>,
 }
+
+/// What the relay last listed on this connection.
+#[derive(Default)]
+struct Listing {
+    rows: Vec<Listed>,
+    /// The relay refused to list the directory: `rows` is what it last did.
+    overflow: bool,
+}
+
+const OVERFLOW_STATUS: &str = "relay directory too large; using the last verified one";
 
 struct Published {
     rows: Vec<manifest::Row>,
@@ -246,6 +257,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
             crypto,
             directory: Arc::new(Mutex::new(directory)),
             published: Default::default(),
+            listing: Default::default(),
             identity_stamp: stamp,
             commands,
         }
@@ -284,6 +296,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
         return Err(Invalid);
     }
     rt.state.lock().unwrap().incoming.replay.relay = Some(handle.clone());
+    report_overflow(rt, &handle);
     drop(admission);
     let (stop, stopped) = watch::channel(false);
     let task = tokio::spawn(drive(rt.clone(), handle.clone(), client, inbox, stopped));
@@ -400,7 +413,7 @@ async fn list_within(
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
-    let Outcome::List { manifests } = timed(
+    let outcome = timed(
         client,
         Request::List {
             v: VERSION,
@@ -409,14 +422,46 @@ async fn list_within(
         Instant::now() + within,
         None,
     )
-    .await?
-    else {
-        return Err(Invalid);
+    .await?;
+    let manifests = {
+        let mut listing = handle.listing.lock().unwrap();
+        match outcome {
+            Outcome::List { manifests } => {
+                listing.rows = manifests;
+                listing.overflow = false;
+            }
+            // Reconnecting would meet the same refusal, over and over.
+            Outcome::Error { code, message }
+                if code == "unavailable" && message == LIST_OVERFLOW =>
+            {
+                listing.overflow = true;
+            }
+            _ => return Err(Invalid),
+        }
+        listing.rows.clone()
     };
+    report_overflow(rt, handle);
     let now = observed_now(rt).await?;
     let directory = handle.directory.clone();
+    // The last list is verified again, so expiry applies to it as to a new one.
     tokio::task::spawn_blocking(move || directory.lock().unwrap().refresh(manifests, now))
         .await.map_err(|_| Invalid)?
+}
+
+/// Shows an overflow in the link status of the registered connection. A new one
+/// reports it once it is registered.
+fn report_overflow(rt: &Runtime, handle: &Handle) {
+    let overflow = handle.listing.lock().unwrap().overflow;
+    let mut state = rt.state.lock().unwrap();
+    let replay = &mut state.incoming.replay;
+    if replay.relay.as_ref().is_none_or(|live| live.generation != handle.generation) {
+        return;
+    }
+    if overflow {
+        replay.relay_status.reason = OVERFLOW_STATUS;
+    } else if replay.relay_status.reason == OVERFLOW_STATUS {
+        replay.relay_status.reason = "";
+    }
 }
 
 async fn drive(

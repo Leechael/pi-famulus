@@ -148,6 +148,7 @@ async fn supervise(
                     client.tls_kx().to_string(),
                     Some(client.transport_label().to_string()),
                 );
+                super::report_overflow(rt, &handle);
                 let (_running, stopped) = watch::channel(false);
                 let connected = Instant::now();
                 // The sender is retained across drive; its loss is not a stop.
@@ -484,6 +485,7 @@ async fn open(
         crypto: Crypto::Hpke(Arc::new(keys)),
         directory: Arc::new(Mutex::new(directory)),
         published: Default::default(),
+        listing: Default::default(),
         identity_stamp: stamp.clone(),
         scope,
         generation,
