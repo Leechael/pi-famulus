@@ -570,6 +570,46 @@ mod tests {
         }
     }
 
+    /// A webhook POST whose effect cannot be ruled out is `unknown`; one the
+    /// endpoint refused, or that never left, is `dropped`.
+    #[tokio::test]
+    async fn a_webhook_post_that_left_is_unknown_and_one_that_did_not_is_dropped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // One answer (`""` closes without one), then nothing listens: the
+        // retries are refused.
+        for (answer, want) in [(Some("500 Internal Server Error"), "unknown"), (Some(""), "unknown"), (Some("400 Bad Request"), "dropped"), (None, "dropped")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/hook", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let Some(answer) = answer else { return };
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                let reply = format!("HTTP/1.1 {answer}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                if !answer.is_empty() {
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let dir = TempDir::new();
+            let cfg = Config {
+                state_dir: dir.0.clone(),
+                endpoints: vec![super::super::config::Endpoint {
+                    name: "hook".into(), url, secret: "secret".into(), auth: "hmac".into(), relay_plaintext: false,
+                }],
+                ..Config::default()
+            };
+            let rt = engine::transport_runtime_on(cfg, Clock::manual_for_test());
+            rt.state.lock().unwrap().sessions.insert("pi/sender".into(), Session {
+                value: json!({"id":"pi/sender","harness":"pi"}),
+                owner: 1, epoch: 1, tx: mpsc::channel(1).0, disconnect: None,
+                caps: Default::default(), idle_since: None,
+            });
+            let result = rt.send("pi/sender", "webhook/hook", "body", "", "").await.unwrap();
+            assert_eq!(result["status"], want, "{answer:?}: {result}");
+            server.await.unwrap();
+        }
+    }
+
     /// A local session with the same id as the sender must not get the reply.
     #[tokio::test]
     async fn direct_deliveries_name_the_device_of_their_reply_route() {
