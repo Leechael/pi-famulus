@@ -1194,3 +1194,66 @@ async fn waking_drops_a_dead_relay_link_promptly() {
     .expect("the dead link stayed");
     running.stop().await;
 }
+
+/// Two managers on one relay, and the address the first sends to.
+async fn a_relay_pair() -> (Fixture, [Shared; 2], [Running; 2], String, mpsc::Receiver<LocalPush>) {
+    let mut fixture = Fixture::start().await;
+    let (a, am) = crate::relay::tests::delivery_wire::add_member(&mut fixture, "queue-sender");
+    let (b, bm) = crate::relay::tests::delivery_wire::add_member(&mut fixture, "queue-recipient");
+    let to = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
+    let (tx_mgr, _) = manager(&fixture.temp.0.join("tx"), SOURCE);
+    let (rx_mgr, plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+    let peer = |device, credential| {
+        Arc::new(Peer {
+            addr: fixture.addr,
+            pin: fixture.pin,
+            root: fixture.mesh.authority.root_spki().to_vec(),
+            device: Arc::new(device),
+            credential,
+            fixture_key: FIXTURE_KEY,
+            ohttp: None,
+        })
+    };
+    let receiver = attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec())).await.unwrap();
+    let sender = attach(&tx_mgr, peer(a.device, am.as_bytes().to_vec())).await.unwrap();
+    receiver.refresh().await.unwrap();
+    sender.refresh().await.unwrap();
+    (fixture, [tx_mgr, rx_mgr], [sender, receiver], to, plugin)
+}
+
+#[tokio::test]
+async fn a_send_taken_near_the_end_of_its_wait_has_the_whole_budget_of_an_rpc() {
+    let (fixture, [tx, _rx], [sender, _receiver], to, _plugin) = a_relay_pair().await;
+    let stalled = sender.stall();
+    let sent = tokio::spawn(async move { tx.send(SOURCE, &to, "body", "", "bypass").await });
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let (arrived, release) = fixture.request_gate.arm();
+    stalled.send(()).unwrap();
+    arrived.await.unwrap();
+    // More than was left of the wait in the queue.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    release.send(true).unwrap();
+    let sent = sent.await.unwrap().unwrap();
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    assert!(relay_up(&_rx), "the link was dropped");
+    sender.refresh().await.expect("the link was dropped");
+}
+
+#[tokio::test]
+async fn a_send_that_never_left_the_queue_is_reported_as_not_sent() {
+    let (fixture, [tx, _rx], [sender, _receiver], to, _plugin) = a_relay_pair().await;
+    let stalled = sender.stall();
+    // An extension of the previous version gives up on a request after 30s.
+    let sent = tokio::time::timeout(
+        Duration::from_secs(16),
+        tx.send(SOURCE, &to, "body", "", "bypass"),
+    )
+    .await
+    .expect("no answer while the link was busy")
+    .unwrap();
+    assert_eq!(sent["status"], "unavailable", "{sent}");
+    let (mut arrived, _release) = fixture.request_gate.arm();
+    stalled.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(arrived.try_recv().is_err(), "a send given up on was made");
+}
