@@ -26,6 +26,8 @@ mod engine;
 pub(crate) mod prekey;
 mod replay;
 pub(crate) mod relay_link;
+#[cfg(test)]
+pub(crate) mod weak_link;
 mod service;
 mod tls;
 mod webhook;

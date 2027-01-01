@@ -1052,3 +1052,34 @@ async fn a_device_the_relay_does_not_list_is_reached_over_its_direct_link() {
     relay.stop().await;
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn an_rpc_outlasts_a_relay_that_answers_after_six_seconds() {
+    let fixture = Fixture::start().await;
+    let mut client = crate::relay::client::Client::connect(
+        fixture.addr,
+        fixture.pin,
+        fixture.mesh.authority.root_spki(),
+        &fixture.mesh.device,
+        fixture.mesh.credential.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (arrived, release) = fixture.request_gate.arm();
+    let held = async {
+        arrived.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        release.send(true).unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        call(
+            &mut client,
+            Request::List {
+                v: VERSION,
+                id: rpc_id(),
+            },
+        ),
+        held
+    );
+    assert!(matches!(outcome, Ok(Outcome::List { .. })));
+}

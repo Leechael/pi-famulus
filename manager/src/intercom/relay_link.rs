@@ -33,12 +33,19 @@ use std::{
     time::Duration,
 };
 pub(super) use supervisor::{start, LinkStatus};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
 
 #[cfg(test)]
 mod tests;
 
-const BUDGET: Duration = Duration::from_secs(5);
+/// One relay RPC. For a send it starts when the command is queued.
+const BUDGET: Duration = Duration::from_secs(15);
+/// How long a caller waits past the deadline of its queued command, so that it
+/// never gives up on an answer the link is about to report.
+const ANSWER_SLACK: Duration = Duration::from_secs(1);
 type Response = Result<Value, &'static str>;
 
 #[cfg(test)]
@@ -90,6 +97,7 @@ enum Command {
         origin: String,
         mid: String,
         body: String,
+        deadline: Instant,
         result: oneshot::Sender<Response>,
     },
     #[cfg(test)]
@@ -98,6 +106,7 @@ enum Command {
         target: Box<Target>,
         routing: Box<Routing>,
         body: String,
+        deadline: Instant,
         result: oneshot::Sender<Response>,
     },
 }
@@ -262,7 +271,11 @@ fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Resu
 }
 
 async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid> {
-    tokio::time::timeout(BUDGET, client.call(request))
+    call_by(client, request, Instant::now() + BUDGET).await
+}
+
+async fn call_by(client: &mut Client, request: Request, deadline: Instant) -> Result<Outcome, Invalid> {
+    tokio::time::timeout_at(deadline, client.call(request))
         .await
         .map_err(|_| Invalid)?
 }
@@ -330,15 +343,16 @@ async fn drive(
                         let _ = reply.send(result);
                         if lost { return Err(Invalid); }
                     }
-                    Some(Command::Endpoint {target,origin,mid,body,result}) => {
-                        if !result.is_closed() {
-                            let ans = endpoint::submit(&rt,&handle,&mut client,*target,&origin,mid,body).await;
+                    Some(Command::Endpoint {target,origin,mid,body,deadline,result}) => {
+                        // Too old to start: the caller answers for it.
+                        if !result.is_closed() && Instant::now() < deadline {
+                            let ans = endpoint::submit(&rt,&handle,&mut client,*target,&origin,mid,body,deadline).await;
                             let _ = result.send(ans?);
                         }
                     }
-                    Some(Command::Send {target,routing,body,result}) => {
-                        if !result.is_closed() {
-                            let ans = submit(&rt,&handle,&mut client,*target,*routing,&body).await;
+                    Some(Command::Send {target,routing,body,deadline,result}) => {
+                        if !result.is_closed() && Instant::now() < deadline {
+                            let ans = submit(&rt,&handle,&mut client,*target,*routing,&body,deadline).await;
                             let _ = result.send(ans?);
                         }
                     }
@@ -720,6 +734,7 @@ async fn submit(
     target: Target,
     routing: Routing,
     body: &str,
+    deadline: Instant,
 ) -> Result<Response, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
@@ -770,13 +785,14 @@ async fn submit(
     })
     .map_err(|_| Invalid)?
     .map_err(|_| Invalid)?;
-    let outcome = call(
+    let outcome = call_by(
         client,
         Request::Send {
             v: VERSION,
             id: rpc_id(),
             submission: sub,
         },
+        deadline,
     )
     .await?;
     match outcome {
@@ -891,7 +907,7 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
             if let Some((active, token)) = route {
                 if active {
                     let _ = tokio::time::timeout(
-                        BUDGET,
+                        Duration::from_secs(5),
                         rt.receipt(&r.message_id, &binding.to_session, &r.status),
                     )
                     .await;
@@ -1203,8 +1219,9 @@ async fn send_resolved(
             delivery.relay_authority = true;
         }
         let (tx,rx) = oneshot::channel();
-        h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),result:tx}).map_err(|_| "relay queue unavailable")?;
-        tokio::time::timeout(BUDGET,rx).await.ok().and_then(Result::ok).unwrap_or_else(|| Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})))
+        let deadline = Instant::now() + BUDGET;
+        h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),deadline,result:tx}).map_err(|_| "relay queue unavailable")?;
+        tokio::time::timeout_at(deadline + ANSWER_SLACK,rx).await.ok().and_then(Result::ok).unwrap_or_else(|| Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})))
     }.await;
     if let Ok(value) = &response {
         let mut state = rt.state.lock().unwrap();

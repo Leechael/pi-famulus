@@ -44,6 +44,8 @@ const OHTTP_MAX_PENDING_ACKS: usize = 512;
 const UNSUPPORTED_LIMIT: u32 = 2;
 /// How long errors that may pass have to last before `auto` mode polls. Longer
 /// once streaming has worked. Well below `SESSION_SILENCE` in any case.
+/// TCP, TLS, upgrade and hello together (docs: relay client budgets).
+const DIAL_TIME: Duration = Duration::from_secs(15);
 const NEW_STREAM_PATIENCE: Duration = Duration::from_secs(5);
 const PROVEN_STREAM_PATIENCE: Duration = Duration::from_secs(15);
 /// When `auto` mode tries streaming again. Doubles with each failure.
@@ -283,7 +285,7 @@ impl Client {
         credential: &[u8],
         authority: bool,
     ) -> Result<Self, DialError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let authority_host = url
             .as_str()
             .strip_prefix("wss://")
@@ -365,7 +367,7 @@ impl Client {
         credential: &[u8],
         authority: bool,
     ) -> Result<Self, DialError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let authority_host = url
             .host_str()
             .ok_or(DialError::Transport)?
@@ -423,7 +425,7 @@ impl Client {
         credential: &[u8],
         authority_host: &str,
     ) -> Result<Self, DialError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|_| DialError::Transport)?;
@@ -462,7 +464,7 @@ impl Client {
         presentation_kind: &str,
         authority_host: &str,
     ) -> Result<Vec<u8>, OnboardingError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|_| OnboardingError::Transport)?;
@@ -523,7 +525,7 @@ impl Client {
         presentation_kind: &str,
         https: bool,
     ) -> Result<Vec<u8>, OnboardingError> {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + DIAL_TIME;
         let authority_host = url
             .as_str()
             .strip_prefix("wss://")

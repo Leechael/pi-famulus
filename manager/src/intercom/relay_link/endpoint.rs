@@ -114,16 +114,18 @@ pub(super) async fn send(
     }
     let mid = rpc_id();
     let (tx, rx) = oneshot::channel();
+    let deadline = Instant::now() + BUDGET;
     h.commands
         .try_send(Command::Endpoint {
             target: Box::new(target),
             origin: origin.into(),
             mid: mid.clone(),
             body: body.into(),
+            deadline,
             result: tx,
         })
         .map_err(|_| "relay queue unavailable")?;
-    tokio::time::timeout(BUDGET, rx)
+    tokio::time::timeout_at(deadline + ANSWER_SLACK, rx)
         .await
         .ok()
         .and_then(Result::ok)
@@ -133,6 +135,7 @@ pub(super) async fn send(
         .map_err(str::to_owned)
 }
 
+#[allow(clippy::too_many_arguments)] // The link's own state, and the queued command.
 pub(super) async fn submit(
     rt: &Runtime,
     h: &Handle,
@@ -141,6 +144,7 @@ pub(super) async fn submit(
     origin: &str,
     mid: String,
     body: String,
+    deadline: Instant,
 ) -> Result<Response, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
@@ -165,13 +169,14 @@ pub(super) async fn submit(
     rt.with_ingress(|db| db.track_endpoint(&h.scope, &binding, origin, expiry, now))
         .map_err(|_| Invalid)?
         .map_err(|_| Invalid)?;
-    let status = match call(
+    let status = match call_by(
         client,
         Request::PlaintextEndpointSubmit {
             v: VERSION,
             id: rpc_id(),
             submission,
         },
+        deadline,
     )
     .await?
     {
