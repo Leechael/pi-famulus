@@ -1,6 +1,6 @@
 use super::commands::DEFAULT_MEMBER_VALIDITY_MS;
 use super::handshake::{
-    accept, base64_decode, base64_encode, dial, keep, Direction, HandshakeError, Keep,
+    accept_wire2, base64_decode, base64_encode, dial_wire2, keep, Direction, HandshakeError, Keep,
     LocalIdentity,
 };
 use super::identity::{
@@ -290,6 +290,8 @@ pub(in crate::intercom) struct PeerLive {
     pub retry_at_ms: Option<u64>,
     pub tls_kx: String,
     pub rtt_ms: Option<u64>,
+    /// The wire protocol of the link the device had last.
+    pub wire: Option<u8>,
 }
 
 impl MeshLive {
@@ -362,6 +364,7 @@ impl MeshLive {
                 "fingerprint": peer.fingerprint,
                 "name": peer.name,
                 "retryAt": peer.retry_at_ms,
+                "wire": peer.wire,
             })).collect::<Vec<_>>(),
         })
     }
@@ -1807,7 +1810,7 @@ async fn inbound_handshake(
         state.mesh.handshakes = state.mesh.handshakes.saturating_add(1);
     }
     let now = rt.clock.now_ms();
-    let established = accept(tcp, local.clone(), now).await;
+    let established = accept_wire2(tcp, local.clone(), now).await;
     drop(permit);
     drop(source);
     match established {
@@ -2088,7 +2091,7 @@ async fn dial_once(
     let now = rt.clock.now_ms();
     let remote_ip = tcp.peer_addr().ok().map(|addr| addr.ip());
     let local_ip = tcp.local_addr().ok().map(|addr| addr.ip());
-    let connect_result = dial(tcp, local.clone(), expected, now).await;
+    let connect_result = dial_wire2(tcp, local.clone(), expected, now).await;
     match connect_result {
         Ok(established) => {
             let peer_id = mesh_id(&established.admitted.peer_spki);
@@ -2263,6 +2266,15 @@ async fn admit(
     } else {
         None
     };
+    if admitted.wire2 {
+        let settings = Message::Binary(crate::wire::settings().into());
+        if !matches!(
+            tokio::time::timeout(WRITE_TIMEOUT, stream.send(settings)).await,
+            Ok(Ok(()))
+        ) {
+            return AdmitEnd::Lost("it did not take the first frame of the link".into());
+        }
+    }
     #[cfg(feature = "test-clock")]
     let _ = tokio::task::spawn_blocking(|| test_hold("PI_FAMULUS_MESH_HOLD_ADMISSION")).await;
     // The root is the authority on names: it goes by its registry, not by a
@@ -2304,32 +2316,55 @@ async fn admit(
             "v": 1,
             "credential": base64_encode(credential.as_bytes())
         });
+        let Some(message) = on_wire(admitted.wire2, Message::Text(frame.to_string().into()))
+        else {
+            return AdmitEnd::Lost("its member credential could not be encoded".into());
+        };
         if !matches!(
-            tokio::time::timeout(
-                WRITE_TIMEOUT,
-                stream.send(Message::Text(frame.to_string().into()))
-            )
-            .await,
+            tokio::time::timeout(WRITE_TIMEOUT, stream.send(message)).await,
             Ok(Ok(()))
         ) {
             return AdmitEnd::Lost("it did not take its member credential in time".into());
         }
     }
     let initial_frame = if !is_root && own_first && admitted.kind == CredentialKind::Member {
-        match tokio::time::timeout(WRITE_TIMEOUT, stream.next()).await {
+        // On a v2 link the peer's Settings come ahead of it.
+        let first = async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(message)) if admitted.wire2 && is_settings(&message) => {}
+                    other => break other,
+                }
+            }
+        };
+        match tokio::time::timeout(WRITE_TIMEOUT, first).await {
             Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
                 return AdmitEnd::Lost(
                     "it closed the link before this device had its member credential".into(),
                 );
             }
-            Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<Value>(&text) {
-                Ok(frame) if str_field(&frame, "type") == "credential" => {
-                    handle_own_credential(rt, &frame).await;
-                    None
+            Ok(Some(Ok(message))) => {
+                // A credential is small: it is one message, never chunks.
+                let frame = match &message {
+                    Message::Binary(bytes) if admitted.wire2 => {
+                        crate::wire::direct::DirectReader::default()
+                            .read(bytes)
+                            .ok()
+                            .flatten()
+                    }
+                    Message::Text(text) if !admitted.wire2 => {
+                        serde_json::from_str::<Value>(text).ok()
+                    }
+                    _ => None,
+                };
+                match frame.filter(|frame| str_field(frame, "type") == "credential") {
+                    Some(frame) => {
+                        handle_own_credential(rt, &frame).await;
+                        None
+                    }
+                    None => Some(Ok(message)),
                 }
-                _ => Some(Ok(Message::Text(text))),
-            },
-            Ok(Some(Ok(frame))) => Some(Ok(frame)),
+            }
             Err(_) => None,
         }
     } else {
@@ -2476,6 +2511,12 @@ async fn admit(
             generation
         })
     };
+    if listed.is_some() && !reject {
+        let mut state = rt.state.lock().unwrap();
+        for peer in state.mesh.peers.iter_mut().filter(|peer| peer.fingerprint == fp) {
+            peer.wire = Some(if admitted.wire2 { 2 } else { 1 });
+        }
+    }
     drop(arrival);
     let Some(generation) = listed else {
         let error = identity::IdentityError::Revoked;
@@ -3013,19 +3054,42 @@ async fn send_renewal_credential(
         "v": 1,
         "credential": base64_encode(credential.as_bytes())
     });
-    let sent = tokio::time::timeout(
-        WRITE_TIMEOUT,
-        futures_util::SinkExt::send(stream, Message::Text(frame.to_string().into())),
-    )
+    // A member whose clock is behind took this for an ordinary link, and
+    // runs it as the upgrade agreed, which may be v2.
+    let frame = on_wire(admitted.wire2, Message::Text(frame.to_string().into()));
+    let sent = tokio::time::timeout(WRITE_TIMEOUT, async {
+        if admitted.wire2 {
+            let settings = Message::Binary(crate::wire::settings().into());
+            futures_util::SinkExt::send(stream, settings).await.map_err(drop)?;
+        }
+        futures_util::SinkExt::send(stream, frame.ok_or(())?)
+            .await
+            .map_err(drop)
+    })
     .await;
     let sent = matches!(sent, Ok(Ok(())));
-    let protocol_error = match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text)
-            .ok()
-            .is_some_and(|value| str_field(&value, "type") != "credential"),
-        Ok(Some(Ok(Message::Binary(_)))) => true,
-        _ => false,
+    let mut reader = crate::wire::direct::DirectReader::default();
+    let answer = async {
+        loop {
+            let value = match stream.next().await {
+                Some(Ok(Message::Text(text))) if !admitted.wire2 => {
+                    serde_json::from_str::<Value>(&text).ok()
+                }
+                Some(Ok(Message::Binary(bytes))) if admitted.wire2 => match reader.read(&bytes) {
+                    // The greeting of the member.
+                    Ok(None) => continue,
+                    Ok(value) => value,
+                    Err(_) => return true,
+                },
+                Some(Ok(Message::Text(_) | Message::Binary(_))) => return true,
+                _ => return false,
+            };
+            return value.is_some_and(|value| str_field(&value, "type") != "credential");
+        }
     };
+    let protocol_error = tokio::time::timeout(Duration::from_secs(1), answer)
+        .await
+        .unwrap_or(false);
     if protocol_error {
         close_stream(stream, CloseCode::Protocol, "protocol error").await;
     } else {
@@ -3045,15 +3109,26 @@ async fn receive_renewal_credential(
         + Unpin,
 ) {
     let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+    let mut reader = crate::wire::direct::DirectReader::default();
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
         }
         match tokio::time::timeout(left, stream.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            Ok(Some(Ok(message @ (Message::Text(_) | Message::Binary(_))))) => {
+                // A renewal is JSON. A peer that took this device for a
+                // member talks as it agreed on the upgrade, which may be v2.
+                let value = match message {
+                    Message::Text(text) => serde_json::from_str::<Value>(&text).ok().map(Some),
+                    Message::Binary(bytes) => reader.read(&bytes).ok(),
+                    _ => None,
+                };
+                let Some(value) = value else {
                     break;
+                };
+                let Some(value) = value else {
+                    continue;
                 };
                 match str_field(&value, "type") {
                     "credential" => {
@@ -3479,15 +3554,45 @@ fn pushes() -> Pushes {
     mpsc::channel(128)
 }
 
+/// A queued frame as it goes on the wire. The daemon queues JSON text, which
+/// a v2 link sends as protobuf. None for a value that has no frame.
+fn on_wire(wire2: bool, message: Message) -> Option<Message> {
+    let Message::Text(text) = &message else {
+        return Some(message);
+    };
+    if !wire2 {
+        return Some(message);
+    }
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    let frame = crate::wire::direct::encode(&value)?;
+    Some(Message::Binary(crate::wire::encode(&frame)?.into()))
+}
+
+fn is_settings(message: &Message) -> bool {
+    let Message::Binary(bytes) = message else {
+        return false;
+    };
+    matches!(
+        crate::wire::Reader::default().read(bytes),
+        Ok(Some((frame, _)))
+            if matches!(frame.kind, Some(crate::wire::pb::frame::Kind::Settings(_)))
+    )
+}
+
 /// The only writer of a connection. A write that fails or takes too long ends
 /// it, and the session with it.
 async fn write_frames(
     mut sink: impl Sink<Message> + Unpin,
     out: &mut mpsc::Receiver<Message>,
     traffic: &Traffic,
+    wire2: bool,
 ) {
     while let Some(message) = out.recv().await {
         let close = message.is_close();
+        let Some(message) = on_wire(wire2, message) else {
+            mesh_log("dropped a frame that has no v2 form");
+            continue;
+        };
         let budget = WRITE_TIMEOUT + traffic.outflow.lock().unwrap().add(message.len());
         if message.is_ping() {
             traffic.since_ping.store(0, Ordering::Relaxed);
@@ -3535,7 +3640,8 @@ async fn session(
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
     let mut writer = JoinSet::new();
     let traffic = admitted.traffic.clone();
-    writer.spawn(async move { write_frames(sink, &mut out_rx, &traffic).await });
+    let wire2 = admitted.wire2;
+    writer.spawn(async move { write_frames(sink, &mut out_rx, &traffic, wire2).await });
     drive_session(
         rt,
         id,
@@ -3825,6 +3931,7 @@ async fn drive_session(
     let mut drain_until: Option<u64> = None;
     // `Traffic::inbound` when that was last set, and the latest it may be.
     let mut drain_heard = (0, 0);
+    let mut reader = crate::wire::direct::DirectReader::default();
     loop {
         // Made before the state is looked at: it also completes for a wake
         // that comes between that look and the wait below.
@@ -4103,11 +4210,29 @@ async fn drive_session(
                             }
                         }
                     }
-                    Some(Ok(Message::Text(text))) => {
-                        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                    Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                        // Text on a v1 link, protobuf on a v2 link, and
+                        // nothing else on either.
+                        let greeting = admitted.wire2 && is_settings(&message);
+                        let read = match message {
+                            Message::Text(text) if !admitted.wire2 => {
+                                serde_json::from_str::<Value>(&text).ok().map(Some)
+                            }
+                            Message::Binary(bytes) if admitted.wire2 => reader.read(&bytes).ok(),
+                            _ => None,
+                        };
+                        let Some(read) = read else {
                             close_protocol(out_tx);
                             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
+                        };
+                        let Some(v) = read else {
+                            // The greeting of a replaced connection may not have
+                            // been read yet. It does not keep it open.
+                            if greeting {
+                                drain_heard.0 = admitted.traffic.inbound.load(std::sync::atomic::Ordering::Relaxed);
+                            }
+                            continue;
                         };
                         let kind = str_field(&v, "type");
                         let is_reply = v["rpc_reply"] == true;
@@ -4235,11 +4360,6 @@ async fn drive_session(
                             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         }
-                    }
-                    Some(Ok(Message::Binary(_))) => {
-                        close_protocol(out_tx);
-                        teardown(&rt, id, peer_id, &fp, generation, &mut rx);
-                        return;
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         teardown(&rt, id, peer_id, &fp, generation, &mut rx);
@@ -6377,6 +6497,7 @@ mod tests {
             direction: super::Direction::Inbound,
             renewal_only: true,
             presented: credential.as_bytes().to_vec(),
+            wire2: false,
             tls_kx: String::new(),
         };
         let credentials = |socket: &RenewalSocket| {
@@ -7563,6 +7684,7 @@ mod tests {
             direction: Direction::Inbound,
             renewal_only: false,
             presented: vec![],
+            wire2: false,
             tls_kx: String::new(),
         };
         let work = MeshWork::new(&rt);
@@ -7729,7 +7851,7 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<super::Message>,
     ) {
-        drive_test_traffic(rt, local, work, peer, generation, room, pushes, Default::default(), incoming)
+        drive_test_traffic(rt, local, work, peer, generation, room, pushes, Default::default(), false, incoming)
     }
 
     #[allow(clippy::too_many_arguments)] // What `drive_session` is given, as a test sets it.
@@ -7742,6 +7864,7 @@ mod tests {
         room: usize,
         pushes: super::Pushes,
         traffic: Arc<super::Traffic>,
+        wire2: bool,
         incoming: impl futures_util::Stream<
                 Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
             > + Unpin
@@ -7763,6 +7886,7 @@ mod tests {
                 direction: super::Direction::Inbound,
                 renewal_only: false,
                 presented: vec![],
+                wire2,
                 tls_kx: String::new(),
             };
             super::drive_session(
@@ -7846,6 +7970,201 @@ mod tests {
             assert_eq!(writer.capacity(), 0);
             std::task::Poll::Ready(Some(Ok(text(frame))))
         })
+    }
+
+    /// The same session over a link that negotiated the v2 wire protocol.
+    fn drive_test_wire2(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        generation: u64,
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
+        let pushes = super::pushes();
+        drive_test_traffic(rt, local, work, TEST_PEER, generation, 64, pushes, Default::default(), true, incoming)
+    }
+
+    fn binary(frame: super::Value) -> super::Message {
+        let frame = crate::wire::direct::encode(&frame).expect("a frame");
+        super::Message::Binary(crate::wire::encode(&frame).expect("fits").into())
+    }
+
+    #[tokio::test]
+    async fn a_v2_link_closes_on_text_and_on_bytes_that_are_no_frame() {
+        use super::json;
+        use futures_util::StreamExt;
+        for bad in [
+            text(json!({"type":"error","code":"c","message":"m"})),
+            super::Message::Binary(vec![0xff; 16].into()),
+        ] {
+            let (rt, local, temp) = root_runtime();
+            up(&rt);
+            let stream = futures_util::stream::iter([Ok(bad)]).chain(futures_util::stream::pending());
+            let (task, mut out) = drive_test_wire2(&rt, local, new_work(&rt), 1, stream);
+            let close = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match out.recv().await {
+                        Some(super::Message::Close(frame)) => break frame,
+                        Some(_) => {}
+                        None => panic!("no close"),
+                    }
+                }
+            })
+            .await
+            .expect("the link stayed up");
+            assert_eq!(close.expect("a reason").code, super::CloseCode::Protocol);
+            task.await.unwrap();
+            std::fs::remove_dir_all(temp).unwrap();
+        }
+    }
+
+    /// What was taken over JSON is not delivered again when the sender's next
+    /// link speaks v2.
+    #[tokio::test]
+    async fn a_message_sent_again_over_v2_after_json_is_delivered_once() {
+        use super::json;
+        let (rt, local, temp) = device_runtime();
+        let (tx, mut plugin) = tokio::sync::mpsc::channel(8);
+        rt.state.lock().unwrap().sessions.insert(
+            "pi/target".into(),
+            crate::intercom::Session {
+                value: json!({"id":"pi/target","harness":"pi"}),
+                owner: 1,
+                epoch: 1,
+                tx,
+                disconnect: None,
+                caps: Default::default(),
+                idle_since: None,
+            },
+        );
+        let now = rt.clock.now_ms();
+        let send = json!({"type":"send","id":"one","message_id":"mid","to":"pi/target",
+            "from_mode":"prompting","body":"only-once","created_at_ms":now,"expires_at_ms":now + 60_000});
+        let work = new_work(&rt);
+        let mut delivered = 0;
+        for (generation, wire2) in [(1, false), (2, true)] {
+            device_up_as(&rt, generation);
+            let (frames, incoming) = tokio::sync::mpsc::channel(8);
+            let incoming = Box::pin(futures_util::stream::unfold(incoming, |mut rx| async move {
+                rx.recv().await.map(|frame| (Ok(frame), rx))
+            }));
+            let (session, mut outgoing) = if wire2 {
+                drive_test_wire2(&rt, local.clone(), work.clone(), generation, incoming)
+            } else {
+                drive_test_generation(&rt, local.clone(), work.clone(), generation, incoming)
+            };
+            let message = if wire2 { binary(send.clone()) } else { text(send.clone()) };
+            frames.send(message).await.unwrap();
+            let ack = socket_text_until(&mut outgoing, |frame| frame["id"] == "one").await;
+            assert_eq!(ack["status"], "accepted", "{ack}");
+            while let Ok(Some(push)) =
+                tokio::time::timeout(Duration::from_millis(300), plugin.recv()).await
+            {
+                delivered += usize::from(push.value.to_string().contains("only-once"));
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+            drop(frames);
+            session.await.unwrap();
+        }
+        assert_eq!(delivered, 1);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Clock skew: the member took this for an ordinary link and runs it as
+    /// v2, greeting first. The credential reaches it in v2, and its greeting
+    /// is not taken for a fault.
+    #[tokio::test]
+    async fn a_renewal_is_sent_to_a_member_that_speaks_v2() {
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let spki = peer.device.spki();
+        let now = rt.clock.now_ms();
+        let credential = super::RootAuthority::load(local.identity_dir())
+            .unwrap()
+            .admit_first(peer.presentation.as_bytes(), spki, now, 60_000)
+            .unwrap();
+        let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
+            peer_spki: spki.to_vec(),
+            peer_name: "peer".into(),
+            kind: super::CredentialKind::Member,
+            credential_not_after: u64::MAX,
+            direction: super::Direction::Inbound,
+            renewal_only: true,
+            presented: credential.as_bytes().to_vec(),
+            wire2: true,
+            tls_kx: String::new(),
+        };
+        let mut socket = RenewalSocket {
+            incoming: [super::Message::Binary(crate::wire::settings().into())].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await,
+            Ok(())
+        );
+        let mut reader = crate::wire::direct::DirectReader::default();
+        let mut read = Vec::new();
+        let mut closed = None;
+        for message in &socket.sent {
+            match message {
+                super::Message::Binary(bytes) => read.extend(reader.read(bytes).unwrap()),
+                super::Message::Close(Some(frame)) => closed = Some(frame.code),
+                other => panic!("not a v2 message: {other:?}"),
+            }
+        }
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert_eq!(read[0]["type"], "credential");
+        assert_eq!(closed, Some(super::CloseCode::Normal));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Clock skew: the peer took this device for a member and speaks v2, and
+    /// the renewal still arrives.
+    #[tokio::test]
+    async fn a_renewal_is_taken_from_a_peer_that_speaks_v2() {
+        use super::json;
+        let (rt, _local, temp) = root_runtime();
+        let mut socket = RenewalSocket {
+            incoming: [
+                super::Message::Binary(crate::wire::settings().into()),
+                binary(json!({"type":"snapshot","machine_id":"m","sessions":[]})),
+                binary(json!({"type":"credential","v":1,"credential":""})),
+                text(json!({"type":"unread"})),
+            ]
+            .into(),
+            sent: Vec::new(),
+            stall_close: false,
+            pending_read: false,
+            close_started: None,
+        };
+        super::receive_renewal_credential(&rt, &mut socket).await;
+        assert_eq!(socket.incoming.len(), 1, "gave up before the credential");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_devices_of_this_version_link_over_v2() {
+        let (root_rt, peer_rt, addr, temp, tasks) = supervised_pair(&["ROOT"]).await;
+        linked(&root_rt, &peer_rt, &addr).await;
+        for rt in [&root_rt, &peer_rt] {
+            wait_for(|| {
+                let report = rt.state.lock().unwrap().mesh.report();
+                let peers = report["peers"].as_array().unwrap().clone();
+                peers.iter().any(|peer| peer["wire"] == 2).then_some(())
+            })
+            .await;
+        }
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
     }
 
     #[tokio::test]
@@ -9314,6 +9633,7 @@ mod tests {
             direction: super::Direction::Inbound,
             renewal_only: false,
             presented: vec![],
+            wire2: false,
             tls_kx: String::new(),
         };
         let session = super::session(
@@ -9384,6 +9704,7 @@ mod tests {
             direction: super::Direction::Inbound,
             renewal_only: true,
             presented: credential.as_bytes().to_vec(),
+            wire2: false,
             tls_kx: String::new(),
         };
         for bad_frame in [
@@ -9472,6 +9793,7 @@ mod tests {
             direction: super::Direction::Inbound,
             renewal_only: false,
             presented,
+            wire2: false,
             tls_kx: String::new(),
         };
         let original = super::authorize_at_root(&rt, &local, &admitted)
@@ -10248,7 +10570,7 @@ mod tests {
             let addr = bound_address(&rt).await;
             if attempt == 2 {
                 let tcp = super::TcpStream::connect(&addr).await.unwrap();
-                let result = super::dial(tcp, peer_local.clone(), None, rt.clock.now_ms()).await;
+                let result = super::dial_wire2(tcp, peer_local.clone(), None, rt.clock.now_ms()).await;
                 if let Err(error) = result {
                     panic!("new handshake could not reserve an IP slot after reload: {error:?}");
                 }
@@ -10665,6 +10987,7 @@ mod tests {
             direction: super::Direction::Inbound,
             renewal_only: false,
             presented: vec![],
+            wire2: false,
             tls_kx: String::new(),
         };
         let (driver_tx, driver_rx) = tokio::sync::oneshot::channel();
@@ -12438,7 +12761,7 @@ mod tests {
         let (out, mut frames) = tokio::sync::mpsc::channel(4);
         let (taken, mut sent) = tokio::sync::mpsc::unbounded_channel();
         let writer = tokio::spawn(async move {
-            super::write_frames(slow_sink(40 * 1024, taken), &mut frames, &Default::default()).await
+            super::write_frames(slow_sink(40 * 1024, taken), &mut frames, &Default::default(), false).await
         });
         out.send(super::Message::Text("x".repeat(1 << 20).into())).await.unwrap();
         out.send(super::Message::Ping(vec![0; 8].into())).await.unwrap();
@@ -12454,7 +12777,7 @@ mod tests {
         let (taken, _sent) = tokio::sync::mpsc::unbounded_channel();
         out.send(super::Message::Text("x".repeat(1 << 20).into())).await.unwrap();
         let started = tokio::time::Instant::now();
-        super::write_frames(slow_sink(1, taken), &mut frames, &Default::default()).await;
+        super::write_frames(slow_sink(1, taken), &mut frames, &Default::default(), false).await;
         assert!(started.elapsed() <= super::WRITE_TIMEOUT + Duration::from_secs(32));
     }
 
@@ -12533,7 +12856,7 @@ mod tests {
         }));
         let traffic = Arc::<super::Traffic>::default();
         let (driver, mut outgoing) =
-            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), incoming);
+            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), false, incoming);
         let ping = super::PING_INTERVAL.as_millis() as u64;
         armed(&clock, &[("intercom-mesh-ping", ping)]).await;
         clock.manual().unwrap().advance(ping);
@@ -12644,7 +12967,7 @@ mod tests {
         }));
         let traffic = Arc::<super::Traffic>::default();
         let (driver, outgoing) =
-            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), incoming);
+            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), false, incoming);
         armed(&clock, &[("intercom-mesh-ping", super::PING_INTERVAL_MS)]).await;
         (rt, Pinged { clock, peer, traffic, driver, temp }, outgoing)
     }

@@ -742,13 +742,17 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
                 .rtt_ms
                 .map(|ms| format!("  rtt={}", format_rtt_ms(ms)))
                 .unwrap_or_default();
+            let wire = p
+                .wire
+                .map(|version| format!("  wire={version}"))
+                .unwrap_or_default();
             let err = if p.reason.is_empty() {
                 String::new()
             } else {
                 format!("  err={}", p.reason)
             };
             lines.push(format!(
-                "  {name:<16}  {:<18}  {}{root}{paused}{kx}{rtt}{err}",
+                "  {name:<16}  {:<18}  {}{root}{paused}{kx}{rtt}{wire}{err}",
                 p.state,
                 device.address_cell()
             ));
