@@ -1070,8 +1070,9 @@ pub(super) async fn send(
         None => {
             let target = match resolve(query) {
                 Ok(Some(target)) => target,
-                Ok(None) if !by_fingerprint => return None,
-                Ok(None) => return Some(Err("unknown verified relay target".into())),
+                // No relay entry rules out the relay only. The mesh path
+                // matches a fingerprint against its links, never their labels.
+                Ok(None) => return None,
                 Err(error) => return Some(Err(error.into())),
             };
             (

@@ -998,3 +998,57 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
     .await
     .unwrap();
 }
+
+/// A fingerprint that the relay directory does not list rules out the relay
+/// only: the direct link to that device still takes the message.
+#[tokio::test]
+async fn a_device_the_relay_does_not_list_is_reached_over_its_direct_link() {
+    let mut fixture = Fixture::start().await;
+    let (here, here_member) = add_member(&mut fixture, "fp-here");
+    let root = fixture.mesh.authority.root_spki().to_vec();
+    let (local, _local_plugin) = manager(&fixture.temp.0.join("here"), SOURCE);
+    let (link, mut writer) = install_mesh(&local, &[21; 32], &root, "direct", "pi/direct");
+    let device = identity::fingerprint(&[21; 32]);
+    // A peer that calls itself by the fingerprint of another device.
+    let claimed = identity::fingerprint(&[22; 32]);
+    let (_liar, _liar_writer) = install_mesh(&local, &[23; 32], &root, &claimed, "pi/liar");
+    let relay = attach(
+        &local,
+        Arc::new(Peer {
+            addr: fixture.addr,
+            pin: fixture.pin,
+            root: root.clone(),
+            device: Arc::new(here.device),
+            credential: here_member.as_bytes().to_vec(),
+            fixture_key: FIXTURE_KEY,
+            ohttp: None,
+        }),
+    )
+    .await
+    .unwrap();
+    relay.refresh().await.unwrap();
+
+    let rt = local.clone();
+    let query = format!("pi/direct@{device}");
+    let mut sent = tokio::spawn(async move { rt.send(SOURCE, &query, "body", "", "bypass").await });
+    let request = tokio::select! {
+        request = next(&mut writer) => request.value,
+        early = &mut sent => panic!("not sent over the direct link: {early:?}"),
+    };
+    assert_eq!(request["to"], "pi/direct", "{request}");
+    ack(
+        &local,
+        link,
+        json!({"type":"send","id":request["id"],"rpc_reply":true,"message_id":request["message_id"],"status":"accepted"}),
+    );
+    assert_eq!(sent.await.unwrap().unwrap()["status"], "accepted");
+
+    let error = local
+        .send(SOURCE, &format!("pi/liar@{claimed}"), "body", "", "bypass")
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("unknown session"), "{error}");
+
+    relay.stop().await;
+    fixture.stop().await;
+}
