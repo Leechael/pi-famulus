@@ -3440,6 +3440,26 @@ pub(crate) struct Traffic {
     since_ping: std::sync::atomic::AtomicU64,
 }
 
+impl Traffic {
+    /// Whether bytes are still on their way: ours out, or enough of the peer's
+    /// in since `heard`, which is moved up. A ping or a pong is not enough.
+    pub(crate) fn moving(&self, heard: &mut u64) -> bool {
+        let read = self.inbound.load(Ordering::Relaxed);
+        let arrived = read.saturating_sub(std::mem::replace(heard, read)) >= 4 * 1024;
+        arrived
+            || self.writing.load(Ordering::Relaxed)
+            || !self.outflow.lock().unwrap().remaining().is_zero()
+    }
+}
+
+#[cfg(test)]
+impl Traffic {
+    /// As if `bytes` had just been handed to the socket.
+    pub(crate) fn queued(&self, bytes: usize) {
+        self.outflow.lock().unwrap().add(bytes);
+    }
+}
+
 /// Counters say nothing of who was admitted: two admissions compare alike.
 impl PartialEq for Traffic {
     fn eq(&self, _: &Self) -> bool {
@@ -3591,6 +3611,7 @@ async fn drive_session(
             }
             if link.control_outbox.is_empty() {
                 link.connection.writer = Some(tx.clone());
+                link.connection.traffic = admitted.traffic.clone();
                 state.mesh.mesh_links = state.links.mesh_count();
                 break;
             }

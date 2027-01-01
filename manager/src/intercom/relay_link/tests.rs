@@ -1257,3 +1257,83 @@ async fn a_send_that_never_left_the_queue_is_reported_as_not_sent() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(arrived.try_recv().is_err(), "a send given up on was made");
 }
+
+/// A send over a Direct link that has not been answered: the link, and the
+/// request it was given.
+async fn an_unanswered_direct_send(
+    dir: &Path,
+) -> (Shared, LinkId, tokio::task::JoinHandle<Value>, Value, [mpsc::Receiver<LocalPush>; 2]) {
+    let (rt, plugin) = manager(dir, SOURCE);
+    let (link, mut writer) = install_mesh(&rt, &[21; 32], &[9; 32], "direct", "pi/direct");
+    let sending = rt.clone();
+    let sent = tokio::spawn(async move {
+        sending.send(SOURCE, "pi/direct", "body", "", "bypass").await.unwrap()
+    });
+    let request = next(&mut writer).await.value;
+    (rt, link, sent, request, [plugin, writer])
+}
+
+/// Move the clock by `ms`, once the wait for the answer is armed.
+async fn pass_ack_wait(rt: &Shared, ms: u64) {
+    let manual = rt.clock.manual().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !manual.status().pending.iter().any(|timer| timer.label == "intercom-send-ack") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("not waiting for the answer");
+    manual.advance(ms);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+fn traffic(rt: &Shared, link: LinkId) -> Arc<crate::intercom::mesh::transport::Traffic> {
+    rt.state.lock().unwrap().links.try_get(link).unwrap().connection.traffic.clone()
+}
+
+fn accept(rt: &Shared, link: LinkId, request: &Value) {
+    ack(
+        rt,
+        link,
+        json!({"type":"send","id":request["id"],"rpc_reply":true,"message_id":request["message_id"],"status":"accepted"}),
+    );
+}
+
+#[tokio::test]
+async fn a_small_send_behind_a_large_one_waits_for_it() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, link, sent, request, _held) = an_unanswered_direct_send(&dir.0).await;
+    traffic(&rt, link).queued(1 << 20);
+    pass_ack_wait(&rt, 17_000).await;
+    assert!(!sent.is_finished(), "gave up with a large frame still going out");
+    accept(&rt, link, &request);
+    assert_eq!(sent.await.unwrap()["status"], "accepted");
+}
+
+#[tokio::test]
+async fn a_send_waits_while_a_large_frame_is_arriving() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, link, sent, request, _held) = an_unanswered_direct_send(&dir.0).await;
+    traffic(&rt, link).inbound.fetch_add(64 * 1024, std::sync::atomic::Ordering::Relaxed);
+    pass_ack_wait(&rt, 17_000).await;
+    assert!(!sent.is_finished(), "gave up with the reply still coming");
+    accept(&rt, link, &request);
+    assert_eq!(sent.await.unwrap()["status"], "accepted");
+}
+
+#[tokio::test]
+async fn traffic_does_not_keep_an_unanswered_send_waiting_for_ever() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, link, sent, _request, _held) = an_unanswered_direct_send(&dir.0).await;
+    let traffic = traffic(&rt, link);
+    // 15s and the 64s a transfer may add, with bytes arriving throughout.
+    for _ in 0..16 {
+        traffic.inbound.fetch_add(64 * 1024, std::sync::atomic::Ordering::Relaxed);
+        if sent.is_finished() {
+            break;
+        }
+        pass_ack_wait(&rt, 5_500).await;
+    }
+    assert!(sent.is_finished(), "still waiting");
+    assert_eq!(sent.await.unwrap()["status"], "unknown");
+}
