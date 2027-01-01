@@ -33,6 +33,7 @@ percent-encoding = "2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha", "aes"] }
 ml-kem = { version = "0.3", features = ["getrandom"] }
+prost = "0.14.6"
 zeroize = "1.8"
 
 # Tests only: paused tokio time proves the real clock's timers without
@@ -40,6 +41,8 @@ zeroize = "1.8"
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 toml = "1"
+prost-build = "0.14.6"
+protox = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

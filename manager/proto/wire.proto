@@ -1,0 +1,416 @@
+// The v2 wire protocol of Direct and Relay WebSocket links.
+//
+// One Frame is one WebSocket binary message. A Frame larger than one chunk is
+// sent as Chunk frames whose data, concatenated, is the encoded Frame.
+//
+// Rules for every reader:
+//  - Decode into these types, then convert to the Rust model with explicit
+//    checks (src/wire). Enum value 0 and unknown values are rejected.
+//  - `bytes` fields marked SIGNED are verified and forwarded exactly as
+//    received. Never decode and re-encode them.
+//  - A new field that changes security or delivery semantics needs a Feature.
+//
+// The generated code is checked in at src/wire/pb.rs. After a change here run
+//   cargo test --lib the_generated_code_matches_the_schema
+// which rewrites it (and fails that once).
+
+syntax = "proto3";
+package famulus.wire.v2;
+
+message Frame {
+  // Direct: request id of a request/reply pair. Relay: request id, 1..128
+  // graphic ASCII. Empty on frames that expect no reply.
+  string id = 1;
+
+  oneof kind {
+    // Link layer, both transports.
+    Settings settings = 2;
+    Credit credit = 3;
+    Chunk chunk = 4;
+    ChunkAbort chunk_abort = 5;
+    Error error = 6;
+
+    // Direct (device to device).
+    Send send = 10;
+    SendAck send_ack = 11;
+    Receipt receipt = 12;
+    Directory directory = 13;
+    Idle idle = 14;
+    IdleAck idle_ack = 15;
+    RemoteOp remote_op = 16;
+    RemoteResult remote_result = 17;
+    MeshEndpoints mesh_endpoints = 18;
+    RootTransfer root_transfer = 19;
+    RootTransferAck root_transfer_ack = 20;
+    Credential credential = 21;
+    Presentation presentation = 22;
+    CredentialBundle credential_bundle = 23;
+
+    // Relay.
+    RelayRequest relay_request = 30;
+    RelayReply relay_reply = 31;
+    Push push = 32;
+  }
+}
+
+// ---- link layer -----------------------------------------------------------
+
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  // None yet. Baseline v2 behaviour needs no feature.
+}
+
+// First frame in each direction. An absent window means unlimited.
+message Settings {
+  repeated Feature features = 1;
+  Window session_window = 2;
+  Window link_window = 3;
+  repeated SessionWindow sessions = 4;
+}
+
+message Window {
+  uint32 messages = 1;
+  uint32 bytes = 2;
+}
+
+message SessionWindow {
+  string session = 1;
+  Window window = 2;
+}
+
+// Reserved for credit flow control; not sent yet.
+message Credit {
+  string session = 1;  // empty: the link window
+  Window add = 2;
+}
+
+message Chunk {
+  uint32 total_len = 1;  // set on the first chunk only; <= 1 MiB
+  bytes data = 2;        // <= 16 KiB
+}
+
+// Drop the partial transfer in progress in this direction.
+message ChunkAbort {}
+
+message Error {
+  string code = 1;
+  string message = 2;
+}
+
+// ---- shared vocabulary ----------------------------------------------------
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_QUEUED = 1;
+  STATUS_ACCEPTED = 2;
+  STATUS_HELD = 3;
+  STATUS_DELIVERED = 4;
+  STATUS_READ = 5;
+  STATUS_REFUSED = 6;
+  STATUS_DROPPED = 7;
+  STATUS_UNKNOWN = 8;
+  STATUS_EXPIRED = 9;
+  STATUS_UNAVAILABLE = 10;
+  STATUS_DENIED = 11;
+  STATUS_UNKNOWN_SESSION = 12;
+  STATUS_AMBIGUOUS = 13;
+}
+
+// ---- Direct ---------------------------------------------------------------
+
+message Send {
+  string message_id = 1;
+  string to = 2;
+  string reply_to = 3;  // empty: none
+  string from_mode = 4;
+  string body = 5;
+  // Both set or both absent.
+  optional uint64 created_at_ms = 6;
+  optional uint64 expires_at_ms = 7;
+}
+
+message SendAck {
+  string message_id = 1;
+  Status status = 2;
+  bool last_hop_unencrypted = 3;
+}
+
+message Receipt {
+  string message_id = 1;
+  string from = 2;  // reporting session
+  Status status = 3;
+  string drop_reason = 4;  // empty: none
+}
+
+message SessionRow {
+  string id = 1;
+  string harness = 2;
+  optional string name = 3;
+  optional string cwd = 4;
+  // The rest of the public row, as a JSON object. Advisory.
+  bytes extra_json = 5;
+}
+
+message Directory {
+  uint64 revision = 1;
+  // 0: full snapshot, replacing everything. Otherwise a delta on that revision;
+  // it must equal the last revision applied on this connection, else close.
+  uint64 base_revision = 2;
+  string machine_id = 3;
+  repeated SessionRow upsert = 4;
+  repeated string remove = 5;
+  // Present when the signed endpoint manifest changed, and on a full snapshot.
+  SignedEndpoints endpoints = 6;
+}
+
+message SignedEndpoints {
+  bytes member = 1;    // SIGNED
+  bytes manifest = 2;  // SIGNED
+}
+
+enum IdleKind {
+  IDLE_KIND_UNSPECIFIED = 0;
+  IDLE_KIND_SUBSCRIBE = 1;
+  IDLE_KIND_CANCEL = 2;
+  IDLE_KIND_NOTICE = 3;
+}
+
+message Idle {
+  IdleKind kind = 1;
+  string subscription_id = 2;
+  string machine_id = 3;
+  string watcher = 4;
+  string session_id = 5;  // subscribe, cancel
+  string from = 6;        // notice
+  string status = 7;      // notice: idle | exited | unavailable | expired
+}
+
+message IdleAck {
+  IdleKind kind = 1;
+  string subscription_id = 2;
+  string status = 3;
+}
+
+// status, workspace_*, session_*, agent_*: the local request shape, which is
+// open JSON and stays opaque.
+message RemoteOp {
+  string op = 1;
+  bytes request_json = 2;
+}
+message RemoteResult {
+  bytes response_json = 1;
+}
+
+message KnownPeer {
+  string fp = 1;
+  string name = 2;
+  repeated string addrs = 3;  // <= 8
+}
+message MeshEndpoints {
+  uint32 listen_port = 1;
+  repeated string addrs = 2;     // <= 16
+  repeated KnownPeer known = 3;  // <= 64
+  optional bytes root_device = 4;  // SIGNED
+}
+
+message RootTransfer {
+  bytes root_pkcs8 = 1;     // secret; never logged
+  bytes registry_json = 2;  // the registry document
+}
+message RootTransferAck {
+  bool ok = 1;
+  string error = 2;
+}
+
+message Credential { bytes credential = 1; }      // SIGNED
+message Presentation { bytes presentation = 1; }  // SIGNED
+message CredentialBundle { repeated bytes credentials = 1; }  // SIGNED, <= 256
+
+// ---- Relay ----------------------------------------------------------------
+
+message RelayRequest {
+  oneof op {
+    ListRequest list = 1;
+    SnapshotRequest snapshot = 2;
+    Submission send = 3;
+    EndpointSubmission endpoint_submit = 4;
+    Empty endpoint_claim = 5;
+    EndpointFinish endpoint_finish = 6;
+    EndpointStatus endpoint_status = 7;
+    RecipientReceipt receipt = 8;
+    AuthorityReply authority_reply = 9;
+    Empty renew_member = 10;
+    Flow flow = 11;
+  }
+}
+
+message RelayReply {
+  oneof outcome {
+    ListReply list = 1;
+    SnapshotReply snapshot = 2;
+    Accepted accepted = 3;
+    EndpointQueued endpoint_queued = 4;
+    EndpointClaimed endpoint_claimed = 5;
+    Empty endpoint_finished = 6;
+    EndpointState endpoint_state = 7;
+    ReceiptAck receipt_ack = 8;
+    Empty authority_ack = 9;
+    Renewed renewed = 10;
+    Error error = 11;
+    Empty flow_ack = 12;
+    Empty list_unchanged = 13;
+  }
+}
+
+message Empty {}
+
+message ListRequest {
+  // The revision the client holds, empty for none. Absent: no revision wanted.
+  optional string revision = 1;
+  // From now on, push the revision when it changes.
+  bool watch = 2;
+}
+message Listed {
+  bytes manifest = 1;  // SIGNED
+  bytes member = 2;    // SIGNED
+  repeated string online = 3;  // advisory
+}
+message ListReply {
+  repeated Listed manifests = 1;
+  optional string revision = 2;
+}
+
+// What this connection may be sent, replacing what it said before.
+message Flow {
+  repeated string paused = 1;
+  uint64 deliveries = 2;
+  uint64 bytes = 3;
+}
+
+message SnapshotRequest {
+  bytes member = 1;    // SIGNED
+  bytes manifest = 2;  // SIGNED
+}
+message SnapshotReply {
+  repeated string applied = 1;
+  repeated string conflicts = 2;
+}
+
+message Submission {
+  bytes member = 1;  // SIGNED
+  bytes opaque = 2;  // SIGNED: u32 length, proof, HPKE envelope; <= 640 KiB
+}
+message Accepted {
+  string message_id = 1;
+  Status status = 2;
+  bool deduplicated = 3;
+}
+
+message RecipientReceipt {
+  string origin_device_id = 1;
+  string message_id = 2;
+  Status status = 3;
+  bytes proof = 4;  // SIGNED
+}
+message ReceiptAck {
+  string message_id = 1;
+  Status status = 2;
+}
+
+message AuthorityReply {
+  string request_id = 1;
+  optional bytes member = 2;  // SIGNED
+  optional string error = 3;
+}
+message Renewed { bytes member = 1; }  // SIGNED
+
+message Routing {
+  string message_id = 1;
+  string expected_recipient_device_id = 2;
+  string to_session = 3;
+  optional string from_session = 4;
+  optional string reply_to = 5;
+  string from_mode = 6;
+  uint64 created_at_ms = 7;
+  uint64 expires_at_ms = 8;
+}
+
+message Push {
+  oneof kind {
+    Deliver deliver = 1;
+    ReceiptPush receipt = 2;
+    AuthorityRequest authority_request = 3;
+    DirectoryPush directory = 4;
+  }
+}
+message Deliver {
+  string origin_device_id = 1;
+  bytes member = 2;  // SIGNED
+  uint64 dispatch_deadline_ms = 3;
+  Routing routing = 4;  // unsigned copy; checked against the proof in `opaque`
+  bytes opaque = 5;     // SIGNED
+}
+enum Authority {
+  AUTHORITY_UNSPECIFIED = 0;
+  AUTHORITY_RELAY = 1;
+  AUTHORITY_RECIPIENT = 2;
+}
+message ReceiptPush {
+  string message_id = 1;
+  Status status = 2;
+  Authority authority = 3;
+  optional bytes proof = 4;  // SIGNED
+}
+message AuthorityRequest {
+  string request_id = 1;
+  string kind = 2;
+  bytes device_spki = 3;
+  bytes presentation = 4;  // SIGNED
+}
+// The revision a `list` would carry now.
+message DirectoryPush { string revision = 1; }
+
+// ---- plaintext endpoints --------------------------------------------------
+
+message Address {
+  string id = 1;
+  string owner = 2;
+  string generation = 3;
+}
+message EndpointSubmission {
+  string body = 1;   // <= 64 KiB
+  bytes member = 2;  // SIGNED
+  // SIGNED. Binding.commitment hashes the base64 TEXT of this; v2 code
+  // re-creates that (canonical) text before hashing.
+  bytes authorization = 3;
+}
+message Claim {
+  string origin = 1;
+  string message_id = 2;
+  string nonce = 3;
+}
+message EndpointReceipt {
+  bytes member = 1;  // SIGNED
+  bytes proof = 2;   // SIGNED
+}
+message EndpointItem {
+  uint64 dispatch_deadline_ms = 1;
+  Claim claim = 2;
+  EndpointSubmission submission = 3;
+}
+message EndpointFinish {
+  Claim claim = 1;
+  EndpointReceipt receipt = 2;
+  bool unknown = 3;
+}
+message EndpointStatus { string message_id = 1; }
+message EndpointQueued {
+  string message_id = 1;
+  bool deduplicated = 2;
+}
+message EndpointClaimed { EndpointItem item = 1; }
+message EndpointState {
+  bool live = 1;
+  EndpointReceipt receipt = 2;
+  bool unknown = 3;
+}

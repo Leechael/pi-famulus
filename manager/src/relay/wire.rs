@@ -171,11 +171,13 @@ impl Request {
             | Self::Flow { v, .. } => *v,
         };
         let id = request.id();
-        (v == VERSION
-            && !id.is_empty()
+        (v == VERSION && Self::valid_id(id)).then_some(request)
+    }
+
+    pub(crate) fn valid_id(id: &str) -> bool {
+        !id.is_empty()
             && id.len() <= MAX_REQUEST_ID_BYTES
-            && id.bytes().all(|byte| byte.is_ascii_graphic()))
-        .then_some(request)
+            && id.bytes().all(|byte| byte.is_ascii_graphic())
     }
 }
 

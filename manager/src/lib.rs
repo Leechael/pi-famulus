@@ -20,6 +20,7 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod monitor;
 pub mod winpath;
+mod wire;
 pub mod pager;
 pub mod proto;
 pub mod registry;
