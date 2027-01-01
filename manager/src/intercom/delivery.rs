@@ -372,16 +372,114 @@ async fn deliver(rt: Shared, delivery: MeshDelivery) {
                 .unwrap_or_else(|| "delivered".into())
         }
         Err(_) if refused => "refused".into(),
-        Err(error) => {
-            // Go parity: a pi injection failure nacks `dropped`; only codex
-            // reports an uncertain write as `unknown`.
-            if target.starts_with("codex/") && error.contains("outcome unknown") {
-                rt.record_status(mid, "unknown", false);
-                "unknown".into()
-            } else {
-                "dropped".into()
-            }
+        // Unlike the Go bridge, no harness reports a write that may have
+        // happened as `dropped`: the session may still read the message.
+        Err(error) if super::deliveries::outcome_unknown(&error) => {
+            rt.record_status(mid, "unknown", false);
+            "unknown".into()
         }
+        Err(_) => "dropped".into(),
     };
     send_receipt(&rt, link_id, mid, target, &status).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        clock::Clock,
+        intercom::{config::Config, engine, Push, Session},
+        relay::tests::TempDir,
+    };
+    use tokio::sync::mpsc;
+
+    const TARGET: &str = "pi/target";
+    const LINK: LinkId = LinkId::Mesh([1; 32]);
+
+    fn runtime(dir: &TempDir) -> (Shared, mpsc::Receiver<Push>, mpsc::Receiver<Push>) {
+        let clock = Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        let rt = engine::transport_runtime_on(
+            Config {
+                state_dir: dir.0.clone(),
+                ..Config::default()
+            },
+            clock,
+        );
+        let (tx, plugin) = mpsc::channel(8);
+        let (writer, sent) = mpsc::channel(8);
+        let mut state = rt.state.lock().unwrap();
+        for (id, tx) in [(TARGET, tx), ("pi/sender", mpsc::channel(8).0)] {
+            state.sessions.insert(
+                id.into(),
+                Session {
+                    value: json!({"id":id,"harness":"pi"}),
+                    owner: 1,
+                    epoch: 1,
+                    tx,
+                    disconnect: None,
+                    caps: Default::default(),
+                    idle_since: None,
+                },
+            );
+        }
+        state.links.insert(LINK).connection.writer = Some(writer);
+        drop(state);
+        (rt, plugin, sent)
+    }
+
+    /// A write that may have reached the session is `unknown`, whatever the
+    /// writer said about it, and the session`s later read settles it.
+    #[tokio::test]
+    async fn a_pi_write_that_may_have_happened_is_unknown_until_read() {
+        for error in ["plugin write outcome unknown", "connection closed before write"] {
+            let dir = TempDir::new();
+            let (rt, mut plugin, mut sent) = runtime(&dir);
+            let fail = async {
+                let push = plugin.recv().await.unwrap();
+                push.written.unwrap().send(Err(error.into())).unwrap();
+            };
+
+            let (local, ()) = tokio::join!(rt.send("pi/sender", TARGET, "body", "", ""), fail);
+            let local = local.unwrap();
+            assert_eq!(local["status"], "unknown", "{error}: {local}");
+            let mid = str_field(&local, "message_id").to_string();
+            rt.local_receipt(&mid, TARGET, "read").await;
+            assert_eq!(rt.state.lock().unwrap().messages[&mid].status, "read");
+
+            let delivery = MeshDelivery {
+                from_link: LINK,
+                peer_label: "peer".into(),
+                replay: None,
+                frame: json!({"session_id":TARGET,"from":"pi/far","reply_to":"pi/far","body":"body","message_id":"mesh-mid"}),
+                webhook_ack: None,
+            };
+            let fail = async {
+                let push = plugin.recv().await.unwrap();
+                push.written.unwrap().send(Err(error.into())).unwrap();
+            };
+            tokio::join!(deliver(rt.clone(), delivery), fail);
+            assert_eq!(sent.recv().await.unwrap().value["status"], "unknown", "{error}");
+            rt.local_receipt("mesh-mid", TARGET, "read").await;
+            assert_eq!(sent.recv().await.unwrap().value["status"], "read", "{error}");
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_write_errors_are_uncertain_and_quoted_ids_are_not() {
+        use super::super::deliveries::outcome_unknown;
+        assert!(outcome_unknown("native send outcome unknown: write timeout"));
+        assert!(outcome_unknown("Desktop write outcome unknown: timeout"));
+        assert!(!outcome_unknown("native connect timed out"));
+        assert!(!outcome_unknown("unknown session \"pi/x outcome unknown\""));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_started_is_dropped() {
+        let dir = TempDir::new();
+        let (rt, plugin, _sent) = runtime(&dir);
+        drop(plugin);
+        let result = rt.send("pi/sender", TARGET, "body", "", "").await.unwrap();
+        assert_eq!(result["status"], "dropped", "{result}");
+    }
 }

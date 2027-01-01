@@ -138,6 +138,20 @@ impl InjectionDedup {
     }
 }
 
+/// The errors of a write that may have reached its session. Matched as
+/// prefixes: other errors quote ids that a peer chose.
+pub(super) fn outcome_unknown(error: &str) -> bool {
+    [
+        "plugin write outcome unknown",
+        "native send outcome unknown:",
+        "Desktop send outcome unknown:",
+        "Desktop write outcome unknown:",
+        "injection outcome unknown:",
+    ]
+    .iter()
+    .any(|prefix| error.starts_with(prefix))
+}
+
 struct InjectionAttempt<'a> {
     runtime: &'a super::Runtime,
     id: String,
@@ -288,7 +302,17 @@ impl super::Runtime {
                 self.push_native_snapshot(target, frame.clone(), fence)
                     .await
             } else {
-                self.push(id, frame.clone()).await
+                // As in `inject_replay_local`: once the frame left the
+                // queue, no error proves that none of it was written.
+                self.push_with_outcome(id, frame.clone())
+                    .await
+                    .map_err(|(written, error)| {
+                        if written && !outcome_unknown(&error) {
+                            format!("plugin write outcome unknown: {error}")
+                        } else {
+                            error
+                        }
+                    })
             }
             .map(|_| "delivered".to_string()),
             "claude" | "codex" => {

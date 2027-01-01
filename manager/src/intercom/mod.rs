@@ -1510,11 +1510,7 @@ impl Runtime {
                 Ok(out)
             }
             Err(error) => {
-                let status = if str_field(&target, "harness") == "codex"
-                    && (error.starts_with("native send outcome unknown:")
-                        || error.starts_with("Desktop send outcome unknown:")
-                        || error.starts_with("Desktop write outcome unknown:"))
-                {
+                let status = if deliveries::outcome_unknown(&error) {
                     "unknown"
                 } else {
                     "dropped"
@@ -1568,6 +1564,7 @@ impl Runtime {
             .await
             .map_err(|_| "plugin write outcome unknown".to_string())?
             .map_err(|_| "plugin write outcome unknown".to_string())?
+            .map_err(|error| format!("plugin write outcome unknown: {error}"))
     }
     fn initial_status(&self, mid: &str, status: &str) {
         self.record_status(
