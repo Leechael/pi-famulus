@@ -369,6 +369,7 @@ async fn cancelled_relay_call_poison_closes_the_sequential_client() {
                     client.call(Request::List {
                         v: VERSION,
                         id: request_id(),
+                        revision: None,
                     }),
                 )
                 .await,
@@ -412,6 +413,7 @@ async fn relay_call_buffers_more_than_four_small_pushes_before_its_reply() {
             rx.call(Request::List {
                 v: VERSION,
                 id: request_id(),
+                revision: None,
             })
             .await
             .unwrap(),

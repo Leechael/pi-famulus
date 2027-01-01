@@ -14,7 +14,9 @@ use super::{
 };
 use crate::intercom::delivery;
 #[cfg(test)]
-use crate::intercom::mesh::handshake::client_plain_websocket_upgrade;
+use crate::intercom::mesh::handshake::{
+    client_plain_websocket_upgrade, client_plain_websocket_upgrade_featured,
+};
 use crate::intercom::mesh::{
     handshake::{
         base64_decode, base64_encode, dial_https_relay_with_kx, dial_pinned_relay_with_kx,
@@ -162,6 +164,7 @@ impl Drop for OhttpClient {
 
 pub(crate) struct Client {
     transport: Transport,
+    features: wire::Features,
     tls_kx: String,
     pushes: VecDeque<BufferedPush>,
     push_bytes: usize,
@@ -278,6 +281,11 @@ impl Client {
         &self.tls_kx
     }
 
+    /// What the relay of this connection advertised.
+    pub(crate) fn features(&self) -> wire::Features {
+        self.features
+    }
+
     pub(crate) fn transport_label(&self) -> &'static str {
         match &self.transport {
             Transport::DirectRpkWs { .. } => "rpk-ws",
@@ -309,7 +317,7 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx, inbound) =
+            let (mut ws, tls_kx, inbound, features) =
                 dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
                     .await
                     .map_err(|err| {
@@ -356,6 +364,7 @@ impl Client {
             }
             Ok(Self {
                 transport: Transport::DirectRpkWs { socket: ws },
+                features: wire::Features::parse(features.as_deref()),
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -397,7 +406,7 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx, inbound) =
+            let (mut ws, tls_kx, inbound, features) =
                 dial_https_relay_with_kx(tcp, authority_host, host_header, deadline)
                     .await
                     .map_err(|_| DialError::Transport)?;
@@ -414,6 +423,7 @@ impl Client {
             .await?;
             Ok(Self {
                 transport: Transport::ProxyHttpsWs { socket: ws },
+                features: wire::Features::parse(features.as_deref()),
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -440,7 +450,7 @@ impl Client {
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|_| DialError::Transport)?;
-        let mut ws = client_plain_websocket_upgrade(tcp, authority_host, deadline)
+        let (mut ws, features) = client_plain_websocket_upgrade_featured(tcp, authority_host, deadline)
             .await
             .map_err(|_| DialError::Transport)?;
         app_authenticated(
@@ -456,6 +466,7 @@ impl Client {
         .await?;
         Ok(Self {
             transport: Transport::ProxyHttpsWs { socket: ws },
+            features: wire::Features::parse(features.as_deref()),
             tls_kx: String::new(),
             pushes: VecDeque::new(),
             push_bytes: 0,
@@ -747,6 +758,8 @@ impl Client {
             425 => return Err(DialError::Clock),
             _ => return Err(DialError::Transport),
         }
+        let features =
+            wire::Features::parse(find_bhttp_header(&resp.headers, wire::FEATURES_HEADER));
         ctx.lease = serde_json::from_slice::<http_api::OpenResponse>(&resp.content)
             .map_err(|_| DialError::Transport)?
             .lease;
@@ -758,6 +771,7 @@ impl Client {
             ohttp_receive_loop(bg_ctx, bg_mode, events_tx, stop_rx).await;
         });
         Ok(Self {
+            features,
             transport: Transport::Ohttp(Box::new(OhttpClient {
                 ctx,
                 events_rx,
@@ -1251,6 +1265,12 @@ async fn text(ws: &mut MeshStream) -> Result<tokio_tungstenite::tungstenite::Utf
 }
 
 fn validate_outcome(request: &Request, outcome: &Outcome) -> bool {
+    // Unchanged answers only a request that holds a revision.
+    let unchanged = matches!(
+        (request, outcome),
+        (Request::List { revision: Some(held), .. }, Outcome::ListUnchanged {})
+            if !held.is_empty()
+    );
     let expected = matches!(
         (request, outcome),
         (Request::List { .. }, Outcome::List { .. })
@@ -1274,7 +1294,7 @@ fn validate_outcome(request: &Request, outcome: &Outcome) -> bool {
     );
     let accepted_error =
         matches!(outcome, Outcome::Error { .. }) && !matches!(request, Request::EndpointFinish { .. });
-    if !(accepted_error || expected)
+    if !(accepted_error || expected || unchanged)
         || matches!(outcome, Outcome::Accepted { status, .. } if !matches!(status.as_str(), "queued" | "accepted"))
     {
         return false;

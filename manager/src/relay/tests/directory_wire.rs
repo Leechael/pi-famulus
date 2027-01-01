@@ -33,10 +33,11 @@ fn snapshot(id: &str, member: &[u8], signed: &[u8]) -> Request {
     }
 }
 async fn list(client: &mut Client) -> Vec<Listed> {
-    let Outcome::List { manifests } = client
+    let Outcome::List { manifests, .. } = client
         .call(Request::List {
             v: VERSION,
             id: uuid::Uuid::new_v4().to_string(),
+            revision: None,
         })
         .await
         .unwrap()

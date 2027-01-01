@@ -1,6 +1,7 @@
 use super::serve::{self, Gate, Observer, Phase};
 
 pub(crate) mod delivery_wire;
+mod directory_revision;
 mod directory_wire;
 mod endpoint_wire;
 #[cfg(unix)]

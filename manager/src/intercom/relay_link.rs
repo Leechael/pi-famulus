@@ -154,6 +154,8 @@ pub(super) struct Handle {
 #[derive(Default)]
 struct Listing {
     rows: Vec<Listed>,
+    /// Names `rows` to a relay that keeps revisions; empty until it sent one.
+    revision: String,
     /// The relay refused to list the directory: `rows` is what it last did.
     overflow: bool,
 }
@@ -413,11 +415,16 @@ async fn list_within(
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
+    let revision = client
+        .features()
+        .directory_revision
+        .then(|| handle.listing.lock().unwrap().revision.clone());
     let outcome = timed(
         client,
         Request::List {
             v: VERSION,
             id: rpc_id(),
+            revision,
         },
         Instant::now() + within,
         None,
@@ -426,10 +433,12 @@ async fn list_within(
     let manifests = {
         let mut listing = handle.listing.lock().unwrap();
         match outcome {
-            Outcome::List { manifests } => {
+            Outcome::List { manifests, revision } => {
                 listing.rows = manifests;
+                listing.revision = revision.unwrap_or_default();
                 listing.overflow = false;
             }
+            Outcome::ListUnchanged {} => listing.overflow = false,
             // Reconnecting would meet the same refusal, over and over.
             Outcome::Error { code, message }
                 if code == "unavailable" && message == LIST_OVERFLOW =>
@@ -443,7 +452,8 @@ async fn list_within(
     report_overflow(rt, handle);
     let now = observed_now(rt).await?;
     let directory = handle.directory.clone();
-    // The last list is verified again, so expiry applies to it as to a new one.
+    // An unchanged or refused list is verified again, so expiry applies to it
+    // as to a new one.
     tokio::task::spawn_blocking(move || directory.lock().unwrap().refresh(manifests, now))
         .await.map_err(|_| Invalid)?
 }

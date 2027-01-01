@@ -372,9 +372,13 @@ struct Relay<A, Z, T> {
     policy: RelayPolicy<A, Z, T>,
     tls: Arc<ServerConfig>,
     identity: Option<super::config::RelayIdentity>,
+    #[cfg(test)]
+    legacy: bool,
     store: RelayStore,
     clock: Clock,
     seen_time: AtomicU64,
+    /// Sets this process's directory revisions apart from any earlier ones.
+    epoch: String,
     observer: Observer,
     admitted: Arc<Semaphore>,
     // In KiB. HTTP responses wait for their peer, so they may only take the
@@ -446,6 +450,10 @@ pub struct Options {
     pub plaintext_endpoints: bool,
     #[cfg(test)]
     pub list_rows: Option<usize>,
+    /// Acts as a relay from before any extension: advertises none and closes on
+    /// their requests.
+    #[cfg(test)]
+    pub legacy: bool,
     #[cfg(test)]
     pub handshake: Option<Duration>,
     #[cfg(test)]
@@ -537,6 +545,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 policy,
                 tls,
                 identity,
+                #[cfg(test)]
+                legacy: options.legacy,
                 store: RelayStore::new(
                     store,
                     #[cfg(test)]
@@ -544,6 +554,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 ),
                 clock,
                 seen_time: AtomicU64::new(0),
+                epoch: uuid::Uuid::new_v4().to_string(),
                 observer,
                 admitted: Arc::new(Semaphore::new(limits.admitted)),
                 delivery_budget,
@@ -1007,6 +1018,15 @@ async fn run_listener_inner<A: Authenticator, Z: Authorizer, T: TenantResolver>(
 }
 
 impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
+    /// The extensions to advertise.
+    fn features(&self) -> Option<&'static str> {
+        #[cfg(test)]
+        if self.legacy {
+            return None;
+        }
+        Some(wire::FEATURES)
+    }
+
     fn now(&self) -> u64 {
         let now = self.clock.now_ms();
         now.max(self.seen_time.fetch_max(now, Ordering::Relaxed))
@@ -1436,6 +1456,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     response.headers_mut().insert(CONNECTION, HeaderValue::from_static("Upgrade"));
                     response.headers_mut().insert(UPGRADE, HeaderValue::from_static("websocket"));
                     response.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, accept);
+                    if let Some(features) = this.features() {
+                        response
+                            .headers_mut()
+                            .insert(wire::FEATURES_HEADER, HeaderValue::from_static(features));
+                    }
                     if let Some(tx) = ws_tx.lock().ok().and_then(|mut slot| slot.take()) {
                         let _ = tx.send((hyper::upgrade::on(request), handshake));
                     }
@@ -2051,10 +2076,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             {
                 Ok(bound) => {
                     let opened = http_api::OpenResponse { lease: bound.id.0 };
-                    reply(
+                    let mut response = reply(
                         StatusCode::OK,
                         serde_json::to_vec(&opened).unwrap_or_default(),
-                    )
+                    );
+                    if let Some(features) = self.features() {
+                        response
+                            .headers_mut()
+                            .insert(wire::FEATURES_HEADER, HeaderValue::from_static(features));
+                    }
+                    response
                 }
                 Err(status) => reject(status),
             };
@@ -2072,6 +2103,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 else {
                     return reject(StatusCode::BAD_REQUEST);
                 };
+                #[cfg(test)]
+                if self.legacy && request.is_extension() {
+                    return reject(StatusCode::BAD_REQUEST);
+                }
                 if matches!(request, Request::RenewMember { .. }) {
                     flight.release_slot();
                 }
@@ -2874,7 +2909,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             .ok()?;
         self.observer.emit(Phase::TlsProof);
         let peer = tls.peer();
-        let mut socket = tls.upgrade(deadline).await.ok()?;
+        let mut socket = tls.upgrade(deadline, self.features()).await.ok()?;
         let frame = socket.next().await.ok()?;
         if socket.early_input().now_or_never().is_some() {
             let _ = socket.send(wire::protocol_close()).await;
@@ -3103,6 +3138,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         let _ = write(&mut socket, &mut push_state.backlog, wire::protocol_close()).await;
                         return;
                     };
+                    #[cfg(test)]
+                    if self.legacy && request.is_extension() {
+                        let _ = write(&mut socket, &mut push_state.backlog, wire::protocol_close()).await;
+                        return;
+                    }
                     let id = request.id().to_owned();
                     #[cfg(test)]
                     if !self.observer.request_gate.pass().await {
@@ -3507,11 +3547,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             {
                 wire::error(StoreError::NotFound, "")
             }
-            Request::List { .. } => match store.list_sessions(lease).await {
-                Ok(snapshot) => Some(Outcome::List {
+            Request::List { revision: held, .. } => match store.list_sessions(lease).await {
+                Ok(snapshot) => Some({
                     // Signed manifests cannot be partially disclosed. A hidden
                     // resolve target must not be reconstructible from list.
-                    manifests: wire::list(snapshot, |evidence| {
+                    let manifests = wire::list(snapshot, |evidence| {
                         let device = &evidence.owner_device_id;
                         (self.plaintext_endpoints
                             || manifest::verify(
@@ -3525,7 +3565,18 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                             }))
                             && self.policy.allows(principal, Action::List { device })
                             && self.policy.allows(principal, Action::Resolve { device })
-                    }),
+                    });
+                    match held {
+                        None => Outcome::List { manifests, revision: None },
+                        Some(held) => {
+                            let revision = wire::revision(&self.epoch, &manifests);
+                            if held == revision {
+                                Outcome::ListUnchanged {}
+                            } else {
+                                Outcome::List { manifests, revision: Some(revision) }
+                            }
+                        }
+                    }
                 }),
                 Err(err) => wire::error(err, "invalid list request"),
             },

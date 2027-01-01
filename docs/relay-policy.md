@@ -52,6 +52,12 @@ The relay scans a device's queued messages in the order it admitted them: a sequ
 
 A receive may set `max_deliveries` and list up to 64 `paused` sessions. Deliveries beyond that stay queued at the relay, while receipts and authority requests still arrive. The manager uses this so that sessions that stopped reading can neither overflow its queues and force a reconnect nor keep other sessions from receiving: one is paused at 128 unsettled deliveries or 4 MiB, and at 16 or 1 MiB once half of the manager's queue space is taken.
 
+### Extensions and older peers
+
+Neither side of the wire ignores what it does not know: the relay closes on a request it cannot decode, and the manager refuses unknown fields. A relay therefore names its extensions in the `x-relay-features` response header of the WebSocket upgrade and of the HTTP v2 `open`, which older managers ignore, and a manager uses an extension only on a connection that named it. Old and new managers and relays work together as before. A proxy or gateway that drops the header only turns the extensions off.
+
+With `directory-revision`, a `list` request names the revision the manager holds, and the relay answers `list_unchanged` while it would send the same reply. The revision is a digest of that reply and of a value new in each relay process, so anything that changes what this device may see changes it. The manager checks the expiry of the directory it holds as often as before.
+
 The manager lists the mesh directory every 3 seconds. A relay refuses to list one larger than its 1 MiB reply; the manager then keeps its link and the last verified directory, which expires as usual, and `pi-famulus` shows `relay directory too large` as the link reason.
 
 Limits of the HTTP listener:

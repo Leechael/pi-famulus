@@ -1078,6 +1078,7 @@ async fn an_rpc_outlasts_a_relay_that_answers_after_six_seconds() {
             Request::List {
                 v: VERSION,
                 id: rpc_id(),
+                revision: None,
             },
         ),
         held
@@ -1136,6 +1137,7 @@ async fn an_rpc_waits_while_a_large_delivery_is_still_arriving() {
         Request::List {
             v: VERSION,
             id: rpc_id(),
+            revision: None,
         },
     )
     .await;
@@ -1515,4 +1517,165 @@ async fn an_oversized_directory_keeps_the_link_and_the_last_directory() {
     })
     .await
     .unwrap();
+}
+
+/// An unchanged directory keeps routing, and still expires on this device.
+#[tokio::test]
+async fn an_unchanged_directory_is_kept_and_still_expires() {
+    use crate::relay::tests::delivery_wire::add_member;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start().await;
+        let (a, am) = add_member(&mut fixture, "revision-a");
+        let (b, bm) = add_member(&mut fixture, "revision-b");
+        let (a_mgr, _a_plugin) = manager_at(&fixture.temp.0.join("a"), SOURCE, NOW);
+        let (b_mgr, _b_plugin) = manager_at(&fixture.temp.0.join("b"), TARGET, NOW);
+        let peer = |device, credential| {
+            Arc::new(Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: fixture.mesh.authority.root_spki().to_vec(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: FIXTURE_KEY,
+                ohttp: None,
+            })
+        };
+        let b_device = identity::fingerprint(b.device.spki());
+        let second = attach(&b_mgr, peer(b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let first = attach(&a_mgr, peer(a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        first.refresh().await.unwrap();
+        let held = first.handle.listing.lock().unwrap().revision.clone();
+        assert!(!held.is_empty(), "no revision was asked for");
+        let route = format!("{TARGET}@{b_device}");
+        let resolves = |now| first.handle.directory.lock().unwrap().resolve(&route, now).is_ok();
+        first.refresh().await.unwrap();
+        assert_eq!(first.handle.listing.lock().unwrap().revision, held);
+        assert!(resolves(NOW));
+        // The relay's clock stands still: only this device's moves on.
+        let later = NOW + 365 * 24 * 60 * 60 * 1000;
+        a_mgr.clock.manual().unwrap().advance(later - NOW);
+        first.refresh().await.unwrap();
+        assert!(!resolves(later), "an expired entry survived an unchanged list");
+        second.stop().await;
+        first.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// List traffic of an idle mesh, as the manager's 3 s refresh makes it.
+#[tokio::test]
+async fn list_bytes_per_minute_of_an_idle_mesh() {
+    use crate::relay::{
+        tests::delivery_wire::add_member,
+        wire::{self, Reply},
+    };
+    const PER_MINUTE: usize = 60 / 3;
+    for devices in [5, 30] {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut fixture = Fixture::start().await;
+            let mut clients = Vec::new();
+            for index in 0..devices {
+                let name = format!("bytes-{index}");
+                let (joined, member) = add_member(&mut fixture, &name);
+                let config = LinkConfig {
+                    root: fixture.mesh.authority.root_spki().to_vec(),
+                    device: Arc::new(joined.device),
+                    credential: member.as_bytes().to_vec(),
+                };
+                let mut client = Client::connect(
+                    fixture.addr,
+                    fixture.pin,
+                    &config.root,
+                    &config.device,
+                    &config.credential,
+                )
+                .await
+                .unwrap();
+                let dir = fixture.temp.0.join(&name);
+                let announcement = e2ee::Keys::load(&dir, &config)
+                    .unwrap()
+                    .publish(&config, NOW)
+                    .unwrap();
+                let rows = ["a", "b"]
+                    .map(|session| manifest::Row {
+                        id: format!("pi/{index:08}-0000-4000-8000-00000000000{session}"),
+                        harness: "pi".into(),
+                        name: Some(format!("session {session} of device {index}")),
+                        cwd: Some("/home/someone/workshop/some-project".into()),
+                        plaintext: None,
+                        endpoint: None,
+                    })
+                    .to_vec();
+                let signed = Publisher {
+                    state: &dir,
+                    root: &config.root,
+                    device: &config.device,
+                    credential: &config.credential,
+                }
+                .publish_e2ee(NOW, rows, &announcement)
+                .unwrap();
+                let request = Request::Snapshot {
+                    v: VERSION,
+                    id: rpc_id(),
+                    member: base64_encode(&config.credential),
+                    manifest: base64_encode(&signed),
+                };
+                assert!(matches!(
+                    client.call(request).await.unwrap(),
+                    Outcome::Snapshot { .. }
+                ));
+                clients.push(client);
+            }
+            // Request and reply as text frames, per device and minute.
+            let mut held = String::new();
+            let mut exchange = [0; 2];
+            for (round, bytes) in [None, Some(())].into_iter().zip(&mut exchange) {
+                let request = |revision: Option<String>| Request::List {
+                    v: VERSION,
+                    id: rpc_id(),
+                    revision,
+                };
+                if round.is_some() {
+                    let Outcome::List {
+                        revision: Some(revision),
+                        ..
+                    } = clients[0].call(request(Some(String::new()))).await.unwrap()
+                    else {
+                        panic!("no revision")
+                    };
+                    held = revision;
+                }
+                let sent = request(round.map(|()| held.clone()));
+                let id = sent.id().to_owned();
+                let size = |message| match message {
+                    Some(tokio_tungstenite::tungstenite::Message::Text(text)) => text.len(),
+                    _ => panic!("not a frame"),
+                };
+                let sent_bytes = size(wire::frame(&sent));
+                let outcome = clients[0].call(sent).await.unwrap();
+                *bytes = sent_bytes
+                    + size(wire::frame(&Reply {
+                        id: &id,
+                        rpc_reply: true,
+                        outcome,
+                    }));
+            }
+            let [before, after] = exchange.map(|bytes| bytes * PER_MINUTE);
+            println!(
+                "{devices} devices: per device {before} -> {after} B/min, mesh {} -> {} B/min",
+                before * devices,
+                after * devices
+            );
+            assert!(after * 10 < before);
+            drop(clients);
+            fixture.stop().await;
+        })
+        .await
+        .unwrap();
+    }
 }
