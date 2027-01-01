@@ -5,6 +5,7 @@ mod directory_push;
 mod directory_revision;
 mod directory_wire;
 mod endpoint_wire;
+mod flow_wire;
 #[cfg(unix)]
 pub(crate) mod external_endpoint_relay;
 mod ohttp_lifecycle;
@@ -251,7 +252,7 @@ impl Fixture {
         .await
     }
 
-    pub(super) async fn start_proxy() -> Self {
+    pub(crate) async fn start_proxy() -> Self {
         let (temp, mesh) = Self::mesh();
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = super::policy::EnrolledTenants::default();

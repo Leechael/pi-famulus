@@ -521,6 +521,7 @@ async fn open(
     }
     .map_err(Failure::Dial)?;
     let result = async {
+        super::flow(&mut client).await?;
         publish(rt, &handle, &mut client).await?;
         list(rt, &handle, &mut client).await
     };

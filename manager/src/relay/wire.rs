@@ -20,7 +20,7 @@ pub(crate) const VERSION: u8 = 1;
 /// relay closes the connection on a request it cannot decode, and clients refuse
 /// unknown fields in what they parse.
 pub(crate) const FEATURES_HEADER: &str = "x-relay-features";
-pub(crate) const FEATURES: &str = "directory-revision,directory-push";
+pub(crate) const FEATURES: &str = "directory-revision,directory-push,session-pause";
 /// The revision pushed while the directory is too large to list.
 pub(crate) const OVERFLOW_REVISION: &str = "overflow";
 
@@ -29,6 +29,8 @@ pub(crate) struct Features {
     pub directory_revision: bool,
     /// The relay tells a connection that asks for it what the revision is.
     pub directory_push: bool,
+    /// `flow` requests on a WebSocket. HTTP receives always carried the same.
+    pub session_pause: bool,
 }
 
 impl Features {
@@ -37,6 +39,7 @@ impl Features {
         Self {
             directory_revision: has("directory-revision"),
             directory_push: has("directory-push"),
+            session_pause: has("session-pause"),
         }
     }
 }
@@ -112,6 +115,18 @@ pub(crate) enum Request {
         v: u8,
         id: String,
     },
+    /// What this WebSocket connection may be sent, replacing what it said
+    /// before. Only for relays that advertise `session-pause`.
+    Flow {
+        v: u8,
+        id: String,
+        /// Sessions whose deliveries stay at the relay for now.
+        paused: Vec<String>,
+        /// Deliveries, and bytes of their frames, that may be sent since the
+        /// connection began. The relay may pass `bytes` by one delivery.
+        deliveries: u64,
+        bytes: u64,
+    },
 }
 
 impl Request {
@@ -126,14 +141,15 @@ impl Request {
             | Self::EndpointStatus { id, .. }
             | Self::Receipt { id, .. }
             | Self::AuthorityReply { id, .. }
-            | Self::RenewMember { id, .. } => id,
+            | Self::RenewMember { id, .. }
+            | Self::Flow { id, .. } => id,
         }
     }
 
     /// Uses something an older relay does not know.
     #[cfg(test)]
     pub(crate) fn is_extension(&self) -> bool {
-        matches!(self, Self::List { revision: Some(_), .. })
+        matches!(self, Self::List { revision: Some(_), .. } | Self::Flow { .. })
     }
 
     pub(crate) fn decode(frame: Message) -> Option<Self> {
@@ -151,7 +167,8 @@ impl Request {
             | Self::EndpointStatus { v, .. }
             | Self::Receipt { v, .. }
             | Self::AuthorityReply { v, .. }
-            | Self::RenewMember { v, .. } => *v,
+            | Self::RenewMember { v, .. }
+            | Self::Flow { v, .. } => *v,
         };
         let id = request.id();
         (v == VERSION
@@ -212,6 +229,7 @@ pub(crate) enum Outcome {
     },
     /// What the client holds is still exactly what `list` would send.
     ListUnchanged {},
+    FlowAck {},
     Snapshot {
         applied: Vec<String>,
         conflicts: Vec<String>,

@@ -446,6 +446,7 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
             credential,
             fixture_key: FIXTURE_KEY,
             ohttp: None,
+            proxy: false,
         })
     };
     let recipient = peer(b.device, bm.as_bytes().to_vec());
@@ -597,6 +598,7 @@ async fn network_status_reports_a_relay_only_session_as_relay_and_a_mesh_linked_
             credential,
             fixture_key: FIXTURE_KEY,
             ohttp: None,
+            proxy: false,
         })
     };
     let both_relay = attach(&both_mgr, peer(both.device, both_member.as_bytes().to_vec()))
@@ -872,37 +874,81 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     assert_eq!(receipts().len(), 1, "rejected reopen must not create another receipt");
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    Http,
+    RpkWs,
+    HttpsWs,
+}
+
 #[tokio::test]
 async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
+    a_stuck_session_holds_nothing_else_back(Over::Http).await;
+}
+
+#[tokio::test]
+async fn a_stuck_session_does_not_overflow_its_lane_over_rpk_websocket() {
+    a_stuck_session_holds_nothing_else_back(Over::RpkWs).await;
+}
+
+#[tokio::test]
+async fn a_stuck_session_does_not_overflow_its_lane_over_https_websocket() {
+    a_stuck_session_holds_nothing_else_back(Over::HttpsWs).await;
+}
+
+async fn a_stuck_session_holds_nothing_else_back(over: Over) {
     use crate::relay::{http_api, tests::ohttp_wire::OhttpFixture};
+    enum Relay {
+        Http(OhttpFixture),
+        Socket(Fixture),
+    }
     const OTHER: &str = "pi/other";
     const BACKLOG: usize = 300;
     // Every request and every wait below has a limit of its own, most of them
     // the budget of one request. Their sum, for a send, a delivery and a receipt
     // of each message, is more than an hour, so the whole has a shorter one.
     tokio::time::timeout(Duration::from_secs(15 * 60), async {
-        let mut fixture =
-            OhttpFixture::start_with(Default::default(), crate::relay::policy::InNetwork).await;
-        let now = fixture.now();
-        let (a, am) = fixture.add_member("lane-sender");
-        let (b, bm) = fixture.add_member("lane-recipient");
+        let mut relay = match over {
+            Over::Http => Relay::Http(
+                OhttpFixture::start_with(Default::default(), crate::relay::policy::InNetwork)
+                    .await,
+            ),
+            Over::RpkWs => Relay::Socket(Fixture::start().await),
+            Over::HttpsWs => Relay::Socket(Fixture::start_proxy().await),
+        };
+        let ((a, am), (b, bm)) = match &mut relay {
+            Relay::Http(fixture) => (
+                fixture.add_member("lane-sender"),
+                fixture.add_member("lane-recipient"),
+            ),
+            Relay::Socket(fixture) => (
+                add_member(fixture, "lane-sender"),
+                add_member(fixture, "lane-recipient"),
+            ),
+        };
+        let (addr, pin, root, clock, temp) = match &relay {
+            Relay::Http(f) => (f.addr, f.pin, f.mesh.authority.root_spki(), &f.clock, &f.temp),
+            Relay::Socket(f) => (f.addr, f.pin, f.mesh.authority.root_spki(), &f.clock, &f.temp),
+        };
+        let now = clock.now_ms();
         let at = |session: &str, spki: &[u8]| format!("{session}@{}", identity::fingerprint(spki));
         let target_route = at(TARGET, b.device.spki());
         let other_route = at(OTHER, b.device.spki());
         let source_route = at(SOURCE, a.device.spki());
-        let (tx_mgr, mut tx_plugin) = manager_at(&fixture.temp.0.join("tx"), SOURCE, now);
-        let (rx_mgr, mut stuck) = manager_at(&fixture.temp.0.join("rx"), TARGET, now);
+        let (tx_mgr, mut tx_plugin) = manager_at(&temp.0.join("tx"), SOURCE, now);
+        let (rx_mgr, mut stuck) = manager_at(&temp.0.join("rx"), TARGET, now);
         let mut other = add_session(&rx_mgr, OTHER);
-        let hop = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let hop = format!("http://{}{}", addr, http_api::OHTTP_POST_PATH);
         let peer = |device, credential, streaming| {
             Arc::new(Peer {
-                addr: fixture.addr,
-                pin: fixture.pin,
-                root: fixture.mesh.authority.root_spki().to_vec(),
+                addr,
+                pin,
+                root: root.to_vec(),
                 device: Arc::new(device),
                 credential,
                 fixture_key: FIXTURE_KEY,
-                ohttp: Some((hop.clone(), streaming)),
+                ohttp: (over == Over::Http).then(|| (hop.clone(), streaming)),
+                proxy: over == Over::HttpsWs,
             })
         };
         let receiver = attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec(), "chunked"))
@@ -916,7 +962,7 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
         // The target takes the first message and never confirms it.
         for index in 0..BACKLOG {
             // The relay delivers in the order of its own clock.
-            fixture.clock.manual().unwrap().advance(1);
+            clock.manual().unwrap().advance(1);
             let sent = tx_mgr
                 .send(
                     SOURCE,
@@ -935,12 +981,12 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
         // backlog: it arrives once the stuck session has taken all it may
         // take, and not at all if that was more than its lane holds. The link
         // may still be taking those when the message is sent.
-        fixture.clock.manual().unwrap().advance(1);
+        clock.manual().unwrap().advance(1);
         tx_mgr
             .send(SOURCE, &other_route, "past", "", "bypass")
             .await
             .unwrap();
-        let passed = tokio::time::timeout(BUDGET * 4, other.recv()).await;
+        let passed = tokio::time::timeout(BUDGET * 24, other.recv()).await;
         // A link that gave up over a full lane no longer serves commands.
         assert!(receiver.refresh().await.is_ok(), "the relay link ended");
         let passed = passed
@@ -990,7 +1036,12 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
         let stopped = async {
             receiver.stop().await;
             sender.stop().await;
-            fixture.stop().await;
+            match relay {
+                Relay::Http(fixture) => fixture.stop().await,
+                Relay::Socket(fixture) => {
+                    fixture.stop().await;
+                }
+            }
         };
         tokio::time::timeout(BUDGET * 4, stopped)
             .await
@@ -1023,6 +1074,7 @@ async fn a_device_the_relay_does_not_list_is_reached_over_its_direct_link() {
             credential: here_member.as_bytes().to_vec(),
             fixture_key: FIXTURE_KEY,
             ohttp: None,
+            proxy: false,
         }),
     )
     .await
@@ -1163,6 +1215,7 @@ async fn linked_through_a_proxy() -> (Fixture, Shared, Running, crate::intercom:
             credential: member.as_bytes().to_vec(),
             fixture_key: FIXTURE_KEY,
             ohttp: None,
+            proxy: false,
         }),
     )
     .await
@@ -1217,6 +1270,7 @@ async fn a_relay_pair() -> (Fixture, [Shared; 2], [Running; 2], String, mpsc::Re
             credential,
             fixture_key: FIXTURE_KEY,
             ohttp: None,
+            proxy: false,
         })
     };
     let receiver = attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec())).await.unwrap();
@@ -1424,6 +1478,7 @@ async fn nothing_overtakes_a_delivery_left_to_be_retried() {
                 credential,
                 fixture_key: FIXTURE_KEY,
                 ohttp: None,
+                proxy: false,
             })
         };
         let route = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
@@ -1466,7 +1521,6 @@ async fn nothing_overtakes_a_delivery_left_to_be_retried() {
 /// A directory the relay cannot list must not cost the connection.
 #[tokio::test]
 async fn an_oversized_directory_keeps_the_link_and_the_last_directory() {
-    use crate::relay::tests::delivery_wire::add_member;
     const OTHER: &str = "pi/other";
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut fixture = Fixture::start_listing_at_most(2).await;
@@ -1483,6 +1537,7 @@ async fn an_oversized_directory_keeps_the_link_and_the_last_directory() {
                 credential,
                 fixture_key: FIXTURE_KEY,
                 ohttp: None,
+                proxy: false,
             })
         };
         let b_device = identity::fingerprint(b.device.spki());
@@ -1524,7 +1579,6 @@ async fn an_oversized_directory_keeps_the_link_and_the_last_directory() {
 /// An unchanged directory keeps routing, and still expires on this device.
 #[tokio::test]
 async fn an_unchanged_directory_is_kept_and_still_expires() {
-    use crate::relay::tests::delivery_wire::add_member;
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut fixture = Fixture::start().await;
         let (a, am) = add_member(&mut fixture, "revision-a");
@@ -1540,6 +1594,7 @@ async fn an_unchanged_directory_is_kept_and_still_expires() {
                 credential,
                 fixture_key: FIXTURE_KEY,
                 ohttp: None,
+                proxy: false,
             })
         };
         let b_device = identity::fingerprint(b.device.spki());
@@ -1573,10 +1628,7 @@ async fn an_unchanged_directory_is_kept_and_still_expires() {
 /// the same answered unchanged, and the pushed revision every 20 s.
 #[tokio::test]
 async fn list_bytes_per_minute_of_an_idle_mesh() {
-    use crate::relay::{
-        tests::delivery_wire::add_member,
-        wire::{self, Reply},
-    };
+    use crate::relay::wire::{self, Reply};
     const LISTS: usize = 24 * 60 * 60 / 3;
     const PUSHES: usize = 24 * 60 * 60 / 20;
     for devices in [5, 30] {
@@ -1734,13 +1786,13 @@ fn watched_peer(fixture: &Fixture, addr: std::net::SocketAddr, name: &str, devic
         credential,
         fixture_key: FIXTURE_KEY,
         ohttp: None,
+        proxy: false,
     })
 }
 
 /// The manager lists once, then only when told that something changed.
 #[tokio::test]
 async fn an_idle_link_does_not_list_and_a_change_reaches_it_promptly() {
-    use crate::relay::tests::delivery_wire::add_member;
     use std::sync::atomic::Ordering;
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut fixture = Fixture::start().await;
@@ -1779,7 +1831,6 @@ async fn an_idle_link_does_not_list_and_a_change_reaches_it_promptly() {
 
 #[tokio::test]
 async fn a_relay_that_falls_silent_is_still_noticed() {
-    use crate::relay::tests::delivery_wire::add_member;
     use std::sync::atomic::Ordering;
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut fixture = Fixture::start().await;
@@ -1808,7 +1859,7 @@ async fn a_relay_that_falls_silent_is_still_noticed() {
 /// A relay from before revisions is listed at every refresh, as it always was.
 #[tokio::test]
 async fn an_older_relay_is_still_listed_every_refresh() {
-    use crate::relay::{policy, serve, tests::delivery_wire::add_member};
+    use crate::relay::{policy, serve};
     use std::sync::atomic::Ordering;
     tokio::time::timeout(Duration::from_secs(60), async {
         let (temp, mesh) = Fixture::mesh();

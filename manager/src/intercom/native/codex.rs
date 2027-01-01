@@ -1538,6 +1538,7 @@ mod tests {
                 credential,
                 fixture_key: [29; 32],
                 ohttp: None,
+                proxy: false,
             })
         };
         let receiver = relay_link::attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec()))

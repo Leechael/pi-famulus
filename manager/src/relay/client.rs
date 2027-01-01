@@ -37,7 +37,7 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, watch, Mutex as AsyncMutex},
+    sync::{mpsc, watch, Mutex as AsyncMutex, Notify},
     time::{timeout_at, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -90,6 +90,9 @@ const TOTAL_SESSIONS: usize =
 /// The end of a probe's wait, kept to read what arrived while the caller was
 /// busy elsewhere.
 const PROBE_GRACE: Duration = Duration::from_millis(500);
+/// Bytes of deliveries a WebSocket may be sent ahead of what has been read.
+/// Below `PUSH_QUEUE_BYTES` even with the one delivery that may pass it.
+const FLOW_BYTES: u64 = 2 * 1024 * 1024;
 /// How soon a receive that held something back asks again.
 const PAUSED_WAIT: Duration = Duration::from_secs(1);
 
@@ -183,6 +186,12 @@ pub(crate) struct Client {
     /// When the last WebSocket frame was read.
     heard: Instant,
     probe: Option<Probe>,
+    /// Unsettled deliveries of a WebSocket; HTTP receives have their own.
+    inflow: Inflow,
+    /// Deliveries, and bytes of their frames, handed out on this connection.
+    received: (u64, u64),
+    /// The last `flow` request.
+    flow: Option<SentFlow>,
     tls_kx: String,
     pushes: VecDeque<BufferedPush>,
     push_bytes: usize,
@@ -385,6 +394,9 @@ impl Client {
                 features: wire::Features::parse(features.as_deref()),
                 heard: Instant::now(),
                 probe: None,
+                inflow: Inflow::default(),
+                received: (0, 0),
+                flow: None,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -446,6 +458,9 @@ impl Client {
                 features: wire::Features::parse(features.as_deref()),
                 heard: Instant::now(),
                 probe: None,
+                inflow: Inflow::default(),
+                received: (0, 0),
+                flow: None,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -491,6 +506,9 @@ impl Client {
             features: wire::Features::parse(features.as_deref()),
             heard: Instant::now(),
             probe: None,
+            inflow: Inflow::default(),
+            received: (0, 0),
+            flow: None,
             tls_kx: String::new(),
             pushes: VecDeque::new(),
             push_bytes: 0,
@@ -798,6 +816,9 @@ impl Client {
             features,
             heard: Instant::now(),
             probe: None,
+            inflow: Inflow::default(),
+            received: (0, 0),
+            flow: None,
             transport: Transport::Ohttp(Box::new(OhttpClient {
                 ctx,
                 events_rx,
@@ -1076,7 +1097,7 @@ impl Client {
         }
         if let Some((push, bytes)) = self.pushes.pop_front() {
             self.push_bytes = self.push_bytes.saturating_sub(bytes);
-            return Ok(Some((push, Slot::default())));
+            return Ok(Some(self.hand_out(push, bytes)));
         }
         if let Transport::Ohttp(client) = &mut self.transport {
             return match client.events_rx.recv().await {
@@ -1087,9 +1108,56 @@ impl Client {
         let Some(raw) = self.read_frame_text(true).await? else {
             return Ok(None);
         };
-        serde_json::from_str(&raw)
-            .map(|push| Some((push, Slot::default())))
-            .map_err(|_| Invalid)
+        let push = serde_json::from_str(&raw).map_err(|_| Invalid)?;
+        Ok(Some(self.hand_out(push, raw.len())))
+    }
+
+    fn hand_out(&mut self, push: Push, bytes: usize) -> (Push, Slot) {
+        if matches!(push, Push::Deliver(_)) {
+            self.received.0 += 1;
+            self.received.1 += bytes as u64;
+        }
+        self.inflow.track(push)
+    }
+
+    /// Wakes when a delivery of this connection settles, so that `flow_update`
+    /// may have something new.
+    pub(crate) fn settled(&self) -> Arc<Notify> {
+        self.inflow.1.clone()
+    }
+
+    /// The `flow` request due now, which the caller must send. None for a relay
+    /// without `session-pause`, and over HTTP.
+    pub(crate) fn flow_update(&mut self) -> Option<Request> {
+        if !self.features.session_pause || self.transport.socket_mut().is_none() {
+            return None;
+        }
+        let (window, mut paused) = self.inflow.window();
+        paused.sort();
+        let window = window as u64;
+        let deliveries = self.received.0 + window;
+        let bytes = self.received.1 + if window == 0 { 0 } else { FLOW_BYTES };
+        let due = self.flow.as_ref().is_none_or(|sent| {
+            sent.paused != paused
+                || deliveries >= sent.deliveries + (window / 4).max(1)
+                || bytes >= sent.bytes + FLOW_BYTES / 2
+                || (window == 0 && deliveries < sent.deliveries)
+        });
+        if !due {
+            return None;
+        }
+        self.flow = Some(SentFlow {
+            paused: paused.clone(),
+            deliveries,
+            bytes,
+        });
+        Some(Request::Flow {
+            v: VERSION,
+            id: uuid::Uuid::new_v4().to_string(),
+            paused,
+            deliveries,
+            bytes,
+        })
     }
 
     #[cfg(any(test, feature = "test-clock"))]
@@ -1371,6 +1439,7 @@ fn validate_outcome(request: &Request, outcome: &Outcome) -> bool {
             | (Request::Send { .. }, Outcome::Accepted { .. })
             | (Request::Receipt { .. }, Outcome::ReceiptAck { .. })
             | (Request::AuthorityReply { .. }, Outcome::AuthorityAck {})
+            | (Request::Flow { .. }, Outcome::FlowAck {})
             | (
                 Request::PlaintextEndpointSubmit { .. },
                 Outcome::EndpointQueued { .. }
@@ -1659,7 +1728,13 @@ fn verify_origin_response(
 /// arrive, so without this a backlog would overflow the manager's lanes, which
 /// only a WebSocket's slower pace avoids.
 #[derive(Clone, Default)]
-struct Inflow(Arc<SyncMutex<InflowState>>);
+struct Inflow(Arc<SyncMutex<InflowState>>, Arc<Notify>);
+
+struct SentFlow {
+    paused: Vec<String>,
+    deliveries: u64,
+    bytes: u64,
+}
 
 #[derive(Default)]
 struct InflowState {
@@ -1686,6 +1761,8 @@ impl Drop for Slot {
                 state.sessions.remove(&session);
             }
         }
+        drop(state);
+        inflow.1.notify_one();
     }
 }
 
