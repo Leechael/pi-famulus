@@ -607,11 +607,19 @@ impl Fixture {
 
     /// `session`, for a pi process other than this test.
     fn session_of(&self, id: &str, pi_pid: u32) -> Peer {
+        self.session_speaking(id, pi_pid, None)
+    }
+
+    /// `session_of`, with the protocol level the extension announces.
+    fn session_speaking(&self, id: &str, pi_pid: u32, protocol: Option<u32>) -> Peer {
         let stream = UnixStream::connect(self.root.join("manager/manager.sock")).unwrap();
         let mut peer = Peer::new(stream);
         peer.manual = self.manual;
         let id = id.strip_prefix("pi/").unwrap_or(id);
-        let hello = json!({"v":1,"id":"hello","type":"hello","client_kind":"extension","session_id":id,"pi_pid":pi_pid});
+        let mut hello = json!({"v":1,"id":"hello","type":"hello","client_kind":"extension","session_id":id,"pi_pid":pi_pid});
+        if let Some(protocol) = protocol {
+            hello["protocol"] = json!(protocol);
+        }
         peer.write_frame(&hello);
         let reply = peer.read_frame();
         assert_eq!(reply["id"], "hello", "the manager answered something else first: {reply}");
@@ -624,6 +632,12 @@ impl Fixture {
     /// manager connection.
     fn plugin(&self, id: &str, status: &str) -> Peer {
         let mut peer = self.session(id);
+        peer.register(id, status, &["read_receipts", "idle_state_v1"]);
+        peer
+    }
+
+    fn plugin_speaking(&self, id: &str, status: &str, protocol: u32) -> Peer {
+        let mut peer = self.session_speaking(id, std::process::id(), Some(protocol));
         peer.register(id, status, &["read_receipts", "idle_state_v1"]);
         peer
     }

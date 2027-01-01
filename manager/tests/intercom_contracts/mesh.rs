@@ -4224,6 +4224,23 @@ fn mesh_read_receipt_written_to_a_link_that_had_failed_reaches_the_sender_after_
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
 }
 
+/// The level a session announces in its hello decides the reply address.
+#[test]
+fn mesh_a_session_of_protocol_8_is_given_the_senders_device() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut root_peer = root.plugin_speaking("root-session", "idle", 8);
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    leaf_peer.ok(json!({"op":"send","to":"pi/root-session","body":"hello-mesh"}));
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    let address = format!("pi/leaf-session@{}", fingerprint(local_identity(&leaf).device_spki()));
+    assert_eq!(deliver["reply_to"], address.as_str(), "{deliver}");
+}
+
 #[test]
 fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
     let mut root = Fixture::new();
@@ -4243,8 +4260,7 @@ fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
     let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
     assert_eq!(deliver["body"], "hello-mesh", "{deliver}");
     assert_ne!(deliver["from"], "relay", "{deliver}");
-    let leaf_fp = fingerprint(local_identity(&leaf).device_spki());
-    assert_eq!(deliver["from"], format!("pi/leaf-session@{leaf_fp}"), "{deliver}");
+    assert_eq!(deliver["from"], "pi/leaf-session", "{deliver}");
     assert_eq!(deliver["machine_id"], "leaf", "{deliver}");
     let receipt = leaf_peer.event_stepping(&leaf, "receipt", 5_000);
     assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
@@ -4707,7 +4723,6 @@ fn mesh_ignores_peer_supplied_from_on_inject() {
     let addr = wait_listening(&root);
     let mut target = root.plugin("target", "idle");
     let local = local_identity(&leaf);
-    let leaf_fp = fingerprint(local.device_spki());
     let rt = mesh_rt();
     let mut established = dial_on(&rt, local, &addr, 0).unwrap();
     wait_peer_state(&root, "connected");
@@ -4724,7 +4739,7 @@ fn mesh_ignores_peer_supplied_from_on_inject() {
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     assert_eq!(deliver["body"], "spoof", "{deliver}");
     assert_ne!(deliver["from"], "pi/target", "{deliver}");
-    assert_eq!(deliver["from"], format!("pi/leaf-session@{leaf_fp}"), "{deliver}");
+    assert_eq!(deliver["from"], "pi/leaf-session", "{deliver}");
 }
 
 #[test]

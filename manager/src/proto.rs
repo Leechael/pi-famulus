@@ -22,7 +22,7 @@ pub const PROTO_VERSION: u32 = 1;
 /// processes: spawn, input, watch, comms, cache, hosting lookup); 7 = the
 /// extension's messaging bridge (`intercom` request + `intercom`/
 /// `intercom_reset` events over the manager connection).
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 /// The first protocol level whose manager understands `upgrade`.
 pub const PROTOCOL_UPGRADE: u32 = 3;
 /// §3.3: max frame 4 MiB.

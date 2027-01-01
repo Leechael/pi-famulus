@@ -311,7 +311,11 @@ impl Runtime {
                 let attempt = guard.attempt.as_ref().unwrap();
                 // Keep the signed bare ids in the dedup digest shared by both
                 // paths. Expose a device-bound route only at injection.
-                let qualify = |id: &str| qualify(id, &verified.key.origin);
+                let bare = !matches!(verified.path, PathTaken::Relay { .. }) && !takes_qualified_ids(&row);
+                let qualify = |id: &str| match bare {
+                    true => id.to_owned(),
+                    false => qualify(id, &verified.key.origin),
+                };
                 let from = if semantics.from.is_empty() { label.to_owned() } else { qualify(semantics.from) };
                 let local_frame = json!({"type":"deliver","session_id":target,
                     "from":from, "machine_id": label,
@@ -358,6 +362,12 @@ impl Runtime {
         }
         outcome
     }
+}
+
+/// A pi extension older than protocol 8 refuses `id@fingerprint` as an
+/// address. `_protocol` is the level the session's hello announced.
+pub(super) fn takes_qualified_ids(row: &Value) -> bool {
+    super::str_field(row, "harness") != "pi" || row["_protocol"].as_u64().is_some_and(|level| level >= 8)
 }
 
 /// `id` as the route back to the device it came from. A bare id could be

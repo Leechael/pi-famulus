@@ -360,7 +360,7 @@ async fn deliver(rt: Shared, delivery: MeshDelivery) {
                 // As in `inject_replay`: name the sender's device.
                 let device = rt.state.lock().unwrap().links.try_get(link_id)
                     .map(|link| link.mesh_fingerprint.clone())
-                    .filter(|device| !device.is_empty());
+                    .filter(|device| !device.is_empty() && super::replay::takes_qualified_ids(&row));
                 let qualify = |id: &str| match &device {
                     Some(device) => super::replay::qualify(id, device),
                     None => id.to_string(),
@@ -531,12 +531,52 @@ mod tests {
         device
     }
 
+    /// The level the session of `TARGET` announced in its hello.
+    fn speak(rt: &Shared, protocol: Option<u32>) {
+        let mut state = rt.state.lock().unwrap();
+        state.sessions.get_mut(TARGET).unwrap().value["_protocol"] = json!(protocol);
+    }
+
+    /// An extension older than protocol 8 refuses `id@fingerprint` as an
+    /// address, so its session keeps the bare id it can answer.
+    #[tokio::test]
+    async fn an_older_pi_session_gets_the_bare_reply_address_over_direct() {
+        for protocol in [None, Some(7)] {
+            let dir = TempDir::new();
+            std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+            let (rt, mut plugin, _sent) = runtime(&dir);
+            speak(&rt, protocol);
+            link_peer(&rt);
+            let lanes = engine::delivery_lanes(&rt);
+            let response = super::super::replay::direct(&rt, LINK, 1, &json!({"id":"rpc","message_id":"durable","to":TARGET,
+                "body":"body","reply_to":"pi/far","created_at_ms":1_000_000,"expires_at_ms":1_060_000}), &lanes).await;
+            assert_eq!(response["status"], "accepted", "{response}");
+            let plain = MeshDelivery {
+                from_link: LINK,
+                peer_label: "peer".into(),
+                replay: None,
+                frame: json!({"session_id":TARGET,"from":"pi/far","reply_to":"pi/far","body":"body","message_id":"plain"}),
+                webhook_ack: None,
+            };
+            let check = async {
+                for _ in 0..2 {
+                    let push = plugin.recv().await.unwrap();
+                    assert_eq!(push.value["reply_to"], "pi/far", "{protocol:?}: {}", push.value);
+                    assert_eq!(push.value["from"], "pi/far", "{protocol:?}: {}", push.value);
+                    push.written.unwrap().send(Ok(())).unwrap();
+                }
+            };
+            tokio::join!(deliver(rt.clone(), plain), check);
+        }
+    }
+
     /// A local session with the same id as the sender must not get the reply.
     #[tokio::test]
     async fn direct_deliveries_name_the_device_of_their_reply_route() {
         let dir = TempDir::new();
         std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
         let (rt, mut plugin, _sent) = runtime(&dir);
+        speak(&rt, Some(8));
         let device = link_peer(&rt);
         let lanes = engine::delivery_lanes(&rt);
         for (mid, origin) in [("bare", "pi/far".to_string()), ("qualified", format!("pi/far@{device}"))] {
