@@ -751,14 +751,22 @@ fn relay_lanes(
     let rt = rt.clone();
     let handle = handle.clone();
     let (failed, failures) = mpsc::channel(1);
+    // Set once a delivery of this connection is left to be retried: one written
+    // after it would arrive first.
+    let stopped = Arc::new(AtomicBool::new(false));
     let lanes = super::delivery::session_lanes(
         |(deliver, _)| serde_json::to_vec(deliver).map_or(usize::MAX, |bytes| bytes.len()),
         Arc::new(move |(deliver, slot)| {
             let rt = rt.clone();
             let handle = handle.clone();
             let failed = failed.clone();
+            let stopped = stopped.clone();
             Box::pin(async move {
                 let _slot = slot;
+                // The relay keeps it, and delivers it after the retried one.
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
                 // No reservation until a worker takes the item. Full or
                 // abandoned queues leave relay ciphertext eligible to retry.
                 if !handle.active_config(&rt) {
@@ -786,6 +794,7 @@ fn relay_lanes(
                                 &deliver,
                                 "local injection did not write; reconnecting to release claim",
                             );
+                            stopped.store(true, Ordering::SeqCst);
                             let _ = failed.try_send(());
                         }
                     }

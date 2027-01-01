@@ -943,6 +943,9 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         .get_mut(TARGET)
         .unwrap()
         .tx = live;
+    // It comes again on the next connection, which has lanes of its own.
+    lanes.shutdown().await;
+    let (lanes, _lane_failures) = relay_lanes(&rt, &handle);
     assert!(lanes.push(TARGET, (retryable, Slot::default())).is_ok());
     let retried = next(&mut rx).await;
     assert_eq!(retried.value["body"], MARKER);

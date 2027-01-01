@@ -1399,3 +1399,61 @@ async fn a_direct_delivery_whose_reservation_fails_is_reported_dropped() {
     assert!(plugin.try_recv().is_err());
     lanes.shutdown().await;
 }
+
+/// After one delivery is left to be retried, nothing later of its session may
+/// be written on the same connection: it would arrive first.
+#[tokio::test]
+async fn nothing_overtakes_a_delivery_left_to_be_retried() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start().await;
+        let (a, am) = add_member(&mut fixture, "order-sender");
+        let (b, bm) = add_member(&mut fixture, "order-receiver");
+        let (tx_mgr, _tx_plugin) = manager(&fixture.temp.0.join("tx"), SOURCE);
+        let (rx_mgr, mut rx_plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+        let peer = |device, credential| {
+            Arc::new(Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: fixture.mesh.authority.root_spki().to_vec(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: FIXTURE_KEY,
+                ohttp: None,
+            })
+        };
+        let route = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
+        let receiver = attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let sender = attach(&tx_mgr, peer(a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        sender.refresh().await.unwrap();
+        for index in 0..4 {
+            tx_mgr
+                .send(SOURCE, &route, &format!("body {index}"), "", "bypass")
+                .await
+                .unwrap();
+        }
+        let first = next(&mut rx_plugin).await;
+        assert_eq!(first.value["body"], "body 0");
+        // The others queue up behind it; the next one cannot be reserved.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        rx_mgr
+            .with_ingress(|ledger| ledger.fail_next_reserve())
+            .unwrap();
+        first.written.unwrap().send(Ok(())).unwrap();
+        while !receiver.task.is_finished() {
+            if let Ok(push) = rx_plugin.try_recv() {
+                panic!("written after the retried one: {}", push.value["body"]);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rx_plugin.try_recv().is_err(), "written after the retried one");
+        receiver.stop().await;
+        sender.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
