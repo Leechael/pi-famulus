@@ -351,6 +351,10 @@ async fn resolve_target(
     if !target.requires_exact_id(relay) {
         return rt.resolve_directory_target(target.token, None).await;
     }
+    // Rows carry machine labels: a fingerprint resolves as for `send`.
+    if !relay && super::split_id_label(target.token).is_some_and(|(_, d)| crate::relay::manifest::fingerprint(d)) {
+        return rt.resolve_with_link(target.token).await;
+    }
     // Qualified targets must come from an exact directory row with its
     // accepted route. The general resolver can synthesize an offline row or
     // do a substring lookup, neither of which identifies a Herdr target.
@@ -1276,6 +1280,29 @@ mod tests {
         let unknown = json!({"process_info":{"pane_id":"w5:p1","shell_pid":null,
             "foreground_process_group_id":768189,"foreground_processes":[]}});
         assert_eq!(shell_has_terminal(&unknown), None);
+    }
+
+    #[tokio::test]
+    async fn a_local_operation_takes_a_device_qualified_id() {
+        let dir = crate::relay::tests::TempDir::new();
+        let rt = crate::intercom::engine::transport_runtime_on(
+            crate::intercom::config::Config { state_dir: dir.0.clone(), ..Default::default() },
+            crate::clock::Clock::manual_for_test(),
+        );
+        let device = "ab".repeat(32);
+        let link = crate::intercom::link::LinkId::Mesh([1; 32]);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let entry = state.links.insert(link);
+            entry.mesh_label = "peer".into();
+            entry.mesh_fingerprint = device.clone();
+            entry.connection.directory = vec![json!({"id":"pi/far","machine_id":"peer","harness":"pi"})];
+        }
+        let token = format!("pi/far@{device}");
+        let (row, route) = resolve_target(&rt, SessionTarget::parse(&token), false).await.unwrap();
+        assert_eq!((str_field(&row, "id"), route), ("pi/far", Some(link)));
+        // A relay peer names panes of this machine, never another device.
+        assert!(resolve_target(&rt, SessionTarget::parse(&token), true).await.is_err());
     }
 
     #[tokio::test]
