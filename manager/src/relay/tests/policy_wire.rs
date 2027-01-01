@@ -126,6 +126,7 @@ async fn list(client: &mut Client) -> Vec<crate::relay::wire::Listed> {
             v: VERSION,
             id: id(),
             revision: None,
+            watch: false,
         })
         .await
         .unwrap()
@@ -1337,7 +1338,7 @@ async fn policy_delivery_denials_release_claims_without_cross_tenant_delivery_or
             v: VERSION, id: id(), claim: item.claim.clone(), receipt: Some(proof.clone()), unknown: false,
         };
         assert!(cb.call(ack()).await.is_err());
-        assert!(cb.call(Request::List { v: VERSION, id: id(), revision: None }).await.is_err(),
+        assert!(cb.call(Request::List { v: VERSION, id: id(), revision: None, watch: false }).await.is_err(),
             "failed cross-tenant endpoint finish did not retire the client");
         cb = connect(&f, &rb, &b.device, b.credential.as_bytes()).await;
         assert!(matches!(ca.call(ack()).await.unwrap(), Outcome::EndpointFinished { .. }));

@@ -108,6 +108,8 @@ pub(crate) struct HttpBoundLease {
     /// Makes claim + token registration atomic with respect to a new receive.
     pub claiming: Arc<AsyncMutex<()>>,
     pub device: Arc<HttpDevice>,
+    /// Set once an RPC of this lease asks to be told the directory revision.
+    pub watch: Arc<AsyncMutex<Option<super::serve::Watch>>>,
     /// The registry only holds principal slots weakly. Dropping the slot frees
     /// its admission capacity and closes `retired`.
     _slot: Arc<dyn Any + Send + Sync>,
@@ -134,6 +136,7 @@ impl HttpBoundLease {
             auth_rx: auth_rx.map(|rx| Arc::new(AsyncMutex::new(rx))),
             claiming: Arc::new(AsyncMutex::new(())),
             device,
+            watch: Arc::default(),
             _slot: slot,
         }
     }

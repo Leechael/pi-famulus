@@ -316,6 +316,7 @@ impl Socket {
                 v: VERSION,
                 id: id(),
                 revision: None,
+                watch: false,
             })
             .await
             .unwrap()
@@ -436,7 +437,7 @@ impl Socket {
                 message_id: receipt.message_id,
                 status: receipt.status,
             }),
-            Push::AuthorityRequest(_) => None,
+            Push::AuthorityRequest(_) | Push::Directory(_) => None,
         }
     }
 }

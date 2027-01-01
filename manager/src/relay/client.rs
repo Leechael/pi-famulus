@@ -87,6 +87,10 @@ const TOTAL_WINDOW: Window = Window {
 /// last delivery for a moment.
 const TOTAL_SESSIONS: usize =
     delivery::DELIVERY_TARGETS - RECEIVE_WINDOW - delivery::DELIVERY_WORKERS;
+/// How long a probe may go without anything from the relay.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+/// Time to read what arrived while the caller was busy elsewhere.
+const PROBE_GRACE: Duration = Duration::from_millis(500);
 /// How soon a receive that held something back asks again.
 const PAUSED_WAIT: Duration = Duration::from_secs(1);
 
@@ -165,6 +169,11 @@ impl Drop for OhttpClient {
 pub(crate) struct Client {
     transport: Transport,
     features: wire::Features,
+    /// When the last WebSocket frame was read.
+    heard: Instant,
+    /// When the last probe was sent, and whether its wait has run out once.
+    probe: Option<Instant>,
+    late: bool,
     tls_kx: String,
     pushes: VecDeque<BufferedPush>,
     push_bytes: usize,
@@ -365,6 +374,9 @@ impl Client {
             Ok(Self {
                 transport: Transport::DirectRpkWs { socket: ws },
                 features: wire::Features::parse(features.as_deref()),
+                heard: Instant::now(),
+                probe: None,
+                late: false,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -424,6 +436,9 @@ impl Client {
             Ok(Self {
                 transport: Transport::ProxyHttpsWs { socket: ws },
                 features: wire::Features::parse(features.as_deref()),
+                heard: Instant::now(),
+                probe: None,
+                late: false,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -467,6 +482,9 @@ impl Client {
         Ok(Self {
             transport: Transport::ProxyHttpsWs { socket: ws },
             features: wire::Features::parse(features.as_deref()),
+            heard: Instant::now(),
+            probe: None,
+            late: false,
             tls_kx: String::new(),
             pushes: VecDeque::new(),
             push_bytes: 0,
@@ -772,6 +790,9 @@ impl Client {
         });
         Ok(Self {
             features,
+            heard: Instant::now(),
+            probe: None,
+            late: false,
             transport: Transport::Ohttp(Box::new(OhttpClient {
                 ctx,
                 events_rx,
@@ -931,6 +952,40 @@ impl Client {
             .map_err(|_| Invalid)
     }
 
+    pub(crate) fn is_ohttp(&self) -> bool {
+        matches!(self.transport, Transport::Ohttp(_))
+    }
+
+    /// Asks a WebSocket relay for a sign of life. Nothing over HTTP, whose
+    /// requests have their own limits.
+    pub(crate) async fn probe(&mut self) -> Result<(), Invalid> {
+        if self.in_flight || self.probe_deadline().is_some() {
+            return Ok(());
+        }
+        let Some(socket) = self.transport.socket_mut() else {
+            return Ok(());
+        };
+        self.probe = Some(Instant::now());
+        self.late = false;
+        socket
+            .send(Message::Ping(Vec::new().into()))
+            .await
+            .map_err(|_| Invalid)
+    }
+
+    /// While a probe is unanswered.
+    pub(crate) fn probe_deadline(&self) -> Option<Instant> {
+        let grace = if self.late { PROBE_GRACE } else { Duration::ZERO };
+        self.probe
+            .filter(|sent| self.heard < *sent)
+            .map(|sent| sent + PROBE_WAIT + grace)
+    }
+
+    /// To be called at the deadline: true once the relay counts as gone.
+    pub(crate) fn probe_expired(&mut self) -> bool {
+        std::mem::replace(&mut self.late, true)
+    }
+
     pub(crate) fn take_rtt_ms(&mut self) -> Option<u64> {
         self.last_rtt_ms.take()
     }
@@ -959,6 +1014,9 @@ impl Client {
                 let socket = self.transport.socket_mut().ok_or(Invalid)?;
                 socket.next().await
             };
+            if matches!(next, Some(Ok(_))) {
+                self.heard = Instant::now();
+            }
             match next {
                 Some(Ok(Message::Text(text))) => return Ok(Some(text)),
                 Some(Ok(Message::Ping(_))) => {

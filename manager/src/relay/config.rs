@@ -690,6 +690,8 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
         #[cfg(test)]
         list_rows: None,
         #[cfg(test)]
+        heartbeat: None,
+        #[cfg(test)]
         legacy: false,
         #[cfg(test)]
         handshake: None,
@@ -871,6 +873,8 @@ async fn serve(path: &Path) -> io::Result<()> {
         plaintext_endpoints: config.plaintext_endpoints,
         #[cfg(test)]
         list_rows: None,
+        #[cfg(test)]
+        heartbeat: None,
         #[cfg(test)]
         legacy: false,
         #[cfg(test)]

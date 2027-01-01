@@ -370,6 +370,7 @@ async fn cancelled_relay_call_poison_closes_the_sequential_client() {
                         v: VERSION,
                         id: request_id(),
                         revision: None,
+                        watch: false,
                     }),
                 )
                 .await,
@@ -414,6 +415,7 @@ async fn relay_call_buffers_more_than_four_small_pushes_before_its_reply() {
                 v: VERSION,
                 id: request_id(),
                 revision: None,
+                watch: false,
             })
             .await
             .unwrap(),

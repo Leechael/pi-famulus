@@ -58,7 +58,9 @@ Neither side of the wire ignores what it does not know: the relay closes on a re
 
 With `directory-revision`, a `list` request names the revision the manager holds, and the relay answers `list_unchanged` while it would send the same reply. The revision is a digest of that reply and of a value new in each relay process, so anything that changes what this device may see changes it. The manager checks the expiry of the directory it holds as often as before.
 
-The manager lists the mesh directory every 3 seconds. A relay refuses to list one larger than its 1 MiB reply; the manager then keeps its link and the last verified directory, which expires as usual, and `pi-famulus` shows `relay directory too large` as the link reason.
+With `directory-push`, a `list` may also ask to `watch`. The relay then sends a `directory` frame with the current revision about a quarter to half a second after the directory changes, gathering a burst into one, and every 20 seconds regardless, which repairs a lost one. Connects, disconnects and published manifests are noticed as they happen; a policy change when the `Authorizer` moves its `generation`, and otherwise, like expiry, at the next 20 second frame. The manager lists after connecting, when a pushed revision differs from the one it holds, and when none has arrived for 60 seconds. Over WebSocket it pings the relay every 3 seconds and reconnects if nothing at all comes back within 5. Over OHTTP the frame arrives in `poll` and `stream` responses, and the manager still lists every 6 seconds to notice a dead relay.
+
+Without `directory-push`, the manager lists the mesh directory every 3 seconds. A relay refuses to list one larger than its 1 MiB reply; the manager then keeps its link and the last verified directory, which expires as usual, and `pi-famulus` shows `relay directory too large` as the link reason.
 
 Limits of the HTTP listener:
 

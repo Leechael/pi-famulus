@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const VALID: u64 = 20_000;
 
-fn id() -> String {
+pub(super) fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -24,6 +24,7 @@ async fn list(client: &mut Client, revision: Option<&str>) -> Outcome {
             v: VERSION,
             id: id(),
             revision: revision.map(str::to_owned),
+            watch: false,
         })
         .await
         .unwrap()
@@ -49,12 +50,12 @@ async fn unchanged(client: &mut Client, held: &str) {
     );
 }
 
-struct Device {
+pub(super) struct Device {
     mesh: JoinedMesh,
     credential: Vec<u8>,
 }
 
-fn join(fixture: &mut Fixture, name: &str) -> Device {
+pub(super) fn join(fixture: &mut Fixture, name: &str) -> Device {
     let (mesh, member) = super::delivery_wire::add_member(fixture, name);
     Device {
         mesh,
@@ -62,7 +63,7 @@ fn join(fixture: &mut Fixture, name: &str) -> Device {
     }
 }
 
-async fn connect(fixture: &Fixture, device: &Device) -> Client {
+pub(super) async fn connect(fixture: &Fixture, device: &Device) -> Client {
     Client::connect(
         fixture.addr,
         fixture.pin,
@@ -74,7 +75,7 @@ async fn connect(fixture: &Fixture, device: &Device) -> Client {
     .unwrap()
 }
 
-async fn publish(
+pub(super) async fn publish(
     fixture: &Fixture,
     client: &mut Client,
     device: &Device,
@@ -114,11 +115,15 @@ async fn publish(
 }
 
 /// Hides every device once told to.
-struct Hide(Arc<AtomicBool>);
+pub(super) struct Hide(pub(super) Arc<AtomicBool>);
 
 impl Authorizer for Hide {
     fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
         Ok(!matches!(action, Action::Resolve { .. }) || !self.0.load(Ordering::SeqCst))
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.load(Ordering::SeqCst).into()
     }
 }
 
@@ -194,7 +199,7 @@ async fn an_idle_directory_is_answered_unchanged_until_something_in_it_changes()
         })
         .await
         .expect("a disconnect did not change the revision");
-        assert_eq!(offline.0.len(), 1, "an offline device stays listed");
+        assert_eq!(offline.0.len(), 1, "only the watcher is left");
 
         peer = connect(&fixture, &b).await;
         publish(&fixture, &mut peer, &b, "b", NOW + VALID, &["pi/b"]).await;
@@ -240,6 +245,7 @@ impl Relay {
     async fn start(path: Path, legacy: bool) -> (Self, Client) {
         let options = serve::Options {
             legacy,
+            heartbeat: Some(Duration::from_millis(500)),
             ..Default::default()
         };
         if let Path::Ohttp = path {
@@ -332,6 +338,42 @@ async fn every_transport_advertises_and_answers_unchanged() {
                 ),
                 "{path:?}"
             );
+            drop(client);
+            relay.stop().await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// A connection that asks is told the revision, on every transport; one that
+/// does not, as an older manager, is told nothing.
+#[tokio::test]
+async fn only_a_watching_connection_is_told_the_revision() {
+    for path in PATHS {
+        timeout(TEST_LIMIT, async {
+            let (relay, mut client) = Relay::start(path, false).await;
+            let (_, held) = changed(&mut client, "", "nothing held").await;
+            let told = timeout(Duration::from_millis(1500), client.next_push()).await;
+            assert!(told.is_err(), "{path:?}: told without asking");
+            let reply = client
+                .call(Request::List {
+                    v: VERSION,
+                    id: id(),
+                    revision: Some(held.clone()),
+                    watch: true,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(reply, Outcome::ListUnchanged {}), "{path:?}");
+            let push = timeout(Duration::from_secs(3), client.next_push())
+                .await
+                .unwrap_or_else(|_| panic!("{path:?}: nothing pushed"))
+                .unwrap();
+            let wire::Push::Directory(push) = push else {
+                panic!("{path:?}: not a directory push")
+            };
+            assert_eq!(push.revision, held, "{path:?}");
             drop(client);
             relay.stop().await;
         })

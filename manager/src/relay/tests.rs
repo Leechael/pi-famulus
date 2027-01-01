@@ -1,6 +1,7 @@
 use super::serve::{self, Gate, Observer, Phase};
 
 pub(crate) mod delivery_wire;
+mod directory_push;
 mod directory_revision;
 mod directory_wire;
 mod endpoint_wire;
@@ -92,6 +93,8 @@ pub(crate) struct Fixture {
     pub(crate) request_gate: Arc<Gate>,
     shutdown_gate: Arc<Gate>,
     pub(crate) write_gate: Arc<Gate>,
+    pub(crate) lists: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) lose_pushes: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) db: PathBuf,
     pub(crate) clock: Clock,
     pub(crate) addr: SocketAddr,
@@ -119,7 +122,7 @@ impl Fixture {
         .await
     }
 
-    fn mesh() -> (TempDir, InitializedMesh) {
+    pub(crate) fn mesh() -> (TempDir, InitializedMesh) {
         let temp = TempDir::new();
         let mesh = RootAuthority::init(&temp.0.join("mesh"), "machine", NOW, VALIDITY).unwrap();
         (temp, mesh)
@@ -149,7 +152,7 @@ impl Fixture {
         .await
     }
 
-    async fn start_with_options<A, Z, T>(
+    pub(crate) async fn start_with_options<A, Z, T>(
         temp: TempDir,
         mesh: InitializedMesh,
         roots: Vec<Vec<u8>>,
@@ -181,6 +184,8 @@ impl Fixture {
         let request_gate = Arc::new(Gate::default());
         let shutdown_gate = Arc::new(Gate::default());
         let write_gate = Arc::new(Gate::default());
+        let lists = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let lose_pushes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let task = tokio::spawn(serve::run(
             listener,
             relay,
@@ -195,6 +200,8 @@ impl Fixture {
                     request_gate: request_gate.clone(),
                     shutdown_gate: shutdown_gate.clone(),
                     write_gate: write_gate.clone(),
+                    lists: lists.clone(),
+                    lose_pushes: lose_pushes.clone(),
                     accept_faults: Some(tokio::sync::Mutex::new(injected)),
                 },
                 options,
@@ -211,6 +218,8 @@ impl Fixture {
             request_gate,
             shutdown_gate,
             write_gate,
+            lists,
+            lose_pushes,
             db,
             clock,
             addr,
@@ -296,6 +305,8 @@ impl Fixture {
         let request_gate = Arc::new(Gate::default());
         let shutdown_gate = Arc::new(Gate::default());
         let write_gate = Arc::new(Gate::default());
+        let lists = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let lose_pushes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let task = tokio::spawn(serve::run_proxy(
             listener,
             identity,
@@ -310,6 +321,8 @@ impl Fixture {
                     request_gate: request_gate.clone(),
                     shutdown_gate: shutdown_gate.clone(),
                     write_gate: write_gate.clone(),
+                    lists: lists.clone(),
+                    lose_pushes: lose_pushes.clone(),
                     accept_faults: Some(tokio::sync::Mutex::new(injected)),
                 },
                 options,
@@ -326,6 +339,8 @@ impl Fixture {
             request_gate,
             shutdown_gate,
             write_gate,
+            lists,
+            lose_pushes,
             db,
             clock,
             addr,

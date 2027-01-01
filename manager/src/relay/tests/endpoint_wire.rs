@@ -140,6 +140,7 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
             v: VERSION,
             id: id(),
             revision: None,
+            watch: false,
         })
         .await
         .unwrap()
@@ -229,6 +230,7 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
             v: VERSION,
             id: id(),
             revision: None,
+            watch: false,
         })
         .await
         .is_err(), "failed endpoint finish did not retire the client");
@@ -270,6 +272,7 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
             v: VERSION,
             id: id(),
             revision: None,
+            watch: false,
         })
         .await
         .is_err(), "stale endpoint finish did not retire the client");

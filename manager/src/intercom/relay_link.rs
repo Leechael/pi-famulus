@@ -20,7 +20,9 @@ use crate::relay::{
     manifest::{self, Invalid, Publisher},
     store::recipient_receipt::{Binding, Status},
     submission::{Routing, Submission},
-    wire::{Authority, Listed, Outcome, Push, Request, LIST_OVERFLOW, VERSION},
+    wire::{
+        Authority, Listed, Outcome, Push, Request, LIST_OVERFLOW, OVERFLOW_REVISION, VERSION,
+    },
 };
 #[cfg(test)]
 use ring::{
@@ -60,6 +62,11 @@ const ANSWER_SLACK: Duration = Duration::from_secs(1);
 const TRANSFER_MOST: Duration = Duration::from_secs(64);
 /// How long the relay has to answer after this machine woke up.
 const WAKE_ANSWER: Duration = Duration::from_secs(5);
+/// With a relay that pushes revisions, `list` anyway after this long without one.
+const SILENT_DIRECTORY: Duration = Duration::from_secs(60);
+/// HTTP has no probe, so there an unchanged `list` shows that the relay lives.
+/// Every second refresh tick.
+const HTTP_LIST: Duration = Duration::from_millis(5500);
 type Response = Result<Value, &'static str>;
 
 /// A queued command's turn. Whoever takes it first decides whether it was sent:
@@ -158,6 +165,10 @@ struct Listing {
     revision: String,
     /// The relay refused to list the directory: `rows` is what it last did.
     overflow: bool,
+    /// A pushed revision not yet acted on.
+    pushed: Option<String>,
+    push_at: Option<tokio::time::Instant>,
+    listed_at: Option<tokio::time::Instant>,
 }
 
 const OVERFLOW_STATUS: &str = "relay directory too large; using the last verified one";
@@ -415,8 +426,8 @@ async fn list_within(
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
-    let revision = client
-        .features()
+    let features = client.features();
+    let revision = features
         .directory_revision
         .then(|| handle.listing.lock().unwrap().revision.clone());
     let outcome = timed(
@@ -425,12 +436,13 @@ async fn list_within(
             v: VERSION,
             id: rpc_id(),
             revision,
+            watch: features.directory_push,
         },
         Instant::now() + within,
         None,
     )
     .await?;
-    let manifests = {
+    {
         let mut listing = handle.listing.lock().unwrap();
         match outcome {
             Outcome::List { manifests, revision } => {
@@ -447,15 +459,60 @@ async fn list_within(
             }
             _ => return Err(Invalid),
         }
-        listing.rows.clone()
-    };
+        listing.listed_at = Some(tokio::time::Instant::now());
+    }
     report_overflow(rt, handle);
+    verify(rt, handle).await
+}
+
+/// Verifies the directory held, whether or not it was just listed, so that
+/// expiry applies to it as time passes.
+async fn verify(rt: &Shared, handle: &Handle) -> Result<(), Invalid> {
+    let manifests = handle.listing.lock().unwrap().rows.clone();
     let now = observed_now(rt).await?;
     let directory = handle.directory.clone();
-    // An unchanged or refused list is verified again, so expiry applies to it
-    // as to a new one.
     tokio::task::spawn_blocking(move || directory.lock().unwrap().refresh(manifests, now))
         .await.map_err(|_| Invalid)?
+}
+
+/// The refresh tick's part in the directory. A relay that pushes revisions is
+/// only listed when silent; any other is listed every time.
+async fn tick_directory(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    if !client.features().directory_push {
+        return list(rt, handle, client).await;
+    }
+    let due = {
+        let listing = handle.listing.lock().unwrap();
+        let at_least = |at: Option<tokio::time::Instant>, age| at.is_none_or(|at| at.elapsed() >= age);
+        at_least(listing.push_at.max(listing.listed_at), SILENT_DIRECTORY)
+            || (client.is_ohttp() && at_least(listing.listed_at, HTTP_LIST))
+    };
+    if due {
+        list(rt, handle, client).await?;
+    } else {
+        verify(rt, handle).await?;
+    }
+    tokio::time::timeout(BUDGET, client.probe())
+        .await
+        .map_err(|_| Invalid)?
+}
+
+/// Lists if the last push names something other than what is held.
+async fn follow_directory(
+    rt: &Shared,
+    handle: &Handle,
+    client: &mut Client,
+) -> Result<(), Invalid> {
+    let stale = {
+        let mut listing = handle.listing.lock().unwrap();
+        listing.pushed.take().is_some_and(|pushed| {
+            pushed != listing.revision && !(listing.overflow && pushed == OVERFLOW_REVISION)
+        })
+    };
+    if stale {
+        list(rt, handle, client).await?;
+    }
+    Ok(())
 }
 
 /// Shows an overflow in the link status of the registered connection. A new one
@@ -513,7 +570,15 @@ async fn drive(
                 wake_epoch = woke;
                 list_within(&rt, &handle, &mut client, WAKE_ANSWER).await?;
             }
+            let unheard = client.probe_deadline();
             tokio::select! {
+                _ = tokio::time::sleep_until(unheard.unwrap_or_else(tokio::time::Instant::now)),
+                    if unheard.is_some() =>
+                {
+                    if client.probe_expired() {
+                        return Err(Invalid);
+                    }
+                }
                 item = inbox.recv() => match item {
                     #[cfg(test)]
                     Some(Command::Stall(done)) => {
@@ -547,6 +612,11 @@ async fn drive(
                         enqueue_relay_delivery(&deliveries, deliver, slot)?
                     }
                     Some((Push::Receipt(receipt), _)) => project(&rt, &handle, receipt).await,
+                    Some((Push::Directory(push), _)) => {
+                        let mut listing = handle.listing.lock().unwrap();
+                        listing.pushed = Some(push.revision);
+                        listing.push_at = Some(tokio::time::Instant::now());
+                    }
                     Some((Push::AuthorityRequest(req), _)) => {
                         handle_authority_request(&rt, &mut client, req).await?;
                     }
@@ -582,7 +652,7 @@ async fn drive(
                     if matches!(&handle.crypto, Crypto::Hpke(_)) {
                         publish(&rt, &handle, &mut client).await?;
                     }
-                    list(&rt,&handle,&mut client).await?;
+                    tick_directory(&rt,&handle,&mut client).await?;
                     let mesh_dir = rt.cfg.state_dir.join("mesh");
                     if identity::renewal_due(&handle.config.credential, rt.clock.now_ms())
                         .unwrap_or(false)
@@ -660,6 +730,7 @@ async fn drive(
                     changed = rt.state.lock().unwrap().mesh.wake.clone();
                 }
             }
+            follow_directory(&rt, &handle, &mut client).await?;
             if let Some(rtt) = client.take_rtt_ms() {
                 rt.state.lock().unwrap().incoming.replay.relay_status.rtt_ms = Some(rtt);
             }

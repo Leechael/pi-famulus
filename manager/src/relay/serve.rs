@@ -63,6 +63,9 @@ const ABORT_REAP_TIME: Duration = Duration::from_millis(100);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
 const POLL_TIME: Duration = Duration::from_millis(250);
+/// How long changes to a directory are gathered before it is computed again
+/// for a watching connection.
+const DIRECTORY_SETTLE: Duration = Duration::from_millis(250);
 const DENIED_SCAN_BACKOFF: Duration = Duration::from_secs(1);
 /// Pages of refused candidates one HTTP claim looks through at once.
 const SCAN_PAGES: usize = 64;
@@ -142,6 +145,12 @@ pub(super) struct Observer {
     pub(super) connect_grant_gate: Arc<Gate>,
     #[cfg(test)]
     pub(super) request_gate: Arc<Gate>,
+    /// `list` requests carried out.
+    #[cfg(test)]
+    pub(super) lists: Arc<AtomicU64>,
+    /// Directory pushes still to be dropped instead of written.
+    #[cfg(test)]
+    pub(super) lose_pushes: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) shutdown_gate: Arc<Gate>,
     #[cfg(test)]
@@ -222,8 +231,20 @@ impl ReceiptPolicyScan {
     }
 }
 
+/// A connection that asked to be told the directory revision.
+pub(crate) struct Watch {
+    /// Marked by every change of the tenant's directory.
+    changes: watch::Receiver<()>,
+    policy: u64,
+    /// What the connection was last told, by a push or a `list` reply.
+    told: String,
+    due: Option<Instant>,
+    heartbeat_at: Instant,
+}
+
 struct ConnectionPushState {
     backlog: Backlog,
+    watch: Option<Watch>,
     retired: watch::Receiver<bool>,
     delivery: DeliveryPolicyScan,
     receipt: ReceiptPolicyScan,
@@ -379,6 +400,9 @@ struct Relay<A, Z, T> {
     seen_time: AtomicU64,
     /// Sets this process's directory revisions apart from any earlier ones.
     epoch: String,
+    /// Per tenant: marked when what a `list` returns may have changed.
+    directories: SyncMutex<HashMap<String, watch::Sender<()>>>,
+    heartbeat: Duration,
     observer: Observer,
     admitted: Arc<Semaphore>,
     // In KiB. HTTP responses wait for their peer, so they may only take the
@@ -450,6 +474,9 @@ pub struct Options {
     pub plaintext_endpoints: bool,
     #[cfg(test)]
     pub list_rows: Option<usize>,
+    /// How often a watching connection is told the revision regardless.
+    #[cfg(test)]
+    pub heartbeat: Option<Duration>,
     /// Acts as a relay from before any extension: advertises none and closes on
     /// their requests.
     #[cfg(test)]
@@ -555,6 +582,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 clock,
                 seen_time: AtomicU64::new(0),
                 epoch: uuid::Uuid::new_v4().to_string(),
+                directories: SyncMutex::default(),
+                heartbeat: {
+                    #[cfg(test)]
+                    {
+                        options.heartbeat.unwrap_or(PING_TIME)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        PING_TIME
+                    }
+                },
                 observer,
                 admitted: Arc::new(Semaphore::new(limits.admitted)),
                 delivery_budget,
@@ -1027,6 +1065,83 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         Some(wire::FEATURES)
     }
 
+    fn directory_changes(&self, tenant: &str) -> watch::Receiver<()> {
+        let mut directories = self.directories.lock().unwrap();
+        directories
+            .entry(tenant.to_owned())
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe()
+    }
+
+    fn directory_changed(&self, tenant: &str) {
+        if let Some(changes) = self.directories.lock().unwrap().get(tenant) {
+            changes.send_replace(());
+        }
+    }
+
+    /// The manifests `list` discloses to this principal.
+    async fn listed(
+        &self,
+        lease: &ConnectionLease,
+        principal: &Principal,
+    ) -> Result<Vec<wire::Listed>, StoreError> {
+        let root = self.roots.get(principal.root()).ok_or(StoreError::Unavailable)?;
+        let now = self.now();
+        let snapshot = self.store.sqlite().list_sessions(lease).await?;
+        // Signed manifests cannot be partially disclosed. A hidden resolve
+        // target must not be reconstructible from list.
+        Ok(wire::list(snapshot, |evidence| {
+            let device = &evidence.owner_device_id;
+            (self.plaintext_endpoints
+                || manifest::verify(
+                    root,
+                    evidence.signed_bytes.clone(),
+                    evidence.signer_credential.signed_bytes.clone(),
+                    now,
+                )
+                .is_ok_and(|manifest| manifest.rows().iter().all(|row| row.endpoint.is_none())))
+                && self.policy.allows(principal, Action::List { device })
+                && self.policy.allows(principal, Action::Resolve { device })
+        }))
+    }
+
+    /// The push this connection is due: after a change, once it has settled,
+    /// and at each heartbeat whether or not anything changed.
+    async fn directory_push(
+        &self,
+        watch: &mut Watch,
+        lease: &ConnectionLease,
+        principal: &Principal,
+    ) -> Option<wire::Push> {
+        let now = Instant::now();
+        let policy = self.policy.generation();
+        if watch.changes.has_changed().unwrap_or(false) || policy != watch.policy {
+            watch.changes.borrow_and_update();
+            watch.policy = policy;
+            watch.due.get_or_insert(now + DIRECTORY_SETTLE);
+        }
+        let heartbeat = now >= watch.heartbeat_at;
+        if !heartbeat && watch.due.is_none_or(|due| now < due) {
+            return None;
+        }
+        if !self.policy.active(principal) {
+            return None;
+        }
+        let revision = match tokio::time::timeout(RPC_TIME, self.listed(lease, principal)).await {
+            Ok(Ok(manifests)) => wire::revision(&self.epoch, &manifests),
+            Ok(Err(StoreError::ListOverflow)) => wire::OVERFLOW_REVISION.into(),
+            // Still due: the next poll tries again.
+            _ => return None,
+        };
+        watch.due = None;
+        if !heartbeat && revision == watch.told {
+            return None;
+        }
+        watch.told = revision.clone();
+        watch.heartbeat_at = now + self.heartbeat;
+        Some(wire::Push::Directory(wire::DirectoryPush { revision }))
+    }
+
     fn now(&self) -> u64 {
         let now = self.clock.now_ms();
         now.max(self.seen_time.fetch_max(now, Ordering::Relaxed))
@@ -1164,6 +1279,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             }
         };
         self.observer.emit(Phase::ConnectCommitted);
+        self.directory_changed(&tenant);
         let expires = lease.credential().not_after_ms;
         let ready = AssertUnwindSafe(async {
             self.policy.active(&principal) && tokio::select! {
@@ -1872,6 +1988,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
         };
+        self.directory_changed(&tenant);
         let (retire, retired) = watch::channel(false);
         let capacity = match (actor.take(), new_capacity) {
             (Some(old), _) => {
@@ -2111,14 +2228,24 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     flight.release_slot();
                 }
                 let mut initial_receipt = None;
+                let mut watching = None;
                 let Ok(Some(outcome)) = tokio::time::timeout(
                     RPC_TIME,
-                    self.dispatch(request, &bound.lease, &bound.principal, &mut initial_receipt),
+                    self.dispatch(
+                        request,
+                        &bound.lease,
+                        &bound.principal,
+                        &mut initial_receipt,
+                        &mut watching,
+                    ),
                 )
                 .await
                 else {
                     return reject(StatusCode::INTERNAL_SERVER_ERROR);
                 };
+                if watching.is_some() {
+                    *bound.watch.lock().await = watching;
+                }
                 if let Some(token) = initial_receipt {
                     let _ = self.confirm(&bound.lease, token).await;
                 }
@@ -2548,6 +2675,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     let item = super::http_api::PollItem { ack_id: None, push };
                     return HttpClaim::Item(Box::new(item), size, None);
                 }
+            }
+        }
+        if let Some(watch) = bound.watch.lock().await.as_mut() {
+            if let Some(push) = self.directory_push(watch, &bound.lease, &bound.principal).await {
+                let size = http_item_size(&push);
+                let item = super::http_api::PollItem { ack_id: None, push };
+                return HttpClaim::Item(Box::new(item), size, None);
             }
         }
         // 2. Receipts first (same priority rule as WS push_outbound).
@@ -2989,6 +3123,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         } else {
             let _ = self.store.disconnect(lease, CLEANUP_TIME).await;
         }
+        self.directory_changed(lease.tenant_id());
     }
 
     async fn expire_at(&self, expires: u64) {
@@ -3060,6 +3195,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             retired,
             delivery: DeliveryPolicyScan::new(),
             receipt: ReceiptPolicyScan::new(),
+            watch: None,
         };
         let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
@@ -3088,6 +3224,33 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     ).await {
                         return;
                     }
+                    let push = match push_state.watch.as_mut() {
+                        Some(watch) => self.directory_push(watch, lease, principal).await,
+                        None => None,
+                    };
+                    if let Some(push) = push {
+                            #[cfg(test)]
+                            if self
+                                .observer
+                                .lose_pushes
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                                .is_ok()
+                            {
+                                poll_at = Instant::now() + POLL_TIME;
+                                continue;
+                            }
+                            let Some(frame) = wire::frame(&push) else {
+                                return;
+                            };
+                            if !self.generation_current(slot, generation).await
+                                || self.now() >= expires
+                                || !self
+                                    .established_write(&mut socket, frame, &mut push_state)
+                                    .await
+                            {
+                                return;
+                            }
+                        }
                     poll_at = Instant::now() + POLL_TIME;
                     continue;
                 }
@@ -3153,7 +3316,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     let mut initial_receipt = None;
                     let Ok(Some(outcome)) = tokio::time::timeout(
                         RPC_TIME,
-                        self.dispatch(request, lease, principal, &mut initial_receipt),
+                        self.dispatch(
+                            request,
+                            lease,
+                            principal,
+                            &mut initial_receipt,
+                            &mut push_state.watch,
+                        ),
                     )
                     .await
                     else {
@@ -3479,6 +3648,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         lease: &ConnectionLease,
         principal: &Principal,
         initial_receipt: &mut Option<OutboundToken>,
+        watching: &mut Option<Watch>,
     ) -> Option<Outcome> {
         let now = self.now();
         if !self.policy.active(principal) {
@@ -3547,39 +3717,60 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             {
                 wire::error(StoreError::NotFound, "")
             }
-            Request::List { revision: held, .. } => match store.list_sessions(lease).await {
-                Ok(snapshot) => Some({
-                    // Signed manifests cannot be partially disclosed. A hidden
-                    // resolve target must not be reconstructible from list.
-                    let manifests = wire::list(snapshot, |evidence| {
-                        let device = &evidence.owner_device_id;
-                        (self.plaintext_endpoints
-                            || manifest::verify(
-                                root,
-                                evidence.signed_bytes.clone(),
-                                evidence.signer_credential.signed_bytes.clone(),
-                                now,
-                            )
-                            .is_ok_and(|manifest| {
-                                manifest.rows().iter().all(|row| row.endpoint.is_none())
-                            }))
-                            && self.policy.allows(principal, Action::List { device })
-                            && self.policy.allows(principal, Action::Resolve { device })
-                    });
-                    match held {
-                        None => Outcome::List { manifests, revision: None },
+            Request::List {
+                revision: held,
+                watch,
+                ..
+            } => {
+                #[cfg(test)]
+                self.observer.lists.fetch_add(1, Ordering::Relaxed);
+                // Subscribed and read before listing: a change made while it
+                // runs is still told.
+                let changes = watch.then(|| self.directory_changes(lease.tenant_id()));
+                let policy = self.policy.generation();
+                match self.listed(lease, principal).await {
+                    Ok(manifests) => Some(match held {
+                        None => Outcome::List {
+                            manifests,
+                            revision: None,
+                        },
                         Some(held) => {
                             let revision = wire::revision(&self.epoch, &manifests);
+                            if let Some(changes) = changes {
+                                *watching = Some(Watch {
+                                    changes,
+                                    policy,
+                                    told: revision.clone(),
+                                    due: None,
+                                    heartbeat_at: Instant::now() + self.heartbeat,
+                                });
+                            }
                             if held == revision {
                                 Outcome::ListUnchanged {}
                             } else {
-                                Outcome::List { manifests, revision: Some(revision) }
+                                Outcome::List {
+                                    manifests,
+                                    revision: Some(revision),
+                                }
                             }
                         }
+                    }),
+                    Err(err) => {
+                        if let Some(changes) = changes {
+                            if matches!(err, StoreError::ListOverflow) {
+                                *watching = Some(Watch {
+                                    changes,
+                                    policy,
+                                    told: wire::OVERFLOW_REVISION.into(),
+                                    due: None,
+                                    heartbeat_at: Instant::now() + self.heartbeat,
+                                });
+                            }
+                        }
+                        wire::error(err, "invalid list request")
                     }
-                }),
-                Err(err) => wire::error(err, "invalid list request"),
-            },
+                }
+            }
             Request::Snapshot {
                 member, manifest, ..
             } => {
@@ -3601,10 +3792,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     .replace_sessions(lease, verified.for_tenant(lease.tenant_id()))
                     .await
                 {
-                    Ok(result) => Some(Outcome::Snapshot {
-                        applied: result.applied,
-                        conflicts: result.conflicts,
-                    }),
+                    Ok(result) => {
+                        self.directory_changed(lease.tenant_id());
+                        Some(Outcome::Snapshot {
+                            applied: result.applied,
+                            conflicts: result.conflicts,
+                        })
+                    }
                     Err(err) => wire::error(err, INVALID),
                 }
             }

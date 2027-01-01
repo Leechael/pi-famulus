@@ -109,6 +109,8 @@ impl OhttpFixture {
                     request_gate: Arc::new(Gate::default()),
                     shutdown_gate: Arc::new(Gate::default()),
                     write_gate: Arc::new(Gate::default()),
+                    lists: Default::default(),
+                    lose_pushes: Default::default(),
                     accept_faults: None,
                 },
                 options,

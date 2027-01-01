@@ -20,11 +20,15 @@ pub(crate) const VERSION: u8 = 1;
 /// relay closes the connection on a request it cannot decode, and clients refuse
 /// unknown fields in what they parse.
 pub(crate) const FEATURES_HEADER: &str = "x-relay-features";
-pub(crate) const FEATURES: &str = "directory-revision";
+pub(crate) const FEATURES: &str = "directory-revision,directory-push";
+/// The revision pushed while the directory is too large to list.
+pub(crate) const OVERFLOW_REVISION: &str = "overflow";
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Features {
     pub directory_revision: bool,
+    /// The relay tells a connection that asks for it what the revision is.
+    pub directory_push: bool,
 }
 
 impl Features {
@@ -32,6 +36,7 @@ impl Features {
         let has = |name| header.is_some_and(|value| value.split(',').any(|it| it.trim() == name));
         Self {
             directory_revision: has("directory-revision"),
+            directory_push: has("directory-push"),
         }
     }
 }
@@ -48,6 +53,10 @@ pub(crate) enum Request {
         /// advertise `directory-revision`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
+        /// From now on, push the revision when it changes and now and then.
+        /// Only for relays that advertise `directory-push`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        watch: bool,
     },
     Snapshot {
         v: u8,
@@ -296,6 +305,14 @@ pub(crate) enum Push {
     Deliver(Deliver),
     Receipt(ReceiptPush),
     AuthorityRequest(AuthorityRequest),
+    /// The revision a `list` would carry now, for a connection that watches.
+    Directory(DirectoryPush),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectoryPush {
+    pub revision: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

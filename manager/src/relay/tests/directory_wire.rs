@@ -38,6 +38,7 @@ async fn list(client: &mut Client) -> Vec<Listed> {
             v: VERSION,
             id: uuid::Uuid::new_v4().to_string(),
             revision: None,
+            watch: false,
         })
         .await
         .unwrap()
