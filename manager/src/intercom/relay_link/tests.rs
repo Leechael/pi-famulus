@@ -1140,3 +1140,57 @@ async fn an_rpc_waits_while_a_large_delivery_is_still_arriving() {
     .await;
     assert!(matches!(listed, Ok(Outcome::List { .. })));
 }
+
+/// A relay link of a manager, through a proxy that can go dark.
+async fn linked_through_a_proxy() -> (Fixture, Shared, Running, crate::intercom::weak_link::WeakLink, crate::relay::tests::TempDir) {
+    let mut fixture = Fixture::start().await;
+    let (joined, member) = crate::relay::tests::delivery_wire::add_member(&mut fixture, "woken");
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, _plugin) = manager(&dir.0, TARGET);
+    let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, 0).await;
+    let running = attach(
+        &rt,
+        Arc::new(Peer {
+            addr: slow.addr,
+            pin: fixture.pin,
+            root: fixture.mesh.authority.root_spki().to_vec(),
+            device: Arc::new(joined.device),
+            credential: member.as_bytes().to_vec(),
+            fixture_key: FIXTURE_KEY,
+            ohttp: None,
+        }),
+    )
+    .await
+    .unwrap();
+    // Let the link's task start: it notes the wake count it starts with.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (fixture, rt, running, slow, dir)
+}
+
+fn relay_up(rt: &Shared) -> bool {
+    rt.state.lock().unwrap().incoming.replay.relay.is_some()
+}
+
+#[tokio::test]
+async fn waking_keeps_a_healthy_relay_link() {
+    let (_fixture, rt, running, _slow, _dir) = linked_through_a_proxy().await;
+    rt.woke();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(relay_up(&rt));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn waking_drops_a_dead_relay_link_promptly() {
+    let (_fixture, rt, running, slow, _dir) = linked_through_a_proxy().await;
+    slow.dark.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.woke();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while relay_up(&rt) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the dead link stayed");
+    running.stop().await;
+}

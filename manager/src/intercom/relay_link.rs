@@ -50,6 +50,8 @@ const ANSWER_SLACK: Duration = Duration::from_secs(1);
 /// The most a queued command is given beyond `BUDGET` while its bytes move: a
 /// largest frame out, and one ahead of its reply, at the minimum rate.
 const TRANSFER_MOST: Duration = Duration::from_secs(64);
+/// How long the relay has to answer after this machine woke up.
+const WAKE_ANSWER: Duration = Duration::from_secs(5);
 type Response = Result<Value, &'static str>;
 
 #[cfg(test)]
@@ -318,15 +320,26 @@ async fn timed(
 }
 
 async fn list(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    list_within(rt, handle, client, BUDGET).await
+}
+
+async fn list_within(
+    rt: &Shared,
+    handle: &Handle,
+    client: &mut Client,
+    within: Duration,
+) -> Result<(), Invalid> {
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
-    let Outcome::List { manifests } = call(
+    let Outcome::List { manifests } = timed(
         client,
         Request::List {
             v: VERSION,
             id: rpc_id(),
         },
+        Instant::now() + within,
+        None,
     )
     .await?
     else {
@@ -364,12 +377,18 @@ async fn drive(
     let mut stop = rt.stop.subscribe();
     let mut closing = rt.closing.subscribe();
     let mut changed = rt.state.lock().unwrap().mesh.wake.clone();
+    let mut wake_epoch = rt.state.lock().unwrap().mesh.wake_epoch;
     // Cancellation drops the single client/writer and all pending RPCs before
     // the registration is cleared. Another generation cannot attach earlier.
     let run = async {
         loop {
             if !handle.active_config(&rt) {
                 break;
+            }
+            let woke = rt.state.lock().unwrap().mesh.wake_epoch;
+            if woke != wake_epoch {
+                wake_epoch = woke;
+                list_within(&rt, &handle, &mut client, WAKE_ANSWER).await?;
             }
             tokio::select! {
                 item = inbox.recv() => match item {
@@ -506,7 +525,10 @@ async fn drive(
                         .map_err(|_| Invalid)??;
                 }
                 _ = changed.notified() => {
-                    publish(&rt, &handle, &mut client).await?;
+                    // After a wake, ask first (above); the refresh publishes.
+                    if rt.state.lock().unwrap().mesh.wake_epoch == wake_epoch {
+                        publish(&rt, &handle, &mut client).await?;
+                    }
                     changed = rt.state.lock().unwrap().mesh.wake.clone();
                 }
             }

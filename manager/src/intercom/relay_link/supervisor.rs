@@ -123,13 +123,17 @@ async fn supervise(
             backoff = SHORT;
             failures = 0;
         }
-        let reconnect = rt.state.lock().unwrap().mesh.reconnect_epoch;
+        let mut seen = asked(rt);
         let attempt = open(rt, &dir, &stamp, url, pin);
         let result = tokio::select! {
             biased;
             _ = closing.changed() => break,
             result = attempt => result,
         };
+        let refused = matches!(
+            result,
+            Err(Failure::Dial(DialError::Pin | DialError::Admission))
+        );
         let (state, reason, delay) = match result {
             Ok((handle, client, inbox)) => {
                 if !handle.active_config(rt) {
@@ -216,7 +220,7 @@ async fn supervise(
                 return;
             }
             if identity::mesh_stamp(&rt.cfg.state_dir) != stamp
-                || rt.state.lock().unwrap().mesh.reconnect_epoch != reconnect
+                || asked_again(refused, &mut seen, asked(rt))
             {
                 break;
             }
@@ -232,11 +236,31 @@ async fn supervise(
     }
 }
 
+/// The (reconnect, wake) counts.
+fn asked(rt: &Shared) -> (u64, u64) {
+    let state = rt.state.lock().unwrap();
+    (state.mesh.reconnect_epoch, state.mesh.wake_epoch)
+}
+
+/// Whether a wait between attempts ends now because it was asked to, given the
+/// (reconnect, wake) counts when it started and now.
+fn asked_again(refused: bool, seen: &mut (u64, u64), now: (u64, u64)) -> bool {
+    if now.0 == seen.0 {
+        return false;
+    }
+    // After a refusal, waking is no reason to knock again any sooner.
+    if refused && now.1 != seen.1 {
+        *seen = now;
+        return false;
+    }
+    true
+}
+
 fn next_delay(backoff: &mut Duration, failures: u32) -> Duration {
     let max = Duration::from_secs(if failures < 5 { 20 } else { 60 });
     let delay = (*backoff).min(max);
     *backoff = (*backoff * 2).min(Duration::from_secs(60));
-    delay
+    crate::intercom::engine::jitter(delay)
 }
 
 enum Failure {
@@ -500,4 +524,29 @@ async fn open(
     };
     result.await.map_err(|_: Invalid| Failure::Protocol)?;
     Ok((handle, client, inbox))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waking_does_not_cut_the_wait_after_a_refusal_short() {
+        let mut seen = (3, 1);
+        // A wake counts as a reconnect, and as a wake.
+        assert!(!asked_again(true, &mut seen, (4, 2)));
+        assert!(!asked_again(true, &mut seen, (4, 2)));
+        // Asked for by hand afterwards.
+        assert!(asked_again(true, &mut seen, (5, 2)));
+        assert!(asked_again(false, &mut (3, 1), (4, 2)));
+    }
+
+    #[test]
+    fn retries_are_spread_over_a_quarter_either_way() {
+        let delays: Vec<_> = (0..64)
+            .map(|_| next_delay(&mut Duration::from_secs(8), 0).as_secs_f64())
+            .collect();
+        assert!(delays.iter().all(|delay| (6.0..=10.0).contains(delay)), "{delays:?}");
+        assert!(delays.iter().any(|delay| (delay - delays[0]).abs() > 0.5), "{delays:?}");
+    }
 }

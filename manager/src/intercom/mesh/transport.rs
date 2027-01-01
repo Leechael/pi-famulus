@@ -113,6 +113,8 @@ pub(in crate::intercom) struct MeshLive {
     /// was last started for, while the root does not run under it yet.
     renewed_as: Option<String>,
     pub(in crate::intercom) reconnect_epoch: u64,
+    /// Counts the times this machine woke up (`Runtime::woke`).
+    pub(in crate::intercom) wake_epoch: u64,
     /// The addresses in the peer book or the configuration that are paused,
     /// and the fingerprints of the devices they belong to.
     pub(in crate::intercom) paused: HashSet<String>,
@@ -254,6 +256,7 @@ impl Default for MeshLive {
             renewed_as: None,
             root_device: None,
             reconnect_epoch: 0,
+            wake_epoch: 0,
             paused: HashSet::new(),
             redial: HashSet::new(),
             bound: None,
@@ -3554,6 +3557,7 @@ async fn drive_session(
         + Unpin,
 ) {
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
+    let mut wake_epoch = rt.state.lock().unwrap().mesh.wake_epoch;
     let mut stop = rt.stop.subscribe();
     let writer = SocketWriter {
         rt: &rt,
@@ -3811,6 +3815,13 @@ async fn drive_session(
             }
         }
         let now = rt.clock.now_ms();
+        let woke = rt.state.lock().unwrap().mesh.wake_epoch;
+        if woke != wake_epoch && drain_until.is_none() {
+            // Ask now whether the link still is; do not assume either way.
+            wake_epoch = woke;
+            pong_deadline = None;
+            ping_deadline = now;
+        }
         if drain_until.is_none() && stale_generation(&rt, peer_id, generation) {
             if !superseded() {
                 let _ = out_tx.try_send(Message::Close(None));
@@ -12575,6 +12586,57 @@ mod tests {
         link.clock.manual().unwrap().advance(60_000);
         link.waiting(super::PONG_WAIT_MS).await;
         // Still silent afterwards: now it counts.
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.closed().await;
+    }
+
+    /// The session of `unanswered_ping`, before its first ping is due.
+    async fn idle_link() -> (Shared, Pinged, tokio::sync::mpsc::Receiver<super::Message>) {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+        up(&rt);
+        let work = new_work(&rt);
+        let (peer, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let traffic = Arc::<super::Traffic>::default();
+        let (driver, outgoing) =
+            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), incoming);
+        armed(&clock, &[("intercom-mesh-ping", super::PING_INTERVAL_MS)]).await;
+        (rt, Pinged { clock, peer, traffic, driver, temp }, outgoing)
+    }
+
+    async fn pinged_at_once(outgoing: &mut tokio::sync::mpsc::Receiver<super::Message>) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(super::Message::Ping(payload)) = outgoing.recv().await {
+                    return payload.to_vec();
+                }
+            }
+        })
+        .await
+        .expect("no ping on wake")
+    }
+
+    #[tokio::test]
+    async fn waking_asks_a_healthy_link_and_keeps_it() {
+        let (rt, link, mut outgoing) = idle_link().await;
+        rt.woke();
+        let ping = pinged_at_once(&mut outgoing).await;
+        link.peer.send(Ok(super::Message::Pong(ping.into()))).await.unwrap();
+        armed(&link.clock, &[("intercom-mesh-ping", super::PING_INTERVAL_MS)]).await;
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn waking_finds_a_dead_link_within_the_pong_wait() {
+        let (rt, link, mut outgoing) = idle_link().await;
+        rt.woke();
+        pinged_at_once(&mut outgoing).await;
+        link.waiting(super::PONG_WAIT_MS).await;
         link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
         link.closed().await;
     }

@@ -855,8 +855,41 @@ impl Runtime {
     }
 
     pub fn mesh_reconnect_now(&self) {
+        self.reconnect(false)
+    }
+
+    /// This machine slept, or stalled as long: dial what is down now, and ask
+    /// over each link that looks up whether it still is.
+    pub(crate) fn woke(&self) {
+        self.reconnect(true)
+    }
+
+    /// A tick that comes far later than it was due, by the time of day, says
+    /// that the machine slept: monotonic timers stand still meanwhile.
+    async fn watch_for_wake(self: Arc<Self>) {
+        const TICK: Duration = Duration::from_secs(1);
+        const LATE_MS: u64 = 5_000;
+        let mut stop = self.stop.subscribe();
+        let mut closing = self.closing.subscribe();
+        while !*stop.borrow() && !*closing.borrow() {
+            let before = self.clock.now_ms();
+            tokio::select! {
+                _ = stop.changed() => {}
+                _ = closing.changed() => {}
+                _ = self.clock.sleep("intercom-wake", TICK) => {
+                    let took = self.clock.now_ms().saturating_sub(before);
+                    if took > TICK.as_millis() as u64 + LATE_MS {
+                        self.woke();
+                    }
+                }
+            }
+        }
+    }
+
+    fn reconnect(&self, woke: bool) {
         let (wake, peers_wake) = {
             let mut state = self.state.lock().unwrap();
+            state.mesh.wake_epoch = state.mesh.wake_epoch.wrapping_add(woke.into());
             state.mesh.reconnect_epoch = state.mesh.reconnect_epoch.wrapping_add(1);
             (state.mesh.wake.clone(), state.mesh.peers_wake.clone())
         };
@@ -1043,6 +1076,7 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
         }
     }
     if !runtime.cfg.local_only {
+        running.tasks.push(tokio::spawn(runtime.clone().watch_for_wake()));
         let rt = runtime.clone();
         running.tasks.push(tokio::spawn(async move {
             mesh::transport::supervise(rt).await;
@@ -2261,4 +2295,45 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_tick_that_comes_far_late_means_we_slept() {
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        let rt = super::engine::transport_runtime_on(Default::default(), clock.clone());
+        let watch = tokio::spawn(rt.clone().watch_for_wake());
+        let manual = clock.manual().unwrap();
+        let armed = || async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !manual.status().pending.iter().any(|timer| timer.label == "intercom-wake") {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("no wake tick")
+        };
+        let woken = || rt.state.lock().unwrap().mesh.wake_epoch;
+        for _ in 0..3 {
+            armed().await;
+            manual.advance(1_000);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        armed().await;
+        assert_eq!(woken(), 0, "a tick on time is no wake");
+        manual.advance(60_000);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while woken() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the sleep was not noticed");
+        assert_eq!(woken(), 1);
+        watch.abort();
+    }
 }
