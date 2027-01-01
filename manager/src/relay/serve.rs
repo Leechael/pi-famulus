@@ -63,6 +63,10 @@ const ABORT_REAP_TIME: Duration = Duration::from_millis(100);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
 const POLL_TIME: Duration = Duration::from_millis(250);
+/// Deliveries, and bytes of their frames, that one poll of a flow-controlled
+/// connection may write before it reads requests again.
+const DRAIN_ITEMS: u64 = 16;
+const DRAIN_BYTES: u64 = 1024 * 1024;
 /// How long changes to a directory are gathered before it is computed again
 /// for a watching connection.
 const DIRECTORY_SETTLE: Duration = Duration::from_millis(250);
@@ -3251,6 +3255,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     continue;
                 }
                 _ = tokio::time::sleep_until(poll_at) => {
+                    let first = (push_state.sent_deliveries, push_state.sent_bytes);
                     if !self.push_outbound(
                         &mut socket,
                         lease,
@@ -3260,6 +3265,26 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         &mut push_state,
                     ).await {
                         return;
+                    }
+                    // Only a client that bounds what it is sent gets more than
+                    // one: to another, a stuck session would fill up sooner.
+                    let mut sent = first.0;
+                    while push_state.flow.is_some()
+                        && push_state.sent_deliveries > sent
+                        && push_state.sent_deliveries - first.0 < DRAIN_ITEMS
+                        && push_state.sent_bytes - first.1 < DRAIN_BYTES
+                    {
+                        sent = push_state.sent_deliveries;
+                        if !self.push_delivery(
+                            &mut socket,
+                            lease,
+                            principal,
+                            slot,
+                            generation,
+                            &mut push_state,
+                        ).await {
+                            return;
+                        }
                     }
                     let push = match push_state.watch.as_mut() {
                         Some(watch) => self.directory_push(watch, lease, principal).await,

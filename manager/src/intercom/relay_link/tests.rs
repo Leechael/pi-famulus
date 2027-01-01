@@ -986,7 +986,7 @@ async fn a_stuck_session_holds_nothing_else_back(over: Over) {
             .send(SOURCE, &other_route, "past", "", "bypass")
             .await
             .unwrap();
-        let passed = tokio::time::timeout(BUDGET * 24, other.recv()).await;
+        let passed = tokio::time::timeout(BUDGET * 4, other.recv()).await;
         // A link that gave up over a full lane no longer serves commands.
         assert!(receiver.refresh().await.is_ok(), "the relay link ended");
         let passed = passed

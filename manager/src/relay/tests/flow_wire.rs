@@ -228,3 +228,52 @@ async fn more_paused_sessions_than_a_receive_may_name_are_refused() {
     .await
     .unwrap();
 }
+
+/// Messages delivered within `time`.
+async fn within(rx: &mut Client, time: Duration) -> usize {
+    let mut got = 0;
+    let _ = timeout(time, async {
+        loop {
+            if matches!(rx.next_push().await.unwrap(), Push::Deliver(_)) {
+                got += 1;
+            }
+        }
+    })
+    .await;
+    got
+}
+
+#[tokio::test]
+async fn a_manager_that_bounds_its_deliveries_gets_several_at_a_time() {
+    timeout(TEST_LIMIT, async {
+        let mut pair = Pair::start().await;
+        let mut rx = pair.receiver().await;
+        flow(&mut rx, &[STUCK], 100).await;
+        for index in 0..24 {
+            pair.send(STUCK, &format!("s{index}")).await;
+        }
+        flow(&mut rx, &[], 100).await;
+        // One per 250 ms poll would be four.
+        let got = within(&mut rx, Duration::from_millis(900)).await;
+        assert_eq!(got, 24);
+        pair.fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_manager_without_flow_control_gets_one_at_a_time_as_before() {
+    timeout(TEST_LIMIT, async {
+        let mut pair = Pair::start().await;
+        let mut rx = pair.receiver().await;
+        for index in 0..24 {
+            pair.send(STUCK, &format!("s{index}")).await;
+        }
+        let got = within(&mut rx, Duration::from_millis(900)).await;
+        assert!(got <= 5, "{got} deliveries in under four polls");
+        pair.fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
