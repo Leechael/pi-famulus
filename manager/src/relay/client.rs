@@ -2652,6 +2652,34 @@ mod receive_tests {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn flow_is_sent_again_when_only_the_paused_sessions_change() {
+        let fixture = crate::relay::tests::Fixture::start().await;
+        let mut client = Client::connect(
+            fixture.addr,
+            fixture.pin,
+            fixture.mesh.authority.root_spki(),
+            &fixture.mesh.device,
+            fixture.mesh.credential.as_bytes(),
+        )
+        .await
+        .unwrap();
+        let paused = |client: &mut Client| match client.flow_update() {
+            Some(Request::Flow { paused, .. }) => Some(paused),
+            _ => None,
+        };
+        assert_eq!(paused(&mut client), Some(vec![]));
+        assert_eq!(paused(&mut client), None);
+        // Nothing more has been read, and the window stays as wide.
+        let held: Vec<_> = (0..SESSION_WINDOW.items)
+            .map(|_| client.inflow.count("pi/stuck".into(), 1))
+            .collect();
+        assert_eq!(paused(&mut client), Some(vec!["pi/stuck".into()]));
+        drop(held);
+        assert_eq!(paused(&mut client), Some(vec![]));
+        fixture.stop().await;
+    }
     use crate::intercom::delivery::{
         DELIVERY_BYTES, DELIVERY_ITEMS, DELIVERY_PER_TARGET, DELIVERY_TARGETS, DELIVERY_WORKERS,
     };

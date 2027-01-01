@@ -59,7 +59,27 @@ struct Pair {
 
 impl Pair {
     async fn start() -> Self {
-        let mut fixture = Fixture::start().await;
+        Self::start_with(crate::relay::policy::InNetwork).await
+    }
+
+    async fn start_with(authorizer: impl crate::relay::policy::Authorizer) -> Self {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = crate::relay::policy::EnrolledTenants::default();
+        tenants
+            .enroll(&root, crate::intercom::mesh::identity::fingerprint(&root))
+            .unwrap();
+        let mut fixture = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root],
+            crate::relay::policy::RelayPolicy::new(
+                crate::relay::policy::MemberAuthenticator,
+                authorizer,
+                tenants,
+            ),
+        )
+        .await;
         let (sender, member) = super::delivery_wire::add_member(&mut fixture, "sender");
         let member = member.as_bytes().to_vec();
         let mut tx = Client::connect(
@@ -350,6 +370,93 @@ async fn a_reply_on_a_slow_link_does_not_wait_behind_a_long_backlog() {
         let waited = started.elapsed();
         println!("reply at 30 KiB/s waited {waited:?}");
         assert!(waited < Duration::from_secs(15), "{waited:?}");
+        pair.fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Deliveries of each poll: the messages that arrive without a pause between.
+async fn bursts(rx: &mut Client, time: Duration) -> Vec<Vec<String>> {
+    let mut bursts: Vec<Vec<String>> = Vec::new();
+    let mut last = None::<std::time::Instant>;
+    let _ = timeout(time, async {
+        loop {
+            if let Push::Deliver(delivery) = rx.next_push().await.unwrap() {
+                if last.is_none_or(|at| at.elapsed() > Duration::from_millis(120)) {
+                    bursts.push(Vec::new());
+                }
+                bursts.last_mut().unwrap().push(delivery.routing.message_id.clone());
+                last = Some(std::time::Instant::now());
+            }
+        }
+    })
+    .await;
+    bursts
+}
+
+#[tokio::test]
+async fn one_poll_writes_at_most_sixteen_deliveries_or_a_mebibyte() {
+    timeout(TEST_LIMIT, async {
+        let mut pair = Pair::start().await;
+        let mut rx = pair.receiver().await;
+        for (count, size, most) in [(40, 16, 16), (12, 200 * 1024, 4)] {
+            allow(&mut rx, 0, 0).await;
+            for index in 0..count {
+                pair.send_body(STUCK, &format!("{size}-{index:02}"), &vec![7; size])
+                    .await;
+            }
+            allow(&mut rx, 1000, 1 << 30).await;
+            let got = bursts(&mut rx, 3 * QUIET).await;
+            let sizes: Vec<_> = got.iter().map(Vec::len).collect();
+            assert_eq!(sizes.iter().sum::<usize>(), count, "{sizes:?}");
+            assert!(sizes.iter().all(|&burst| burst <= most), "{sizes:?}");
+            assert!(sizes.iter().any(|&burst| burst > 1), "{sizes:?}");
+        }
+        pair.fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Never shows `OTHER` to its device, so a scan has to page past it.
+struct DenyOther;
+
+impl crate::relay::policy::Authorizer for DenyOther {
+    fn allows(
+        &self,
+        _: &crate::relay::policy::Principal,
+        action: crate::relay::policy::Action<'_>,
+    ) -> Result<bool, crate::relay::policy::PolicyError> {
+        Ok(!matches!(
+            action,
+            crate::relay::policy::Action::Deliver {
+                target: Some(OTHER),
+                ..
+            }
+        ))
+    }
+}
+
+/// The scan may be far past a paused session's messages when it resumes.
+#[tokio::test]
+async fn a_resumed_session_starts_with_its_oldest_message() {
+    timeout(TEST_LIMIT, async {
+        let mut pair = Pair::start_with(DenyOther).await;
+        let mut rx = pair.receiver().await;
+        allow(&mut rx, 0, 0).await;
+        // The relay offers these in the order of their ids.
+        pair.send(STUCK, "a-first").await;
+        for index in 0..8 * 64 {
+            pair.send(OTHER, &format!("m-{index:04}")).await;
+        }
+        pair.send(STUCK, "z-second").await;
+        flow(&mut rx, &[STUCK], 100).await;
+        // A page of refused candidates each poll.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        flow(&mut rx, &[], 100).await;
+        let got: Vec<_> = bursts(&mut rx, Duration::from_secs(5)).await.concat();
+        assert_eq!(got, ["a-first", "z-second"]);
         pair.fixture.stop().await;
     })
     .await
