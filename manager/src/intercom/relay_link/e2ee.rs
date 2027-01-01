@@ -143,14 +143,30 @@ pub(super) fn seal(
     .map_err(|_| Invalid)
 }
 
+/// Why a delivery was not opened.
+#[derive(Debug)]
+pub(super) enum Refusal {
+    /// The message does not pass, and coming again would not help it.
+    Invalid,
+    /// This machine's storage failed: nothing was settled about the message.
+    Local,
+}
+
+impl From<Invalid> for Refusal {
+    fn from(_: Invalid) -> Self {
+        Self::Invalid
+    }
+}
+
 pub(super) async fn validate(
     rt: &Runtime,
     h: &super::Handle,
     keys: &Keys,
     d: &Deliver,
-) -> Result<(Verified, String, Value, bool), Invalid> {
+) -> Result<(Verified, String, Value, bool), Refusal> {
     let p = &h.config;
-    let now = local_now(rt)?;
+    // Reading the clock floor writes to the ledger.
+    let now = local_now(rt).map_err(|_| Refusal::Local)?;
     let member = manifest::member(&p.root, manifest::strict_base64(&d.member)?, now)?;
     let opaque = manifest::strict_base64(&d.opaque)?;
     let (r, bytes) = submission::open(&p.root, &member, &opaque, now)?;
@@ -186,17 +202,20 @@ pub(super) async fn validate(
         )
         .is_ok_and(|created| created.spki == member.spki)
     {
-        return Err(Invalid);
+        return Err(Refusal::Invalid);
     }
     let sender =
         VerifiedDevice::verify(&p.root, &member.evidence.signed_bytes, now).map_err(|_| Invalid)?;
     let local_id = prekey::device_id(p.device.spki());
     let authenticated = envelope::authenticate(bytes, local_id, &sender).map_err(|_| Invalid)?;
     if authenticated != inner_route(&r, sender.not_after_ms())? {
-        return Err(Invalid);
+        return Err(Refusal::Invalid);
     }
-    if !h.permits_peer(rt, &member.spki) {
-        return Err(Invalid);
+    if !h
+        .peer_permission(rt, &member.spki)
+        .map_err(|_| Refusal::Local)?
+    {
+        return Err(Refusal::Invalid);
     }
     let local_origin_collision = if let Some(origin_session) = r.reply_to.as_deref() {
         rt.state.lock().unwrap().sessions.contains_key(origin_session)
@@ -211,18 +230,22 @@ pub(super) async fn validate(
         // Clock, GC and HPKE share the trusted durable ingress floor. No
         // relay timestamp (even a signed one) is passed to observe/prune.
         let effective = ring.observe_and_prune(now);
-        keys.persist(&ring)?;
+        keys.persist(&ring).map_err(|_| Refusal::Local)?;
+        let mut fault = false;
         envelope::open_with_gate(bytes, local_id, &sender, &mut ring, effective, || {
-            matches!(
-                rt.with_ingress(|db| db.reserve_open(&key, lifetime, effective)),
-                Ok(Ok(true))
-            )
+            match rt.with_ingress(|db| db.reserve_open(&key, lifetime, effective)) {
+                Ok(Ok(reserved)) => reserved,
+                _ => {
+                    fault = true;
+                    false
+                }
+            }
         })
-        .map_err(|_| Invalid)?
+        .map_err(|_| if fault { Refusal::Local } else { Refusal::Invalid })?
     };
-    let (commitment, body) = opened.plaintext.split_first_chunk::<32>().ok_or(Invalid)?;
+    let (commitment, body) = opened.plaintext.split_first_chunk::<32>().ok_or(Refusal::Invalid)?;
     if *commitment != manifest::digest(body) {
-        return Err(Invalid);
+        return Err(Refusal::Invalid);
     }
     let body = std::str::from_utf8(body).map_err(|_| Invalid)?;
     let verified = Verified {

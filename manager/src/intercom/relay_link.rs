@@ -776,9 +776,11 @@ fn relay_lanes(
                 let validated = match &handle.crypto {
                     Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, &deliver).await,
                     #[cfg(test)]
-                    Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone()),
+                    Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone())
+                        .map_err(e2ee::Refusal::from),
                 };
-                match validated {
+                // Why the relay has to keep it and deliver it again, if it does.
+                let retry = match validated {
                     Ok((verified, label, frame, local_origin_collision)) => {
                         if local_origin_collision {
                             rt.settle_replay_rejection(
@@ -787,18 +789,26 @@ fn relay_lanes(
                                 "refused",
                             )
                             .await;
-                        } else if rt.inject_replay(verified, &label, &frame).await
-                            == replay::InjectionOutcome::RetryableNoWrite
-                        {
-                            log_relay_rejection(
-                                &deliver,
-                                "local injection did not write; reconnecting to release claim",
-                            );
-                            stopped.store(true, Ordering::SeqCst);
-                            let _ = failed.try_send(());
+                            None
+                        } else {
+                            (rt.inject_replay(verified, &label, &frame).await
+                                == replay::InjectionOutcome::RetryableNoWrite)
+                                .then_some("local injection did not write")
                         }
                     }
-                    Err(_) => log_relay_rejection(&deliver, "validation or replay gate"),
+                    Err(e2ee::Refusal::Local) => Some("local storage failed while opening"),
+                    Err(e2ee::Refusal::Invalid) => {
+                        log_relay_rejection(&deliver, "validation or replay gate");
+                        None
+                    }
+                };
+                if let Some(reason) = retry {
+                    log_relay_rejection(
+                        &deliver,
+                        &format!("{reason}; reconnecting to release claim"),
+                    );
+                    stopped.store(true, Ordering::SeqCst);
+                    let _ = failed.try_send(());
                 }
             })
         }),

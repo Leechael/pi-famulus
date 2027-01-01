@@ -963,7 +963,40 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         "settled retry remained replayable"
     );
 
-    // A direct/relay semantic conflict is terminal for this message only.
+    // What the checks refuse stays refused, and the link stays: a forged
+    // message and one already opened are followed by the next one.
+    let (lanes, mut failures) = relay_lanes(&rt, &handle);
+    let mut forged = make_delivery(&sender, "forged", &pinned);
+    forged.routing.to_session = "pi/elsewhere".into();
+    for delivery in [
+        forged,
+        make_delivery(&sender, "lane-no-write", &pinned),
+        make_delivery(&sender, "after-refused", &pinned),
+    ] {
+        assert!(lanes.push(TARGET, (delivery, Slot::default())).is_ok());
+    }
+    next(&mut rx).await.written.unwrap().send(Ok(())).unwrap();
+    assert!(failures.try_recv().is_err(), "a refusal ended the link");
+    assert!(rx.try_recv().is_err());
+    // A ledger that cannot be written refuses nothing.
+    let ledger = rusqlite::Connection::open(dir.join("device-ingress.sqlite3")).unwrap();
+    ledger
+        .execute_batch(
+            "UPDATE meta SET floor=0;
+             CREATE TRIGGER full BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT,'full'); END;",
+        )
+        .unwrap();
+    assert!(lanes
+        .push(TARGET, (make_delivery(&sender, "no-clock", &pinned), Slot::default()))
+        .is_ok());
+    let failed = tokio::time::timeout(LIMIT, failures.recv())
+        .await
+        .expect("the delivery was not left to be retried");
+    assert!(failed.is_some());
+    ledger.execute_batch("DROP TRIGGER full;").unwrap();
+    lanes.shutdown().await;
+
+
     // Its refused proof must not retire the healthy relay connection.
     let conflict_id = "terminal-digest-conflict";
     let conflict_key = Key {
@@ -1502,4 +1535,105 @@ async fn a_started_daemon_watches_for_a_wake() {
     running.shutdown().await;
     std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
     f.stop().await;
+}
+
+/// A storage fault while a delivery is opened leaves it at the relay. It comes
+/// again once the fault clears, ahead of what was sent after it, and once.
+#[tokio::test]
+async fn a_storage_fault_while_opening_leaves_the_delivery_to_be_retried() {
+    for fault in ["reserve", "persist"] {
+        let mut f = Fixture::start().await;
+        let pin = f.pin;
+        let (sender_cfg, _) = manager_config(&mut f, "fault-sender", pin);
+        let (recv_cfg, fingerprint) = manager_config(&mut f, "fault-receiver", pin);
+        let sender = intercom::start(sender_cfg.clone(), clock()).await.unwrap();
+        let mut tx = Plugin::connect(&sender, SOURCE).await;
+        let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
+        let mut rx = Plugin::connect(&recipient, TARGET).await;
+        let qualified = format!("{TARGET}@{fingerprint}");
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let rows = tx.request(json!({"op":"list"})).await;
+                if rows["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["id"] == TARGET && r["machine_id"] == fingerprint)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The connection the recipient has now, if it has one.
+        let generation = || {
+            let state = recipient.runtime.state.lock().unwrap();
+            state.incoming.replay.relay.as_ref().map(|h| h.generation)
+        };
+        let mesh = recv_cfg.state_dir.join("mesh");
+        let key_path = std::fs::read_dir(&mesh)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains("relay-prekeys-"))
+            .unwrap();
+        let aside = mesh.join("prekeys.aside");
+        let ledger = rusqlite::Connection::open(mesh.join("device-ingress.sqlite3")).unwrap();
+        if fault == "reserve" {
+            ledger
+                .execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON relay_open
+                     BEGIN SELECT RAISE(ABORT,'full'); END;",
+                )
+                .unwrap();
+        } else {
+            std::fs::rename(&key_path, &aside).unwrap();
+            std::fs::create_dir(&key_path).unwrap();
+        }
+        let send = |body: &str| json!({"op":"send","to":qualified,"body":body});
+        let sent = tx.request(send("first")).await;
+        assert_eq!(sent["ok"], true, "{fault}: {sent}");
+        // Reconnects back off while the fault stays: 1, 2, 4 and 8 seconds.
+        let held = Duration::from_secs(if fault == "reserve" { 8 } else { 1 });
+        let mut connections = std::collections::HashSet::new();
+        let started = std::time::Instant::now();
+        while started.elapsed() < held {
+            connections.extend(generation());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(connections.len() <= 5, "{fault}: {connections:?}");
+        eprintln!("{fault}: connections while the fault held: {}", connections.len());
+        if fault == "reserve" {
+            ledger.execute_batch("DROP TRIGGER full;").unwrap();
+        } else {
+            std::fs::remove_dir(&key_path).unwrap();
+            std::fs::rename(&aside, &key_path).unwrap();
+        }
+        let sent = tx.request(send("second")).await;
+        assert_eq!(sent["ok"], true, "{fault}: {sent}");
+        let mut bodies = Vec::new();
+        let all = tokio::time::timeout(Duration::from_secs(40), async {
+            while bodies.len() < 2 {
+                let v = rx.pushed.recv().await.unwrap();
+                if v["type"] == "deliver" {
+                    bodies.push(v["body"].as_str().unwrap().to_owned());
+                }
+            }
+        })
+        .await;
+        assert!(all.is_ok(), "{fault}: only {bodies:?} arrived");
+        assert_eq!(bodies, ["first", "second"], "{fault}");
+        assert!(tokio::time::timeout(
+            Duration::from_millis(300),
+            rx.until("a second delivery", |v| v["type"] == "deliver")
+        )
+        .await
+        .is_err());
+        recipient.shutdown().await;
+        sender.shutdown().await;
+        std::fs::remove_dir(recv_cfg.sock.parent().unwrap()).unwrap();
+        std::fs::remove_dir(sender_cfg.sock.parent().unwrap()).unwrap();
+        f.stop().await;
+    }
 }
