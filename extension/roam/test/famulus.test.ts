@@ -9,13 +9,16 @@ import {
   BACKGROUND_CONTEXT as context,
   type FolderPath,
   type Reference,
+  type EpochMs,
   until,
+  withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { type MachineId, ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import {
   builtInPlugin,
   owner,
+  ROOT_CONVERSATION,
   TEST_MODEL_PROVIDER,
   type TestHarness,
   type TestServer,
@@ -25,7 +28,10 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 import { CodingToolsKind } from "@earendil-works/pi-roam/v1/tools";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-roam/v1/worker";
-import { type FamulusToolsId, FamulusToolsKind } from "../contract.ts";
+import { Mentions } from "@earendil-works/pi-roam/v1/mentions";
+import { Expansion } from "@earendil-works/pi-roam/v1/worker/mentions";
+import { FamulusPeerMention, type FamulusToolsId, FamulusToolsKind } from "../contract.ts";
+import { FamulusPeers } from "../own.ts";
 
 const EXTENSION_DIR = fileURLToPath(new URL("../../", import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -60,7 +66,7 @@ async function setupHarness(
   const h = await testHarness(
     server,
     {
-      plugins: [stagedRepo, builtInPlugin("tools"), builtInPlugin("environments")],
+      plugins: [stagedRepo, builtInPlugin("tools"), builtInPlugin("environments"), builtInPlugin("mentions")],
       location: { machine: thisDevice, folder: workDir as FolderPath },
     },
     context,
@@ -365,6 +371,96 @@ it(
       assert.match(h1List.text, new RegExp(`pi/${h2.session}`));
       assert.equal(sendRes.isError, false, `SendMessage failed: ${sendRes.text}`);
       assert.match(sendRes.text, /Sent message to/i);
+
+      // 5. @mention web directory remote (FamulusPeers.list) returns h2 for workspace owner and excludes h1
+      const me = await owner(daemonServer, context);
+      const dirRes = await daemonServer.host.root(
+        async (ctx) => {
+          const peers = await ctx.get(FamulusPeers, { workspace: h1!.workspace });
+          return peers.list({ excludeSession: h1!.session }, ctx);
+        },
+        context,
+        { principal: me },
+      );
+      const h2Peer = dirRes.peers.find((p) => p.id === `pi/${h2!.session}`);
+      assert.ok(h2Peer, `expected pi/${h2.session} in FamulusPeers.list: ${JSON.stringify(dirRes.peers)}`);
+      assert.equal(
+        dirRes.peers.some((p) => p.id === `pi/${h1!.session}`),
+        false,
+        "excludeSession must omit self",
+      );
+
+      // 6. pi.mentions check + worker expansion for FamulusPeerMention chip
+      const availability = await h1.host.root(
+        async (ctx) =>
+          withTicks(
+            await ctx.get(Mentions, { session: h1!.session, conversation: ROOT_CONVERSATION }),
+            "send",
+          )!.check(
+            {
+              mentions: [
+                {
+                  type: FamulusPeerMention.name,
+                  subject: { id: h2Peer.id, name: h2Peer.name, harness: h2Peer.harness },
+                },
+              ],
+            },
+            ctx,
+          ),
+        context,
+        { principal: me },
+      );
+      assert.deepEqual(availability, ["readable"]);
+
+      const expanded = await h1.host.root(
+        async (ctx) => {
+          const exp = await ctx.get(Expansion, {});
+          return exp.expand(
+            {
+              conversation: ROOT_CONVERSATION,
+              text: `Ask @${h2Peer.address} to verify.`,
+              mentions: [
+                {
+                  at: 4,
+                  end: 4 + 1 + h2Peer.address.length,
+                  type: FamulusPeerMention.name,
+                  subject: { id: h2Peer.id, name: h2Peer.name, harness: h2Peer.harness },
+                  label: h2Peer.address,
+                },
+              ],
+              deadline: (Date.now() + 10_000) as EpochMs,
+            },
+            ctx,
+          );
+        },
+        context,
+        { principal: me },
+      );
+      assert.equal(expanded.mentions[0]?.mention.outcome, "expanded");
+      const expandedText = (expanded.mentions[0]?.content ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
+      assert.match(expandedText, new RegExp(h2Peer.id));
+      assert.match(expandedText, /SendMessage/);
+
+      // 7. Headless typed @mention resolution in GenerationTask.beforeRequest
+      let seenModelText = "";
+      h1.respond([
+        (reqCtx) => {
+          const lastUser = [...reqCtx.messages].reverse().find((m) => m.role === "user");
+          seenModelText =
+            typeof lastUser?.content === "string"
+              ? lastUser.content
+              : Array.isArray(lastUser?.content)
+                ? lastUser.content.map((c) => (c.type === "text" ? c.text : "")).join("\n")
+                : "";
+          return fauxAssistantMessage([fauxText("Saw resolved mention.")]);
+        },
+      ]);
+      assert.equal(
+        (await h1.ask(`Please coordinate with @${h2Peer.address} on this.`, context)).status,
+        "done",
+      );
+      assert.match(seenModelText, /\[pi-famulus session mentions\]/);
+      assert.match(seenModelText, new RegExp(h2Peer.id));
     } finally {
       await h1?.close(context).catch(() => {});
       await h2?.close(context).catch(() => {});
