@@ -63,6 +63,10 @@ const ABORT_REAP_TIME: Duration = Duration::from_millis(100);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
 const POLL_TIME: Duration = Duration::from_millis(250);
+/// Deliveries, and bytes of their frames, that one poll of a flow-controlled
+/// connection may write before it reads requests again.
+const DRAIN_ITEMS: u64 = 16;
+const DRAIN_BYTES: u64 = 1024 * 1024;
 /// How long changes to a directory are gathered before it is computed again
 /// for a watching connection.
 const DIRECTORY_SETTLE: Duration = Duration::from_millis(250);
@@ -248,6 +252,40 @@ struct ConnectionPushState {
     retired: watch::Receiver<bool>,
     delivery: DeliveryPolicyScan,
     receipt: ReceiptPolicyScan,
+    /// Absent until the client sends one: then it is sent whatever there is.
+    flow: Option<Flow>,
+    /// Deliveries, and bytes of their frames, written on this connection.
+    sent_deliveries: u64,
+    sent_bytes: u64,
+}
+
+/// The last `flow` request of a connection.
+struct Flow {
+    paused: Vec<String>,
+    deliveries: u64,
+    bytes: u64,
+}
+
+impl ConnectionPushState {
+    fn set_flow(&mut self, paused: Vec<String>, deliveries: u64, bytes: u64) -> Outcome {
+        if paused.len() > super::http_api::MAX_PAUSED {
+            return Outcome::Error {
+                code: "invalid_argument".into(),
+                message: "too many paused sessions".into(),
+            };
+        }
+        // A resumed session may have messages behind the scan position, which
+        // must go before its later ones.
+        if self.flow.as_ref().is_none_or(|flow| flow.paused != paused) {
+            self.delivery.reset();
+        }
+        self.flow = Some(Flow {
+            paused,
+            deliveries,
+            bytes,
+        });
+        Outcome::FlowAck {}
+    }
 }
 
 struct ActorSlot {
@@ -3196,6 +3234,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             delivery: DeliveryPolicyScan::new(),
             receipt: ReceiptPolicyScan::new(),
             watch: None,
+            flow: None,
+            sent_deliveries: 0,
+            sent_bytes: 0,
         };
         let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
@@ -3214,6 +3255,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     continue;
                 }
                 _ = tokio::time::sleep_until(poll_at) => {
+                    let first = (push_state.sent_deliveries, push_state.sent_bytes);
                     if !self.push_outbound(
                         &mut socket,
                         lease,
@@ -3223,6 +3265,26 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         &mut push_state,
                     ).await {
                         return;
+                    }
+                    // Only a client that bounds what it is sent gets more than
+                    // one: to another, a stuck session would fill up sooner.
+                    let mut sent = first.0;
+                    while push_state.flow.is_some()
+                        && push_state.sent_deliveries > sent
+                        && push_state.sent_deliveries - first.0 < DRAIN_ITEMS
+                        && push_state.sent_bytes - first.1 < DRAIN_BYTES
+                    {
+                        sent = push_state.sent_deliveries;
+                        if !self.push_delivery(
+                            &mut socket,
+                            lease,
+                            principal,
+                            slot,
+                            generation,
+                            &mut push_state,
+                        ).await {
+                            return;
+                        }
                     }
                     let push = match push_state.watch.as_mut() {
                         Some(watch) => self.directory_push(watch, lease, principal).await,
@@ -3316,19 +3378,31 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     // Timeout/cancellation may race a commit. Close instead of
                     // reporting a rejection we cannot prove.
                     let mut initial_receipt = None;
-                    let Ok(Some(outcome)) = tokio::time::timeout(
-                        RPC_TIME,
-                        self.dispatch(
-                            request,
-                            lease,
-                            principal,
-                            &mut initial_receipt,
-                            &mut push_state.watch,
-                        ),
-                    )
-                    .await
-                    else {
-                        return;
+                    let outcome = match request {
+                        // The state of this connection, not of the Store.
+                        Request::Flow {
+                            paused,
+                            deliveries,
+                            bytes,
+                            ..
+                        } => push_state.set_flow(paused, deliveries, bytes),
+                        request => {
+                            let Ok(Some(outcome)) = tokio::time::timeout(
+                                RPC_TIME,
+                                self.dispatch(
+                                    request,
+                                    lease,
+                                    principal,
+                                    &mut initial_receipt,
+                                    &mut push_state.watch,
+                                ),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            outcome
+                        }
                     };
                     let Some(reply) = wire::frame(&Reply {
                         id: &id,
@@ -3408,13 +3482,18 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if !self.generation_current(slot, generation).await {
             return false;
         }
-        if Instant::now() < state.delivery.resume_at {
+        if Instant::now() < state.delivery.resume_at
+            || state.flow.as_ref().is_some_and(|flow| {
+                state.sent_deliveries >= flow.deliveries || state.sent_bytes >= flow.bytes
+            })
+        {
             return true;
         }
+        let paused = state.flow.as_ref().map_or(&[][..], |flow| &flow.paused);
         let candidates = match tokio::time::timeout(
             RPC_TIME,
             self.store
-                .delivery_candidates(lease, state.delivery.after.clone(), &[]),
+                .delivery_candidates(lease, state.delivery.after.clone(), paused),
         )
         .await
         {
@@ -3488,6 +3567,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return false;
         };
         drop(push);
+        let frame_bytes = frame.len() as u64;
         if !self.generation_current(slot, generation).await
             || self.now()
                 >= attempt
@@ -3502,6 +3582,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             // that already won does its own cleanup at connect.
             return false;
         }
+        state.sent_deliveries += 1;
+        state.sent_bytes += frame_bytes;
         self.confirm(lease, attempt.token).await
     }
 
@@ -3675,6 +3757,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 }
                 Some(Outcome::AuthorityAck {})
             }
+            Request::Flow { .. } => Some(Outcome::Error {
+                code: "invalid_argument".into(),
+                message: "flow control is for WebSocket connections".into(),
+            }),
             Request::RenewMember { .. } => {
                 let pres = &lease.credential().signed_bytes;
                 let Ok(verified_cur) = manifest::member(root, pres.clone(), now) else {

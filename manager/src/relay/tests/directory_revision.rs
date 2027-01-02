@@ -327,6 +327,9 @@ async fn every_transport_advertises_and_answers_unchanged() {
         timeout(TEST_LIMIT, async {
             let (relay, mut client) = Relay::start(path, false).await;
             assert!(client.features().directory_revision, "{path:?}");
+            assert!(client.features().session_pause, "{path:?}");
+            let over_socket = !matches!(path, Path::Ohttp);
+            assert_eq!(client.flow_update().is_some(), over_socket, "{path:?}");
             let (_, held) = changed(&mut client, "", "nothing held").await;
             unchanged(&mut client, &held).await;
             // A manager from before the revision names none and gets the reply
@@ -388,6 +391,7 @@ async fn an_older_relay_is_asked_as_before() {
         timeout(TEST_LIMIT, async {
             let (relay, mut client) = Relay::start(path, true).await;
             assert_eq!(client.features(), Features::default(), "{path:?}");
+            assert!(client.flow_update().is_none(), "{path:?}");
             assert!(matches!(
                 list(&mut client, None).await,
                 Outcome::List { revision: None, .. }

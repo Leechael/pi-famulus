@@ -325,6 +325,7 @@ async fn a_read_sent_while_delivered_waits_for_its_retry_is_what_relay_and_sende
             credential,
             fixture_key: FIXTURE_KEY,
             ohttp: None,
+            proxy: false,
         })
     };
     let recipient = peer(b.device, bm.as_bytes().to_vec());

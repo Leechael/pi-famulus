@@ -126,6 +126,8 @@ pub(crate) struct Peer {
     pub(crate) fixture_key: [u8; 32],
     /// OHTTP relay URL and streaming mode instead of the pinned WebSocket.
     pub(crate) ohttp: Option<(String, &'static str)>,
+    /// The WebSocket behind a proxy instead of the pinned one.
+    pub(crate) proxy: bool,
 }
 
 struct LinkConfig {
@@ -282,6 +284,16 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
     let admission = Admitting(rt);
     let p = &handle.config;
     let mut client = match &peer.ohttp {
+        None if peer.proxy => Client::dial_proxy_plain(
+            peer.addr,
+            peer.pin,
+            &p.root,
+            &p.device,
+            &p.credential,
+            &peer.addr.to_string(),
+        )
+        .await
+        .map_err(|_| Invalid)?,
         None => Client::connect(peer.addr, peer.pin, &p.root, &p.device, &p.credential).await?,
         Some((hop, streaming)) => {
             let url = format!("http://{}/relay/v2", peer.addr);
@@ -300,6 +312,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
             .map_err(|_| Invalid)?
         }
     };
+    flow(&mut client).await?;
     publish(rt, &handle, &mut client).await?;
     list(rt, &handle, &mut client).await?;
     if !handle.active_config(rt) {
@@ -407,6 +420,17 @@ async fn timed(
                 expires = later;
             }
         }
+    }
+}
+
+/// Tells the relay what this connection can take, when that has changed.
+async fn flow(client: &mut Client) -> Result<(), Invalid> {
+    let Some(request) = client.flow_update() else {
+        return Ok(());
+    };
+    match call(client, request).await? {
+        Outcome::FlowAck {} => Ok(()),
+        _ => Err(Invalid),
     }
 }
 
@@ -552,6 +576,7 @@ async fn drive(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (deliveries, mut delivery_failed) = relay_lanes(&rt, &handle);
+    let settled = client.settled();
     let mut posts = tokio::task::JoinSet::<(_, endpoint::Finish)>::new();
     let mut endpoint_poll = tokio::time::interval(Duration::from_millis(250));
     endpoint_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -636,6 +661,7 @@ async fn drive(
                     None => {}
                 },
                 failed = delivery_failed.recv() => relay_delivery_failed(failed)?,
+                _ = settled.notified() => {}
                 done = posts.join_next(), if !posts.is_empty() => {
                     let (claim, finish) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
                     let (receipt, unknown) = finish.parts();
@@ -744,6 +770,7 @@ async fn drive(
                 }
             }
             follow_directory(&rt, &handle, &mut client).await?;
+            flow(&mut client).await?;
             if let Some(rtt) = client.take_rtt_ms() {
                 rt.state.lock().unwrap().incoming.replay.relay_status.rtt_ms = Some(rtt);
             }

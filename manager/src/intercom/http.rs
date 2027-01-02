@@ -1706,6 +1706,7 @@ mod tests {
                 credential,
                 fixture_key: [41; 32],
                 ohttp: None,
+                proxy: false,
             })
         };
         let advertised = relay_link::attach(
