@@ -13,6 +13,7 @@ use super::{
     wire::{self, Outcome, Push, Request, VERSION},
 };
 use crate::intercom::delivery;
+use crate::wire::relay::Inbound;
 #[cfg(test)]
 use crate::intercom::mesh::handshake::{
     client_plain_websocket_upgrade, client_plain_websocket_upgrade_featured,
@@ -20,7 +21,7 @@ use crate::intercom::mesh::handshake::{
 use crate::intercom::mesh::{
     handshake::{
         base64_decode, base64_encode, dial_https_relay_with_kx, dial_pinned_relay_with_kx,
-        HandshakeError, MeshStream,
+        offers_wire2, HandshakeError, MeshStream, RelaySocket,
     },
     identity::{self, DeviceIdentity},
 };
@@ -203,6 +204,9 @@ pub(crate) struct Client {
     last_rtt_ms: Option<u64>,
     /// Bytes read from the socket so far; stays 0 over OHTTP.
     inbound: Arc<AtomicU64>,
+    /// The link speaks the v2 wire protocol.
+    wire2: bool,
+    reader: crate::wire::Reader,
 }
 
 #[cfg(test)]
@@ -301,6 +305,12 @@ impl Client {
         Self::dial_with_authority(url, pin, root, device, credential, false).await
     }
 
+    /// The bytes held of a frame whose chunks are still arriving.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.reader.held()
+    }
+
     pub(crate) fn inbound(&self) -> Arc<AtomicU64> {
         self.inbound.clone()
     }
@@ -345,8 +355,13 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx, inbound, features) =
-                dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
+            let RelaySocket {
+                stream: mut ws,
+                tls_kx,
+                inbound,
+                features,
+                wire2,
+            } = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline, offers_wire2())
                     .await
                     .map_err(|err| {
                         if matches!(err, HandshakeError::UnexpectedPeer) {
@@ -390,7 +405,7 @@ impl Client {
             {
                 return Err(DialError::Admission);
             }
-            Ok(Self {
+            Self {
                 transport: Transport::DirectRpkWs { socket: ws },
                 features: wire::Features::parse(features.as_deref()),
                 heard: Instant::now(),
@@ -405,7 +420,11 @@ impl Client {
                 inflight_ping: None,
                 last_rtt_ms: None,
                 inbound,
-            })
+                wire2,
+                reader: Default::default(),
+            }
+            .ready()
+            .await
         })
         .await
         .map_err(|_| DialError::Transport)?
@@ -439,8 +458,13 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx, inbound, features) =
-                dial_https_relay_with_kx(tcp, authority_host, host_header, deadline)
+            let RelaySocket {
+                stream: mut ws,
+                tls_kx,
+                inbound,
+                features,
+                wire2,
+            } = dial_https_relay_with_kx(tcp, authority_host, host_header, deadline)
                     .await
                     .map_err(|_| DialError::Transport)?;
             app_authenticated(
@@ -454,7 +478,7 @@ impl Client {
                 None,
             )
             .await?;
-            Ok(Self {
+            Self {
                 transport: Transport::ProxyHttpsWs { socket: ws },
                 features: wire::Features::parse(features.as_deref()),
                 heard: Instant::now(),
@@ -469,7 +493,11 @@ impl Client {
                 inflight_ping: None,
                 last_rtt_ms: None,
                 inbound,
-            })
+                wire2,
+                reader: Default::default(),
+            }
+            .ready()
+            .await
         })
         .await
         .map_err(|_| DialError::Transport)?
@@ -488,7 +516,12 @@ impl Client {
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|_| DialError::Transport)?;
-        let (mut ws, features) = client_plain_websocket_upgrade_featured(tcp, authority_host, deadline)
+        let RelaySocket {
+            stream: mut ws,
+            features,
+            wire2,
+            ..
+        } = client_plain_websocket_upgrade_featured(tcp, authority_host, deadline)
             .await
             .map_err(|_| DialError::Transport)?;
         app_authenticated(
@@ -502,7 +535,7 @@ impl Client {
             None,
         )
         .await?;
-        Ok(Self {
+        Self {
             transport: Transport::ProxyHttpsWs { socket: ws },
             features: wire::Features::parse(features.as_deref()),
             heard: Instant::now(),
@@ -517,7 +550,11 @@ impl Client {
             inflight_ping: None,
             last_rtt_ms: None,
             inbound: Arc::default(),
-        })
+            wire2,
+            reader: Default::default(),
+        }
+        .ready()
+        .await
     }
 
     #[cfg(test)]
@@ -610,7 +647,7 @@ impl Client {
                 .await
                 .map_err(|_| OnboardingError::Transport)?;
             let mut ws = if https {
-                let (mut ws, ..) = dial_https_relay_with_kx(tcp, host, authority_host, deadline)
+                let RelaySocket { stream: mut ws, .. } = dial_https_relay_with_kx(tcp, host, authority_host, deadline)
                     .await
                     .map_err(|_| OnboardingError::Transport)?;
                 app_auth_hello(
@@ -630,7 +667,8 @@ impl Client {
                 })?;
                 ws
             } else {
-                let (ws, ..) = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
+                // The restricted flow stays JSON whatever the upgrade agreed.
+                let RelaySocket { stream: ws, .. } = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline, false)
                     .await
                     .map_err(|err| {
                         if matches!(err, HandshakeError::UnexpectedPeer) {
@@ -820,6 +858,8 @@ impl Client {
             inflow: Inflow::default(),
             received: (0, 0),
             flow: None,
+            wire2: false,
+            reader: Default::default(),
             transport: Transport::Ohttp(Box::new(OhttpClient {
                 ctx,
                 events_rx,
@@ -979,6 +1019,38 @@ impl Client {
             .map_err(|_| Invalid)
     }
 
+    /// A v2 link starts with each end's settings.
+    async fn ready(mut self) -> Result<Self, DialError> {
+        if self.wire2 {
+            let settings = Message::Binary(crate::wire::settings().into());
+            let socket = self.transport.socket_mut().ok_or(DialError::Transport)?;
+            socket
+                .send(settings)
+                .await
+                .map_err(|_| DialError::Transport)?;
+        }
+        Ok(self)
+    }
+
+    /// A request as the socket takes it: one text message, or the binary
+    /// messages of a v2 link.
+    fn messages(&self, request: &Request) -> Result<Vec<Message>, Invalid> {
+        if !self.wire2 {
+            return Ok(vec![wire::frame(request).ok_or(Invalid)?]);
+        }
+        let frame = crate::wire::relay::request(request).ok_or(Invalid)?;
+        let encoded = crate::wire::encode(&frame).ok_or(Invalid)?;
+        Ok(crate::wire::split(encoded)
+            .into_iter()
+            .map(|piece| Message::Binary(piece.into()))
+            .collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn speaks_wire2(&self) -> bool {
+        self.wire2
+    }
+
     pub(crate) fn is_ohttp(&self) -> bool {
         matches!(self.transport, Transport::Ohttp(_))
     }
@@ -1062,10 +1134,12 @@ impl Client {
         }
     }
 
-    async fn read_frame_text(
+    /// The next reply or push, with the bytes it counts for. None for a pong
+    /// the caller asked to be told of.
+    async fn read_inbound(
         &mut self,
         return_on_pong: bool,
-    ) -> Result<Option<tokio_tungstenite::tungstenite::Utf8Bytes>, Invalid> {
+    ) -> Result<Option<(Inbound, usize)>, Invalid> {
         loop {
             let next = {
                 let socket = self.transport.socket_mut().ok_or(Invalid)?;
@@ -1075,7 +1149,34 @@ impl Client {
                 self.heard = Instant::now();
             }
             match next {
-                Some(Ok(Message::Text(text))) => return Ok(Some(text)),
+                Some(Ok(Message::Text(text))) if !self.wire2 => {
+                    #[derive(Deserialize)]
+                    struct Reply {
+                        id: String,
+                        rpc_reply: bool,
+                        #[serde(flatten)]
+                        outcome: Outcome,
+                    }
+                    let inbound = match serde_json::from_str::<Reply>(&text) {
+                        Ok(reply) if reply.rpc_reply => Inbound::Reply {
+                            id: reply.id,
+                            outcome: reply.outcome,
+                        },
+                        Ok(_) => return Err(Invalid),
+                        Err(_) => Inbound::Push(serde_json::from_str(&text).map_err(|_| Invalid)?),
+                    };
+                    return Ok(Some((inbound, text.len())));
+                }
+                Some(Ok(Message::Binary(bytes))) if self.wire2 => {
+                    // A chunk that does not complete a frame leaves nothing.
+                    match self.reader.read(&bytes).map_err(|_| Invalid)? {
+                        Some((frame, bytes)) if !frame.is_settings() => {
+                            let inbound = Inbound::try_from(frame).map_err(|_| Invalid)?;
+                            return Ok(Some((inbound, bytes)));
+                        }
+                        _ => {}
+                    }
+                }
                 Some(Ok(Message::Ping(_))) => {
                     let socket = self.transport.socket_mut().ok_or(Invalid)?;
                     socket.flush().await.map_err(|_| Invalid)?
@@ -1106,11 +1207,11 @@ impl Client {
                 None => Err(Invalid),
             };
         }
-        let Some(raw) = self.read_frame_text(true).await? else {
-            return Ok(None);
-        };
-        let push = serde_json::from_str(&raw).map_err(|_| Invalid)?;
-        Ok(Some(self.hand_out(push, raw.len())))
+        match self.read_inbound(true).await? {
+            None => Ok(None),
+            Some((Inbound::Push(push), bytes)) => Ok(Some(self.hand_out(push, bytes))),
+            Some((Inbound::Reply { .. }, _)) => Err(Invalid),
+        }
     }
 
     fn hand_out(&mut self, push: Push, bytes: usize) -> (Push, Slot) {
@@ -1202,40 +1303,33 @@ impl Client {
             }
             return Ok(outcome);
         }
-        #[derive(Deserialize)]
-        struct Reply {
-            id: String,
-            rpc_reply: bool,
-            #[serde(flatten)]
-            outcome: Outcome,
-        }
-        let frame = wire::frame(&request).ok_or(Invalid)?;
+        let messages = self.messages(&request)?;
         self.in_flight = true;
-        self.transport
-            .socket_mut()
-            .ok_or(Invalid)?
-            .send(frame)
-            .await
-            .map_err(|_| Invalid)?;
-        let reply: Reply = loop {
-            let raw = self.read_frame_text(false).await?.ok_or(Invalid)?;
-            if let Ok(reply) = serde_json::from_str::<Reply>(&raw) {
-                break reply;
+        for message in messages {
+            self.transport
+                .socket_mut()
+                .ok_or(Invalid)?
+                .send(message)
+                .await
+                .map_err(|_| Invalid)?;
+        }
+        let (id, outcome) = loop {
+            match self.read_inbound(false).await?.ok_or(Invalid)? {
+                (Inbound::Reply { id, outcome }, _) => break (id, outcome),
+                (Inbound::Push(push), bytes) => {
+                    if self.push_bytes.saturating_add(bytes) > PUSH_QUEUE_BYTES {
+                        return Err(Invalid);
+                    }
+                    self.pushes.push_back((push, bytes));
+                    self.push_bytes += bytes;
+                }
             }
-            let bytes = raw.len();
-            if self.push_bytes.saturating_add(bytes) > PUSH_QUEUE_BYTES {
-                return Err(Invalid);
-            }
-            let push = serde_json::from_str(&raw).map_err(|_| Invalid)?;
-            self.pushes.push_back((push, bytes));
-            self.push_bytes += bytes;
         };
-        if !reply.rpc_reply || reply.id != request.id() || !validate_outcome(&request, &reply.outcome)
-        {
+        if id != request.id() || !validate_outcome(&request, &outcome) {
             return Err(Invalid);
         }
         self.in_flight = false;
-        Ok(reply.outcome)
+        Ok(outcome)
     }
 
     #[cfg(test)]

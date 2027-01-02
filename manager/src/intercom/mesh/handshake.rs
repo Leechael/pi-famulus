@@ -1260,7 +1260,7 @@ async fn client_websocket_upgrade_on(
     }
     let features = relay_features(response.headers());
     let wire2 = offer_wire2 && speaks_wire2(response.headers());
-    if wire2 {
+    if wire2 && path != RELAY_PATH {
         limit_unsent(socket);
     }
     let upgraded = hyper::upgrade::on(response)
@@ -1374,7 +1374,7 @@ async fn server_websocket_upgrade_on(
             .map_err(|_| upgrade_transport_error(&tls_failed))
     })?;
     let wire2 = wire2.load(Ordering::Relaxed);
-    if wire2 {
+    if wire2 && path != RELAY_PATH {
         limit_unsent(socket);
     }
     Ok(PreWebSocket {
@@ -1426,10 +1426,50 @@ impl RelayTls {
     ) -> Result<PreWebSocket, HandshakeError> {
         timeout_at(
             deadline,
-            server_websocket_upgrade_on(self.0.stream, RELAY_PATH, features, false),
+            // A relay that advertises nothing stands for an old one.
+            server_websocket_upgrade_on(self.0.stream, RELAY_PATH, features, features.is_some()),
         )
         .await
         .map_err(|_| HandshakeError::Timeout)?
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Set around a dial that is to act as a client from before v2.
+    pub(crate) static JSON_ONLY: ();
+}
+
+/// Whether a relay client offers the v2 wire protocol.
+pub(crate) fn offers_wire2() -> bool {
+    #[cfg(test)]
+    let json_only = JSON_ONLY.try_with(|_| ()).is_ok();
+    #[cfg(not(test))]
+    let json_only = false;
+    !json_only
+}
+
+/// An upgraded connection to a relay, before admission.
+pub(crate) struct RelaySocket {
+    pub(crate) stream: MeshStream,
+    pub(crate) tls_kx: String,
+    /// See `TrackedTls::inbound`.
+    pub(crate) inbound: Arc<AtomicU64>,
+    /// What the relay advertised on the upgrade.
+    pub(crate) features: Option<String>,
+    /// The link speaks the v2 wire protocol once it is ready.
+    pub(crate) wire2: bool,
+}
+
+impl RelaySocket {
+    async fn new(socket: PreWebSocket, tls_kx: String, features: Option<String>) -> Self {
+        Self {
+            inbound: socket.inbound.clone(),
+            wire2: socket.wire2,
+            stream: socket.into_established().await,
+            tls_kx,
+            features,
+        }
     }
 }
 
@@ -1451,9 +1491,9 @@ pub(crate) async fn dial_pinned_relay(
     authority: &str,
     deadline: Instant,
 ) -> Result<MeshStream, HandshakeError> {
-    dial_pinned_relay_with_kx(tcp, device, pin, authority, deadline)
+    dial_pinned_relay_with_kx(tcp, device, pin, authority, deadline, false)
         .await
-        .map(|(stream, ..)| stream)
+        .map(|socket| socket.stream)
 }
 
 pub(crate) async fn dial_pinned_relay_with_kx(
@@ -1462,7 +1502,8 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     pin: [u8; 32],
     authority: &str,
     deadline: Instant,
-) -> Result<(MeshStream, String, Arc<AtomicU64>, Option<String>), HandshakeError> {
+    offer_wire2: bool,
+) -> Result<RelaySocket, HandshakeError> {
     let config = rpk_client_config(device_key(device)?, Some(pin))?;
     let tls = dial_tls_with_config(tcp, config, deadline).await?;
     if tls.handshake_kind != HandshakeKind::Full || tls.tickets_received != 0 {
@@ -1472,15 +1513,14 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     let tickets = Arc::new(AtomicU32::new(0));
     let (socket, features) = timeout_at(
         deadline,
-        client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, authority, false),
+        client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, authority, offer_wire2),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
     if tickets.load(Ordering::Relaxed) != 0 {
         return Err(HandshakeError::Tls);
     }
-    let inbound = socket.inbound.clone();
-    Ok((socket.into_established().await, tls_kx, inbound, features))
+    Ok(RelaySocket::new(socket, tls_kx, features).await)
 }
 
 fn native_root_store() -> Result<&'static RootCertStore, HandshakeError> {
@@ -1503,7 +1543,7 @@ pub(crate) async fn dial_https_relay_with_kx(
     server_name: &str,
     authority: &str,
     deadline: Instant,
-) -> Result<(MeshStream, String, Arc<AtomicU64>, Option<String>), HandshakeError> {
+) -> Result<RelaySocket, HandshakeError> {
     let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
     let roots = native_root_store()?.clone();
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -1525,12 +1565,11 @@ pub(crate) async fn dial_https_relay_with_kx(
     let tickets = Arc::new(AtomicU32::new(0));
     let (socket, features) = timeout_at(
         deadline,
-        client_websocket_upgrade_on(TlsStream::Client(stream), tickets, RELAY_PATH, authority, false),
+        client_websocket_upgrade_on(TlsStream::Client(stream), tickets, RELAY_PATH, authority, offers_wire2()),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
-    let inbound = socket.inbound.clone();
-    Ok((socket.into_established().await, tls_kx, inbound, features))
+    Ok(RelaySocket::new(socket, tls_kx, features).await)
 }
 
 #[cfg(test)]
@@ -1539,9 +1578,13 @@ pub(crate) async fn client_plain_websocket_upgrade(
     authority: &str,
     deadline: Instant,
 ) -> Result<MeshStream, HandshakeError> {
-    client_plain_websocket_upgrade_featured(tcp, authority, deadline)
-        .await
-        .map(|(stream, _)| stream)
+    let (socket, _) = timeout_at(
+        deadline,
+        client_websocket_upgrade_plain(tcp, RELAY_PATH, authority, false),
+    )
+    .await
+    .map_err(|_| HandshakeError::Timeout)??;
+    Ok(socket.into_established().await)
 }
 
 #[cfg(test)]
@@ -1549,14 +1592,14 @@ pub(crate) async fn client_plain_websocket_upgrade_featured(
     tcp: TcpStream,
     authority: &str,
     deadline: Instant,
-) -> Result<(MeshStream, Option<String>), HandshakeError> {
+) -> Result<RelaySocket, HandshakeError> {
     let (socket, features) = timeout_at(
         deadline,
-        client_websocket_upgrade_plain(tcp, RELAY_PATH, authority),
+        client_websocket_upgrade_plain(tcp, RELAY_PATH, authority, offers_wire2()),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
-    Ok((socket.into_established().await, features))
+    Ok(RelaySocket::new(socket, String::new(), features).await)
 }
 
 #[cfg(test)]
@@ -1564,9 +1607,9 @@ async fn client_websocket_upgrade_plain(
     tcp: TcpStream,
     path: &'static str,
     host: &str,
+    offer_wire2: bool,
 ) -> Result<(PreWebSocket, Option<String>), HandshakeError> {
     let io = TokioIo::new(tcp);
-    let offer_wire2 = false;
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(HELLO_MAX_BYTES)
         .handshake::<_, Empty<Bytes>>(io)
@@ -1576,7 +1619,7 @@ async fn client_websocket_upgrade_plain(
         let _ = connection.with_upgrades().await;
     }));
     let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(Method::GET)
         .uri(path)
         .version(Version::HTTP_11)
@@ -1584,7 +1627,11 @@ async fn client_websocket_upgrade_plain(
         .header(CONNECTION, "Upgrade")
         .header(UPGRADE, "websocket")
         .header(SEC_WEBSOCKET_VERSION, "13")
-        .header(SEC_WEBSOCKET_KEY, &key)
+        .header(SEC_WEBSOCKET_KEY, &key);
+    if offer_wire2 {
+        request = request.header(crate::wire::HEADER, crate::wire::VERSION);
+    }
+    let request = request
         .body(Empty::new())
         .map_err(|_| HandshakeError::Protocol)?;
     let response = sender
@@ -5068,16 +5115,17 @@ mod tests {
         };
         let client_side = async {
             let tcp = timed_connect(address).await;
-            let (_ws, kx, ..) = dial_pinned_relay_with_kx(
+            let socket = dial_pinned_relay_with_kx(
                 tcp,
                 &pair.member.device,
                 relay_pin,
                 "relay.invalid",
                 deadline,
+                false,
             )
             .await
             .unwrap();
-            kx
+            socket.tls_kx
         };
         let (server_kx, client_kx) =
             bounded(async { tokio::join!(server_side, client_side) }).await;

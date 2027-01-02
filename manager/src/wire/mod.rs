@@ -6,7 +6,6 @@
 #[rustfmt::skip]
 pub(crate) mod pb;
 pub(crate) mod direct;
-#[allow(dead_code)] // The relay uses it from a later change on.
 pub(crate) mod relay;
 
 #[cfg(test)]
@@ -62,6 +61,12 @@ pub(crate) fn split(encoded: Vec<u8>) -> Vec<Vec<u8>> {
         .collect()
 }
 
+impl pb::Frame {
+    pub(crate) fn is_settings(&self) -> bool {
+        matches!(self.kind, Some(pb::frame::Kind::Settings(_)))
+    }
+}
+
 /// Reassembles what `split` cut, for one direction of one connection. Frames
 /// that are not chunks may come between the chunks of a transfer.
 #[derive(Default)]
@@ -71,6 +76,12 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
+    /// The bytes held of a transfer that is still arriving.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.partial.as_ref().map_or(0, |(_, buffer)| buffer.len())
+    }
+
     /// The frame a message completes, with its encoded length.
     pub(crate) fn read(&mut self, message: &[u8]) -> Result<Option<(pb::Frame, usize)>, Invalid> {
         let decoded = pb::Frame::decode(message).map_err(|_| Invalid)?;

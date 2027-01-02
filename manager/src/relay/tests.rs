@@ -13,6 +13,7 @@ pub(crate) mod ohttp_wire;
 mod policy_wire;
 mod proxy_wire;
 mod weak_wire;
+mod wire2_wire;
 use super::store::{
     sqlite::{relay_connect::Faults, SqliteStore},
     Policy,
