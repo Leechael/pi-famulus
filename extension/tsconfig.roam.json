@@ -3,5 +3,5 @@
   "compilerOptions": {
     "noUncheckedIndexedAccess": false
   },
-  "include": ["roam/**/*.ts"]
+  "include": ["roam/**/*.ts", "roam/**/*.tsx"]
 }

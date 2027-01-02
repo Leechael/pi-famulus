@@ -1,27 +1,41 @@
 import { dirname } from "node:path";
 import { pluginFile } from "@earendil-works/chord/plugins";
 import {
+  type AdmitSelf,
   allow,
   constant,
   defineFacet,
   deny,
   type PiRoamPrincipal,
   type SessionId,
+  type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import { switchesValue } from "@earendil-works/pi-roam/v1/harness";
-import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
+import { callerOfPrincipal, givesTo, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
 import { SessionRemoved } from "@earendil-works/pi-roam/v1/server/sessions";
 import { FAMULUS_SWITCHES, FamulusToolsKind } from "./contract.ts";
-import { FamulusBridge } from "./own.ts";
+import { FamulusBridge, FamulusPeers } from "./own.ts";
 import { famulusPlugin } from "./plugin.ts";
-import { RoamFamulusSession } from "./server-session.ts";
+import { formatPeerDirectory, ReadOnlyIntercomDirectory, RoamFamulusSession } from "./server-session.ts";
 
 const FamulusSwitches = famulusPlugin.thingValue(
   FamulusToolsKind,
   "switches",
   switchesValue(FAMULUS_SWITCHES),
 );
+
+function personInWorkspace(
+  { workspace }: { readonly workspace: WorkspaceId },
+  principal: PiRoamPrincipal,
+  self: AdmitSelf,
+) {
+  const caller = callerOfPrincipal(principal);
+  if (caller.kind !== "person") return constant(deny("famulus: peer suggestions are for people"));
+  return self.derive([givesTo(self, workspace, caller)], ([given]) =>
+    Object.hasOwn(given, workspace) ? allow({}) : deny("famulus: no access to workspace"),
+  );
+}
 
 function workerOnly(_params: object, principal: PiRoamPrincipal) {
   return constant(
@@ -34,6 +48,7 @@ export default defineFacet((host, self) => {
 
   const pluginDir = dirname(pluginFile("plugin.json"));
   const sessions = new Map<SessionId, RoamFamulusSession>();
+  const directory = new ReadOnlyIntercomDirectory(pluginDir);
 
   const getOrCreate = (session: SessionId, runtimeHost: ServerRuntime["host"]): RoamFamulusSession => {
     let existing = sessions.get(session);
@@ -71,8 +86,24 @@ export default defineFacet((host, self) => {
         intercomSync: async (args) => getSession().intercomSync(args),
         intercomSend: async (args) => getSession().intercomSend(args),
         intercomList: async ({ query }) => getSession().intercomList(query),
+        intercomResolveMentions: async ({ text }) => getSession().intercomResolveMentions(text),
       };
     },
     { admit: workerOnly },
+  );
+
+  host.serve(
+    FamulusPeers,
+    () => ({
+      list: async ({ query, excludeSession }) => {
+        const preferred =
+          (excludeSession ? sessions.get(excludeSession) : undefined) ??
+          sessions.values().next().value;
+        const snapshot = (await preferred?.intercomListRaw(false)) ?? (await directory.listRaw());
+        if (!snapshot) return { truncated: false, peers: [] };
+        return formatPeerDirectory(snapshot.rows, snapshot.truncated, excludeSession, query);
+      },
+    }),
+    { admit: personInWorkspace },
   );
 });

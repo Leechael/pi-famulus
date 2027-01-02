@@ -10,5 +10,7 @@ export const messages = famulusPlugin.messages({
     toolTasks: "Background task list, output, and stop",
     toolSubagent: "Famulus subagents and supervisor comms",
     toolMessaging: "Cross-session mesh messaging (SendMessage / ListSessions)",
+    peersTitle: "Intercom peers",
+    peerMention: "intercom peer",
   },
 });

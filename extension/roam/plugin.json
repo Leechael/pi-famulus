@@ -4,5 +4,5 @@
   "version": "0.2.11",
   "title": "Famulus",
   "description": "Keep your main agent's context clean: subagents on cheaper models, long bash in the background, and monitors that wake the agent. One Rust daemon runs the shells.",
-  "requires": ["pi.harness", "pi.sessions"]
+  "requires": ["pi.harness", "pi.sessions", "pi.mentions"]
 }

@@ -12,6 +12,7 @@ import {
   opt,
   Server,
   SessionId,
+  WorkspaceId,
   type Static,
   str,
   union,
@@ -203,6 +204,7 @@ export const FamulusBridge = famulusPlugin.remote("bridge", {
     intercomSync: method(IntercomSyncArgs, obj({ ok: bool(), messagingState: str() })),
     intercomSend: method(IntercomSendArgs, IntercomSendResult),
     intercomList: method(obj({ query: opt(str()) }), IntercomListResult),
+    intercomResolveMentions: method(obj({ text: str() }), obj({ note: opt(str()) })),
   },
 });
 
@@ -213,3 +215,39 @@ export type IntercomSendArgs = Static<typeof IntercomSendArgs>;
 export type IntercomSendResult = Static<typeof IntercomSendResult>;
 
 export type IntercomListResult = Static<typeof IntercomListResult>;
+
+export const FamulusPeerRow = obj({
+  id: str(),
+  name: str(),
+  address: str(),
+  host: opt(str()),
+  harness: str(),
+  status: str(),
+  cwd: str(),
+});
+
+export const FamulusPeersListResult = obj({
+  truncated: bool(),
+  peers: arr(FamulusPeerRow),
+});
+
+export type FamulusPeerRow = Static<typeof FamulusPeerRow>;
+
+export type FamulusPeersListResult = Static<typeof FamulusPeersListResult>;
+
+export const FamulusPeers = famulusPlugin.remote("peers", {
+  version: 1,
+  params: { workspace: WorkspaceId },
+  hostAddress: () => Server(),
+  admission: obj({}),
+  state: {},
+  methods: {
+    list: method(
+      obj({
+        query: opt(str()),
+        excludeSession: opt(SessionId),
+      }),
+      FamulusPeersListResult,
+    ),
+  },
+});

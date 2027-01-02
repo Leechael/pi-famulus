@@ -23,10 +23,10 @@ import { ExitWatchdog } from "../src/exit-watchdog.ts";
 import { readFileTail } from "../src/file-tail.ts";
 import { formatDuration, type TaskExitInfo } from "../src/format.ts";
 import { fuzzyFilter } from "../src/intercom/fuzzy.ts";
-import { isSessionId, matchesSessionAddress } from "../src/intercom/mention.ts";
+import { isSessionId, matchesSessionAddress, sessionAddress, submittedMentionContext } from "../src/intercom/mention.ts";
 import { buildEnvelope, xmlAttr } from "../src/intercom/surface.ts";
 import { createManagerTransport, type IntercomTransport } from "../src/intercom/transport.ts";
-import { isPlaintextTarget, type IntercomFrame, type SessionRow } from "../src/intercom/types.ts";
+import { hostOf, isPlaintextTarget, type IntercomFrame, type SessionRow } from "../src/intercom/types.ts";
 import { ManagerClient, type ManagerEvent, type TaskRecord, type WaitResponse } from "../src/manager-client.ts";
 import {
   exitEventFromRecord,
@@ -45,6 +45,7 @@ import type {
   BashRunArgs,
   BashRunResult,
   BridgeStatus,
+  FamulusPeersListResult,
   IntercomListResult,
   IntercomSendArgs,
   IntercomSendResult,
@@ -121,6 +122,7 @@ export class RoamFamulusSession {
   private intercomRegistered = false;
   private intercomSessions: SessionRow[] = [];
   private intercomTruncated = false;
+  private intercomListAt = 0;
   private messagingState = "inactive";
   private disposed = false;
 
@@ -823,6 +825,30 @@ export class RoamFamulusSession {
     return { id: q, name: q };
   }
 
+  async intercomListRaw(fresh = false): Promise<{ rows: SessionRow[]; truncated: boolean } | null> {
+    if (!this.intercom || this.disposed) return null;
+    const now = realClock.now();
+    if (!fresh && this.intercomListAt > 0 && now - this.intercomListAt < 2_000) {
+      return { rows: this.intercomSessions, truncated: this.intercomTruncated };
+    }
+    const ok = await this.ensureIntercomRegistered();
+    if (!ok) return null;
+    const resp = await this.intercomRpc("list");
+    if (resp.error) return null;
+    this.intercomSessions = resp.sessions ?? [];
+    this.intercomTruncated = resp.truncated === true;
+    this.intercomListAt = realClock.now();
+    return { rows: this.intercomSessions, truncated: this.intercomTruncated };
+  }
+
+  async intercomResolveMentions(text: string): Promise<{ note?: string }> {
+    if (!text.includes("@")) return {};
+    const snapshot = await this.intercomListRaw(true);
+    if (!snapshot) return {};
+    const note = submittedMentionContext(text, snapshot.rows, this.intercomSessionId, snapshot.truncated);
+    return note ? { note } : {};
+  }
+
   async intercomList(query?: string): Promise<IntercomListResult> {
     if (!this.intercom) {
       return { text: "Cross-session messaging is unavailable on this platform.", truncated: false, sessions: [] };
@@ -941,5 +967,117 @@ export class RoamFamulusSession {
       await this.client.shutdownSession().catch(() => {});
     }
     this.client.close();
+  }
+}
+
+export function formatPeerDirectory(
+  rows: readonly SessionRow[],
+  truncated: boolean,
+  excludeSession?: SessionId,
+  query?: string,
+): FamulusPeersListResult {
+  const selfId = excludeSession ? `pi/${excludeSession}` : "";
+  const candidates = rows.filter((row) => {
+    if (isPlaintextTarget(row)) return false;
+    const id = (row.id ?? "").trim();
+    if (!id) return false;
+    if (selfId && id === selfId) return false;
+    return true;
+  });
+  const ownMachine = selfId ? rows.find((r) => r.id === selfId)?.machine_id : undefined;
+  candidates.sort((a, b) => {
+    const localA = !a.machine_id || (ownMachine !== undefined && a.machine_id === ownMachine) ? 1 : 0;
+    const localB = !b.machine_id || (ownMachine !== undefined && b.machine_id === ownMachine) ? 1 : 0;
+    return localB - localA || (b.updated_at ?? 0) - (a.updated_at ?? 0);
+  });
+  const trimmed = query?.trim() ?? "";
+  const filtered = trimmed
+    ? fuzzyFilter(
+        candidates,
+        trimmed,
+        (r) => `${sessionAddress(r)} ${r.name ?? ""} ${r.id ?? ""} ${hostOf(r) ?? ""} ${r.cwd ?? ""}`,
+      )
+    : candidates;
+  return {
+    truncated,
+    peers: filtered.slice(0, 50).map((r) => {
+      const host = hostOf(r);
+      return {
+        id: r.id ?? "",
+        name: r.name ?? r.id ?? "",
+        address: sessionAddress(r),
+        ...(host ? { host } : {}),
+        harness: r.harness ?? "unknown",
+        status: r.status ?? "unknown",
+        cwd: r.cwd ?? "",
+      };
+    }),
+  };
+}
+
+export class ReadOnlyIntercomDirectory {
+  private client: ManagerClient | null = null;
+  private cache: { rows: SessionRow[]; truncated: boolean; at: number } | null = null;
+  private readonly pluginDir: string;
+
+  constructor(pluginDir: string) {
+    this.pluginDir = pluginDir;
+  }
+
+  private getClient(): ManagerClient | null {
+    if (!isMessagingPlatformSupported()) return null;
+    if (this.client) return this.client;
+    const home = getFamulusHome();
+    const config = loadConfig(home);
+    const packageRoot = dirname(this.pluginDir);
+    let version = "0.0.0";
+    try {
+      const manifest = JSON.parse(readFileSync(join(this.pluginDir, "plugin.json"), "utf8")) as { version?: string };
+      if (typeof manifest.version === "string" && manifest.version.length > 0) version = manifest.version;
+    } catch {
+      // ignore
+    }
+    const nativeLookup = () =>
+      resolveNativeManagerPathCore({
+        defaultFrom: join(packageRoot, "package.json"),
+        version,
+      });
+    const managerPath = resolveManagerPathWith(config, home, process.env, nativeLookup);
+    this.client = new ManagerClient({
+      home,
+      sessionId: "roam-directory",
+      piPid: process.pid,
+      cwd: process.cwd(),
+      managerPath,
+      clock: realClock,
+    });
+    return this.client;
+  }
+
+  async listRaw(): Promise<{ rows: SessionRow[]; truncated: boolean } | null> {
+    const now = realClock.now();
+    if (this.cache && now - this.cache.at < 2_000) {
+      return { rows: this.cache.rows, truncated: this.cache.truncated };
+    }
+    const client = this.getClient();
+    if (!client) return null;
+    try {
+      const ok = await client.ensureAvailable();
+      if (!ok) return null;
+      const resp = (await client.intercom({ op: "list" })) as IntercomFrame;
+      if (resp.error) return null;
+      const rows = resp.sessions ?? [];
+      const truncated = resp.truncated === true;
+      this.cache = { rows, truncated, at: realClock.now() };
+      return { rows, truncated };
+    } catch {
+      return null;
+    }
+  }
+
+  dispose(): void {
+    this.client?.close();
+    this.client = null;
+    this.cache = null;
   }
 }
