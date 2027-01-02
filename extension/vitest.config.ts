@@ -2,6 +2,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    exclude: ["**/node_modules/**", "**/dist/**", "roam/**"],
     // The test decides the environment, not the developer's machine.
     globalSetup: ["tests/setup/global-env.ts"],
     setupFiles: ["tests/setup/hermetic-env.ts"],

@@ -38,8 +38,8 @@
  * waitForIdle() is awaited afterwards as belt-and-braces for queued
  * steer/followUp processing.
  */
-import { realClock, TimerScope, type Clock, type ClockTimer } from "../clock";
-import type { OverrunTick } from "./overrun";
+import { realClock, TimerScope, type Clock, type ClockTimer } from "../clock.ts";
+import type { OverrunTick } from "./overrun.ts";
 import type {
   ChildHandle,
   ChildResult,
@@ -51,8 +51,8 @@ import type {
   ComposedPrompt,
   CreateSessionFn,
   DisposableChildHandle,
-} from "./types";
-import { composed } from "./types";
+} from "./types.ts";
+import { composed } from "./types.ts";
 
 /** Inactivity abort. Paused while a tool is executing or a need_decision is pending. */
 export const DEFAULT_STALL_MS = 5 * 60 * 1000;

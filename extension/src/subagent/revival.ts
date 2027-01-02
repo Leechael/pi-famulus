@@ -7,9 +7,9 @@
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { ManagerClient } from "../manager-client";
-import { hadConversation, type AgentChildRecord } from "./agent-records";
-import type { AgentDefinition, ComposedPrompt } from "./types";
+import type { ManagerClient } from "../manager-client.ts";
+import { hadConversation, type AgentChildRecord } from "./agent-records.ts";
+import type { AgentDefinition, ComposedPrompt } from "./types.ts";
 
 export type Revival =
   /** `sessionFile` is absent when only the running process holds the conversation. */

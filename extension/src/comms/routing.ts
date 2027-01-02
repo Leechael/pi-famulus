@@ -2,7 +2,7 @@
  * Lineage checks (design doc §4.7): sibling messaging is only allowed inside
  * the same run. Pure functions over the CommsHost interface.
  */
-import type { CommsHost } from "./types";
+import type { CommsHost } from "./types.ts";
 
 /**
  * Assert that child `fromChildId` may message child `toChildId`.

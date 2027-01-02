@@ -8,11 +8,11 @@ import {
   DECISION_TIMEOUT_MESSAGE,
   Mailbox,
   type MailboxOptions,
-} from "./mailbox";
-import type { Comms, CommsHost } from "./types";
-import { fill } from "../prompts.generated";
-import { formatFamulusWake, type FormattedWake } from "../wake";
-import type { Clock } from "../clock";
+} from "./mailbox.ts";
+import type { Comms, CommsHost } from "./types.ts";
+import { fill } from "../prompts.generated.ts";
+import { formatFamulusWake, type FormattedWake } from "../wake.ts";
+import type { Clock } from "../clock.ts";
 
 /** Ring bucket used when the host does not know the child (defensive fallback). */
 export const UNKNOWN_RUN_ID = "unknown";

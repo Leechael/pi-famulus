@@ -4,8 +4,8 @@
  * These form the lowest precedence layer: user and project definitions with
  * the same name replace them wholesale.
  */
-import { PROMPTS } from "../prompts.generated";
-import type { AgentDefinition } from "./definition";
+import { PROMPTS } from "../prompts.generated.ts";
+import type { AgentDefinition } from "./definition.ts";
 
 export const BUILTIN_AGENTS: AgentDefinition[] = [
   {

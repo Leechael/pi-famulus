@@ -9,14 +9,14 @@
  *   re-hello after reconnect. If all attempts fail the client is marked unavailable
  *   and callers are expected to degrade (bash falls back to local execution).
  */
-import type { Conversation } from "./subagent/types";
+import type { Conversation } from "./subagent/types.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
-import { famulusPaths, MAX_TIMER_DELAY_MS } from "./config";
-import { realClock, type Clock, type ClockTimer } from "./clock";
+import { famulusPaths, MAX_TIMER_DELAY_MS } from "./config-core.ts";
+import { realClock, type Clock, type ClockTimer } from "./clock.ts";
 
 const MAX_FRAME_BYTES = 4 * 1024 * 1024; // 4 MiB (§3.3)
 const EXTENSION_VERSION = "0.2.11";
@@ -1457,7 +1457,11 @@ export class ManagerClient {
 }
 
 class HelloError extends Error {
-  constructor(message: string, readonly transportFailure: boolean) { super(message); }
+  readonly transportFailure: boolean;
+  constructor(message: string, transportFailure: boolean) {
+    super(message);
+    this.transportFailure = transportFailure;
+  }
 }
 
 function errorFromResponse(msg: Record<string, unknown>): ManagerError {

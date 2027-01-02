@@ -4,6 +4,7 @@
   "description": "Keep your main agent's context clean: subagents on cheaper models, long bash in the background, and monitors that wake the agent. One Rust daemon runs the shells.",
   "keywords": [
     "pi-package",
+    "pi-roam-plugin",
     "pi",
     "pi-extension",
     "pi-coding-agent",
@@ -47,6 +48,7 @@
   ],
   "files": [
     "src",
+    "roam",
     "bin",
     "README.md"
   ],
@@ -54,12 +56,12 @@
     "pi-famulus": "./bin/pi-famulus.js"
   },
   "optionalDependencies": {
-    "pi-famulus-linux-x64": "0.2.11",
-    "pi-famulus-linux-arm64": "0.2.11",
-    "pi-famulus-darwin-x64": "0.2.11",
     "pi-famulus-darwin-arm64": "0.2.11",
-    "pi-famulus-win-x64": "0.2.11",
-    "pi-famulus-win-arm64": "0.2.11"
+    "pi-famulus-darwin-x64": "0.2.11",
+    "pi-famulus-linux-arm64": "0.2.11",
+    "pi-famulus-linux-x64": "0.2.11",
+    "pi-famulus-win-arm64": "0.2.11",
+    "pi-famulus-win-x64": "0.2.11"
   },
   "pi": {
     "extensions": [
@@ -71,10 +73,14 @@
     "prompts": "node scripts/build-prompts.ts",
     "test": "vitest run",
     "test:compat": "vitest run tests/unit/impl-child-resource-isolation.test.ts tests/unit/impl-child-tools.test.ts tests/unit/impl-child-guidelines.test.ts tests/unit/impl-subagent-lifecycle.test.ts tests/unit/impl-steering-drain.test.ts tests/unit/impl-model-spec.test.ts tests/unit/impl-eval-fixes.test.ts tests/unit/impl-hosted-child-failure.test.ts tests/unit/impl-hosted-child-rate-limit.test.ts tests/unit/impl-hosted-child-stuck.test.ts tests/unit/impl-hosted-child-tool-allowlist.test.ts tests/unit/impl-hosted-child-tool-activity.test.ts tests/unit/impl-hosted-child-ui-dialog.test.ts tests/unit/impl-hosted-child-steering.test.ts tests/unit/impl-hosted-docs.test.ts tests/integration/behavior-guidelines.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "typecheck:roam": "tsc -p tsconfig.roam.json --noEmit",
+    "check:roam": "pi-roam plugin check .",
+    "test:roam": "node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test --test-force-exit --test-timeout=120000 \"roam/test/*.test.ts\""
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.0.0",
+    "@earendil-works/pi-roam": "1.12.0",
     "@earendil-works/pi-tui": "^1.0.0",
     "@types/node": "^24.19.5",
     "typebox": "1.4.10",
@@ -83,12 +89,30 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.0.0",
+    "@earendil-works/pi-tui": "*",
     "typebox": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-roam": "^1.12.0"
   },
   "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-roam": {
+      "optional": true
+    },
     "@earendil-works/pi-tui": {
       "optional": true
+    },
+    "typebox": {
+      "optional": true
     }
+  },
+  "exports": {
+    "./roam/contract": "./roam/contract.ts"
+  },
+  "chord": {
+    "plugins": [
+      "roam"
+    ]
   }
 }

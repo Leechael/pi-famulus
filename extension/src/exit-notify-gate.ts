@@ -3,7 +3,7 @@
  * The exit event is dispatched before markNotifyOnExit runs, so the wake is
  * dropped. Stash that exit and fire it when the mark arrives late.
  */
-import { realClock, type Clock } from "./clock";
+import { realClock, type Clock } from "./clock.ts";
 
 export interface StashedExit<T> {
   taskId: string;

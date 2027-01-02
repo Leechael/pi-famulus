@@ -19,7 +19,7 @@ import {
   isValidThinkingLevel,
   VALID_THINKING_LEVELS,
   type ThinkingLevel,
-} from "../thinking-levels";
+} from "../thinking-levels.ts";
 
 export interface AgentDefinition {
   /** Must match ^[a-z][a-z0-9-]*$ */

@@ -4,10 +4,10 @@
  * directories.
  */
 import { readFileSync, rmSync } from "node:fs";
-import type { Clock } from "../clock";
-import { famulusPaths } from "../config";
-import { agentRecordPath, isAgentStatusActive, loadAgentChildRecords, type AgentChildRecord } from "./agent-records";
-import { transcriptPath } from "./transcript";
+import type { Clock } from "../clock.ts";
+import { famulusPaths } from "../config.ts";
+import { agentRecordPath, isAgentStatusActive, loadAgentChildRecords, type AgentChildRecord } from "./agent-records.ts";
+import { transcriptPath } from "./transcript.ts";
 
 const TRIM_INTERVAL_MS = 5 * 60_000;
 const MAX_FINISHED_RECORDS = 200;

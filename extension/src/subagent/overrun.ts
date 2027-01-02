@@ -5,9 +5,9 @@
  *
  * Zero pi dependency; the output-file stat is injected so tests can drive it.
  */
-import { formatSubagentOverrunBatch, type SubagentOverrunInfo } from "../format";
-import type { FormattedWake, OverrunShell } from "../wake";
-import type { ConversationTurn } from "./types";
+import { formatSubagentOverrunBatch, type SubagentOverrunInfo } from "../format.ts";
+import type { FormattedWake, OverrunShell } from "../wake.ts";
+import type { ConversationTurn } from "./types.ts";
 
 export interface ChildShell {
   taskId: string;

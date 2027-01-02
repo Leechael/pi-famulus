@@ -1,7 +1,7 @@
 /** Reading children back from their disk records, without starting anything. */
-import { isAgentStatusActive, type AgentChildRecord } from "./agent-records";
-import type { PriorChild, RunRecord } from "./registry";
-import type { ChildResult } from "./types";
+import { isAgentStatusActive, type AgentChildRecord } from "./agent-records.ts";
+import type { PriorChild, RunRecord } from "./registry.ts";
+import type { ChildResult } from "./types.ts";
 
 export function priorChildOf(rec: AgentChildRecord): PriorChild {
   const result: ChildResult | undefined = isAgentStatusActive(rec.status)

@@ -2,7 +2,7 @@
  * Flatten a child AgentSession message list into plain turns.
  * Structural on purpose: this file does not import pi.
  */
-import type { ConversationTurn } from "./types";
+import type { ConversationTurn } from "./types.ts";
 
 interface LooseBlock {
   type?: string;

@@ -8,7 +8,7 @@
  * so an agent that obeyed would never be woken. While any wake is pending,
  * this ticks on its own.
  */
-import type { Clock, ClockTimer } from "./clock";
+import type { Clock, ClockTimer } from "./clock.ts";
 
 export const EXIT_WATCHDOG_INTERVAL_MS = 30_000;
 
@@ -25,7 +25,11 @@ export class ExitWatchdog {
   private armed = false;
   private inFlight = false;
 
-  constructor(private readonly opts: ExitWatchdogOptions) {}
+  private readonly opts: ExitWatchdogOptions;
+
+  constructor(opts: ExitWatchdogOptions) {
+    this.opts = opts;
+  }
 
   /** Start ticking if not already; call whenever a task starts awaiting its wake. */
   arm(): void {

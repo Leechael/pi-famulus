@@ -120,7 +120,11 @@ export class TimerScope {
   private readonly owned = new Map<ClockTimer, () => void>();
   private disposed = false;
 
-  constructor(private readonly clock: Clock) {}
+  private readonly clock: Clock;
+
+  constructor(clock: Clock) {
+    this.clock = clock;
+  }
 
   get size(): number {
     return this.owned.size;

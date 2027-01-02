@@ -5,11 +5,11 @@
  * accessed structurally (RunRegistry query surface from appendix B) plus the
  * concrete SubagentRegistry.handle() lookup.
  */
-import type { SubagentRegistry } from "../subagent/registry";
-import type { ComposedPrompt } from "../subagent/types";
-import { FAMULUS_WAKE_CUSTOM_TYPE } from "../wake";
+import type { SubagentRegistry } from "../subagent/registry.ts";
+import type { ComposedPrompt } from "../subagent/types.ts";
+import { FAMULUS_WAKE_CUSTOM_TYPE } from "../wake.ts";
 
-import type { CommsHost } from "./types";
+import type { CommsHost } from "./types.ts";
 
 export interface RegistryHostDeps {
   getRegistry: () => SubagentRegistry | null;

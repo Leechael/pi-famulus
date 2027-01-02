@@ -10,8 +10,8 @@
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { BUILTIN_AGENTS } from "./builtins";
-import { parseAgentMarkdown, type AgentDefinition } from "./definition";
+import { BUILTIN_AGENTS } from "./builtins.ts";
+import { parseAgentMarkdown, type AgentDefinition } from "./definition.ts";
 
 export interface LoadReport {
   definitions: AgentDefinition[];
@@ -20,6 +20,8 @@ export interface LoadReport {
 
 export interface LoadAgentDefinitionsOptions {
   userDir: string;
+  /** Optional extra user-level agent directories loaded after userDir (e.g. ~/.config/pi/agents for Pi Roam). */
+  extraUserDirs?: string[];
   projectDir: string;
 }
 
@@ -54,6 +56,7 @@ export function loadAgentDefinitions(opts: LoadAgentDefinitionsOptions): LoadRep
 
   const layers: { dir: string; source: "user" | "project" }[] = [
     { dir: opts.userDir, source: "user" },
+    ...(opts.extraUserDirs ?? []).map((dir) => ({ dir, source: "user" as const })),
     { dir: opts.projectDir, source: "project" },
   ];
   for (const { dir, source } of layers) {
@@ -90,7 +93,7 @@ export function createAgentLoader(opts: LoadAgentDefinitionsOptions): AgentLoade
 
   function computeFingerprint(): string {
     const parts: string[] = [];
-    for (const dir of [opts.userDir, opts.projectDir]) {
+    for (const dir of [opts.userDir, ...(opts.extraUserDirs ?? []), opts.projectDir]) {
       for (const path of scanMarkdownFiles(dir)) {
         let mtime = "?";
         try {
