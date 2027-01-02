@@ -13,9 +13,9 @@
  *   <pi-famulus-wake kind="task"> payload, and the same task/event pair is only
  *   ever delivered once.
  */
-import { formatExitFacts, formatMonitorEvent, formatMonitorTerminal, formatRunningMonitorList, formatTaskNotification, type MonitorTerminalStatus, type TaskExitInfo } from "./format";
-import { FAMULUS_WAKE_CUSTOM_TYPE, stampWakeAsOf, wakeIds, type MonitorOutputInfo, type WakeItem } from "./wake";
-import { realClock, type Clock, type ClockTimer } from "./clock";
+import { formatExitFacts, formatMonitorEvent, formatMonitorTerminal, formatRunningMonitorList, formatTaskNotification, type MonitorTerminalStatus, type TaskExitInfo } from "./format.ts";
+import { FAMULUS_WAKE_CUSTOM_TYPE, stampWakeAsOf, wakeIds, type MonitorOutputInfo, type WakeItem } from "./wake.ts";
+import { realClock, type Clock, type ClockTimer } from "./clock.ts";
 
 /**
  * Fixed, non-resetting window that coalesces timeout/exited/stopped monitor notices.
@@ -48,7 +48,7 @@ interface PendingMonitorTerminal {
   event: string;
   droppedLines?: number;
   output?: MonitorOutputInfo;
-  exitFacts?: import("./wake").MonitorExitFacts;
+  exitFacts?: import("./wake.ts").MonitorExitFacts;
   exitContext?: string;
   passive: boolean;
 }
@@ -241,7 +241,7 @@ export class NotifyCenter {
       event?: string;
       droppedLines?: number;
       output?: MonitorOutputInfo;
-      exitFacts?: import("./wake").MonitorExitFacts;
+      exitFacts?: import("./wake.ts").MonitorExitFacts;
       exitContext?: string;
     } | undefined;
     if (wake?.kind === "monitor" && typeof wake.id === "string") {

@@ -7,9 +7,9 @@
  */
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { Clock } from "../clock";
-import { agentRecordsDir } from "./agent-records";
-import type { ConversationTurn } from "./types";
+import type { Clock } from "../clock.ts";
+import { agentRecordsDir } from "./agent-records.ts";
+import type { ConversationTurn } from "./types.ts";
 
 /** Per-line text cap; keeps every line well under the 4 KiB event-line budget used elsewhere. */
 const MAX_TEXT_CHARS = 3000;
@@ -41,10 +41,16 @@ export class TranscriptWriter {
   private readonly written = new Map<string, number>();
   private readonly toolCalls = new Map<string, number>();
 
+  private readonly home: string;
+  private readonly clock: Clock;
+
   constructor(
-    private readonly home: string,
-    private readonly clock: Clock,
-  ) {}
+    home: string,
+    clock: Clock,
+  ) {
+    this.home = home;
+    this.clock = clock;
+  }
 
   /** Append turns not yet written. Returns the transcript path. */
   sync(sessionId: string, childId: string, turns: readonly ConversationTurn[]): string {

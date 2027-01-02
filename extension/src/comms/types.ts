@@ -32,7 +32,7 @@ export interface ChildHandle {
   resolvedModel?(): string | undefined;
 }
 
-import type { FamulusWake } from "../wake";
+import type { FamulusWake } from "../wake.ts";
 
 // ---------- comms contract (appendix B, verbatim) ----------
 

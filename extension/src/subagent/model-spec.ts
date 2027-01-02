@@ -48,8 +48,8 @@ export type ModelResolution =
  * Thinking levels pi core accepts — re-exported from the single source of
  * truth (src/thinking-levels.ts) for convenience of resolver callers.
  */
-export { VALID_THINKING_LEVELS } from "../thinking-levels";
-import { VALID_THINKING_LEVELS } from "../thinking-levels";
+export { VALID_THINKING_LEVELS } from "../thinking-levels.ts";
+import { VALID_THINKING_LEVELS } from "../thinking-levels.ts";
 
 const THINKING_LEVELS = new Set<string>(VALID_THINKING_LEVELS);
 

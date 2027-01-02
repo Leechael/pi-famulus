@@ -7,7 +7,7 @@
  *
  * RateLimiter is a token bucket used to throttle monitor event injection.
  */
-import { realClock, type Clock, type ClockTimer } from "./clock";
+import { realClock, type Clock, type ClockTimer } from "./clock.ts";
 
 export interface LineBatcherOptions {
   flushMs?: number; // batching window, default 200
@@ -30,7 +30,9 @@ export class BoundedPreview {
   private sourceTail = 0;
   total = 0;
   private sourceTotal = 0;
-  constructor(readonly limit: number) {
+  readonly limit: number;
+  constructor(limit: number) {
+    this.limit = limit;
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("preview limit must be positive");
   }
   append(text: string, sourceChars = text.length): void {

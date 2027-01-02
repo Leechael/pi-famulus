@@ -19,7 +19,7 @@
  * Zero pi dependency.
  */
 import { randomBytes } from "node:crypto";
-import { realClock, type Clock } from "../clock";
+import { realClock, type Clock } from "../clock.ts";
 import type {
   ChildHandle,
   ChildResult,
@@ -30,7 +30,7 @@ import type {
   ChildWallUsage,
   ComposedPrompt,
   DisposableChildHandle,
-} from "./types";
+} from "./types.ts";
 
 async function awaitDisposals(disposals: Array<void | Promise<void>>): Promise<void> {
   const results = await Promise.allSettled(disposals);
@@ -176,11 +176,18 @@ export class ChildCancelledError extends Error {
 
 /** Synthetic handle for children that never got a session (e.g. spawn budget). */
 class FailedChildHandle implements ChildHandle {
+  readonly childId: string;
+  private readonly failure: ChildResult;
+  private readonly at: number;
   constructor(
-    readonly childId: string,
-    private readonly failure: ChildResult,
-    private readonly at: number,
-  ) {}
+    childId: string,
+    failure: ChildResult,
+    at: number,
+  ) {
+    this.childId = childId;
+    this.failure = failure;
+    this.at = at;
+  }
 
   get result(): Promise<ChildResult> {
     return Promise.resolve(this.failure);

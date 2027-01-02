@@ -6,7 +6,7 @@
  * consumer stays testable with plain fakes.
  */
 
-import type { OverrunTick } from "./overrun";
+import type { OverrunTick } from "./overrun.ts";
 
 /**
  * Mirror of the M5 `AgentDefinition` (design doc Appendix B, src/agents/).

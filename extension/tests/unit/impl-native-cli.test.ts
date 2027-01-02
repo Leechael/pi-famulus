@@ -61,6 +61,7 @@ function consumer(native = true, exit = 0, nativeText?: string) {
   mkdirSync(join(main, "bin"));
   writeFileSync(join(main, "package.json"), JSON.stringify({ type: "module", version: pkg.version }));
   copyFileSync(new URL("../../src/native-manager.js", import.meta.url), join(main, "src", "native-manager.js"));
+  copyFileSync(new URL("../../src/native-manager-core.js", import.meta.url), join(main, "src", "native-manager-core.js"));
   copyFileSync(new URL("../../bin/pi-famulus.js", import.meta.url), join(main, "bin", "pi-famulus.js"));
   if (native) {
     const name = nativePackageName(process.platform, process.arch);

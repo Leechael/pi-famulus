@@ -4,7 +4,7 @@
  * Finished items stay for 10 minutes (cap 50). Sync-waited shells are never
  * inserted — only backgrounded shells count as workers.
  */
-import { realClock, type Clock } from "./clock";
+import { realClock, type Clock } from "./clock.ts";
 
 export type WorkKind = "shell" | "monitor" | "agent";
 

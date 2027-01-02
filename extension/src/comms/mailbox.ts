@@ -6,8 +6,8 @@
  * entry with its own promise and its own timeout timer — children never
  * queue behind each other.
  */
-import { realClock, type Clock, type ClockTimer } from "../clock";
-import type { MailboxEntry } from "./types";
+import { realClock, type Clock, type ClockTimer } from "../clock.ts";
+import type { MailboxEntry } from "./types.ts";
 
 export const DEFAULT_MAILBOX_CAPACITY = 200;
 export const DEFAULT_LOG_LIMIT = 20;

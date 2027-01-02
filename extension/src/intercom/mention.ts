@@ -5,9 +5,9 @@
  * Origin: pi-famulus @ 98183fb, plugin/pi autocomplete provider.
  */
 
-import type { SessionRow } from "./types";
-import { hostOf, isPlaintextTarget } from "./types";
-import { fuzzyFilter } from "./fuzzy";
+import type { SessionRow } from "./types.ts";
+import { hostOf, isPlaintextTarget } from "./types.ts";
+import { fuzzyFilter } from "./fuzzy.ts";
 
 export type AutocompleteItem = {
   value: string;

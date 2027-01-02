@@ -7,18 +7,22 @@
  * connection the extension already holds (`manager.sock`, protocol 7).
  */
 
-import { ManagerClient, ManagerError } from "../manager-client";
+import { ManagerClient, ManagerError } from "../manager-client.ts";
 
 /** Why the bridge cannot serve ops right now. */
 export type BridgeDownReason = "disabled" | "unavailable";
 
 export class IntercomError extends Error {
+  readonly code?: string;
+  readonly reason?: BridgeDownReason;
   constructor(
     message: string,
-    readonly code?: string,
-    readonly reason?: BridgeDownReason,
+    code?: string,
+    reason?: BridgeDownReason,
   ) {
     super(message);
+    this.code = code;
+    this.reason = reason;
     this.name = "IntercomError";
   }
 }

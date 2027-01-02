@@ -1,7 +1,7 @@
-import { LineBatcher } from "./monitor-batching";
-import { realClock, type Clock } from "./clock";
-import type { MonitorOutputRecord } from "./manager-client";
-import type { MonitorOutputInfo } from "./wake";
+import { LineBatcher } from "./monitor-batching.ts";
+import { realClock, type Clock } from "./clock.ts";
+import type { MonitorOutputRecord } from "./manager-client.ts";
+import type { MonitorOutputInfo } from "./wake.ts";
 
 export const DEFAULT_DEDUP_WINDOW_MS = 60_000;
 export const MAX_DEDUP_KEYS = 2048;
@@ -38,13 +38,26 @@ export class MonitorOutputBuffer {
   private disposed = false;
   private lastNow = 0;
 
-  constructor(private readonly options: {
+  private readonly options: {
+    clock?: Clock;
+    windowMs?: number;
+    mode?: FingerprintMode;
+    flushMs?: number;
+    maxLineChars?: number;
+    maxBatchChars?: number;
+    maxEntries?: number;
+    onFlush: (batch: MonitorOutputBatch) => boolean;
+    onSuppressed?: () => void;
+  };
+
+  constructor(options: {
     clock?: Clock;
     windowMs?: number;
     mode?: FingerprintMode;
     onFlush: (batch: MonitorOutputBatch) => boolean;
     onSuppressed?: () => void;
   }) {
+    this.options = options;
     this.clock = options.clock ?? realClock;
     this.batcher = new LineBatcher({ clock: this.clock, onFlush: (text, info) => {
       this.batchOutput = mergeOutputInfo(this.batchOutput, info);

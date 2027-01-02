@@ -14,10 +14,10 @@ import {
   type OverrunShell,
   type SubagentOverrunChild,
   type WakeItem,
-} from "./wake";
-import { fill } from "./prompts.generated";
-import { shellStartStatus } from "./shell-start";
-import { statusGlyph } from "./tui/tool-component";
+} from "./wake.ts";
+import { fill } from "./prompts.generated.ts";
+import { shellStartStatus } from "./shell-start.ts";
+import { statusGlyph } from "./status-glyph.ts";
 
 /** `850ms`, `12s`, `4m05s`, `2h03m`, `3d04h`: the same style as `pi-famulus top`. */
 export function formatDuration(ms: number): string {
@@ -32,8 +32,8 @@ export function formatDuration(ms: number): string {
   return `${Math.floor(h / 24)}d${String(h % 24).padStart(2, "0")}h`;
 }
 
-export { FAMULUS_WAKE_LEAD_IN } from "./wake";
-export type { FormattedWake, WakeItem } from "./wake";
+export { FAMULUS_WAKE_LEAD_IN } from "./wake.ts";
+export type { FormattedWake, WakeItem } from "./wake.ts";
 
 export interface TruncationInfo {
   truncated: boolean;
@@ -120,7 +120,7 @@ export function exitReasonPhrase(endReason: string | undefined): string {
     : endReason === "exited" ? "Process exited" : `Process ended (reason: ${endReason ?? "unknown"})`;
 }
 
-export function formatExitFacts(facts: import("./wake").MonitorExitFacts): string {
+export function formatExitFacts(facts: import("./wake.ts").MonitorExitFacts): string {
   return `${exitReasonPhrase(facts.endReason)}; exit code ${facts.exitCode == null ? "unknown" : facts.exitCode}${facts.signal ? `; signal ${facts.signal}` : ""}.${facts.stopRequested ? " This agent requested a stop." : ""}`;
 }
 
@@ -239,7 +239,7 @@ export function formatMonitorEvent(
   taskId: string,
   batchText: string,
   status?: string,
-  extras: { eventCount?: number; droppedLines?: number; output?: MonitorOutputInfo; exitFacts?: import("./wake").MonitorExitFacts; exitContext?: string } = {},
+  extras: { eventCount?: number; droppedLines?: number; output?: MonitorOutputInfo; exitFacts?: import("./wake.ts").MonitorExitFacts; exitContext?: string } = {},
 ): FormattedWake {
   return formatFamulusWake({
     kind: "monitor",
@@ -274,7 +274,7 @@ export interface MonitorTerminalInfo {
   event?: string;
   droppedLines?: number;
   output?: MonitorOutputInfo;
-  exitFacts?: import("./wake").MonitorExitFacts;
+  exitFacts?: import("./wake.ts").MonitorExitFacts;
 }
 
 function terminalDetail(info: MonitorTerminalInfo): string {

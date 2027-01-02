@@ -13,7 +13,7 @@
  *
  * Both are pi-free and registry-free: the caller injects `startChild`.
  */
-import type { ChildResult } from "./types";
+import type { ChildResult } from "./types.ts";
 
 export const DEFAULT_RAMP_START = 5;
 export const DEFAULT_RAMP_DELAY_MS = 600;
