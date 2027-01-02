@@ -36,6 +36,7 @@ impl Plugin {
         let origin = port::PortOrigin::Manager {
             session_id: session.strip_prefix("pi/").unwrap_or(session).into(),
             pi_pid: std::process::id(),
+            protocol: None,
             tx,
         };
         let mut p = Self {

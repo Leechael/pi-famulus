@@ -93,17 +93,23 @@ pub(super) async fn post_webhook_message(
     message: &WebhookMessage<'_>,
     clock: &crate::clock::Clock,
 ) -> Result<String, String> {
-    post(endpoint, message, clock, 3).await.map_err(|err| err.detail)
+    post(endpoint, message, clock, 3).await.map_err(|err| match err.may_have_arrived {
+        true => format!("injection outcome unknown: {}", err.detail),
+        false => err.detail,
+    })
 }
 
 struct PostError {
     pre_transmission: bool,
+    /// Some attempt may have had its effect: it was sent and the endpoint did
+    /// not refuse it.
+    may_have_arrived: bool,
     detail: String,
 }
 
 impl From<String> for PostError {
     fn from(detail: String) -> Self {
-        Self { pre_transmission: true, detail }
+        Self { pre_transmission: true, may_have_arrived: false, detail }
     }
 }
 
@@ -181,7 +187,8 @@ async fn post(
         .body(raw)
         .build()
         .map_err(|e| format!("endpoint {}: {e}", endpoint.name))?;
-    let mut error = PostError { pre_transmission: false, detail: String::new() };
+    let mut error = PostError::from(String::new());
+    let mut may_have_arrived = false;
     for attempt in 0..attempts {
         if attempt > 0 {
             clock
@@ -203,16 +210,21 @@ async fn post(
                     detail.push_str(&format!(": {cause}"));
                     source = cause.source();
                 }
+                let pre_transmission = failure.is_connect() && !failure.is_timeout();
+                may_have_arrived |= !pre_transmission;
                 error = PostError {
-                    pre_transmission: failure.is_connect() && !failure.is_timeout(),
+                    pre_transmission,
+                    may_have_arrived,
                     detail: format!("endpoint {}: {detail}", endpoint.name),
                 };
             }
             Ok(mut response) => {
                 let status = response.status();
                 if !status.is_success() {
+                    may_have_arrived |= status.is_server_error();
                     error = PostError {
                         pre_transmission: false,
+                        may_have_arrived,
                         detail: format!("endpoint {}: HTTP {}", endpoint.name, status.as_u16()),
                     };
                     if !status.is_server_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -228,6 +240,7 @@ async fn post(
                             .extend_from_slice(&chunk[..chunk.len().min((8 << 10) - bytes.len())]),
                         Err(_) if attempts == 1 => return Err(PostError {
                             pre_transmission: false,
+                            may_have_arrived: true,
                             detail: format!("endpoint {}: incomplete response", endpoint.name),
                         }),
                         _ => break,
@@ -239,6 +252,7 @@ async fn post(
                 {
                     return Err(PostError {
                         pre_transmission: false,
+                        may_have_arrived,
                         detail: format!("endpoint {}: ignored", endpoint.name),
                     });
                 }

@@ -35,6 +35,8 @@ pub enum PortOrigin {
     Manager {
         session_id: String,
         pi_pid: u32,
+        /// The protocol level the connection's hello announced.
+        protocol: Option<u32>,
         tx: mpsc::Sender<Push>,
     },
 }
@@ -147,6 +149,7 @@ impl Port {
                 let PortOrigin::Manager {
                     session_id,
                     pi_pid,
+                    protocol,
                     tx,
                 } = &self.origin
                 else {
@@ -172,6 +175,7 @@ impl Port {
                     ));
                 }
                 v["pid"] = json!(pi_pid);
+                v["_protocol"] = json!(protocol);
                 v["id"] = json!(id);
                 v["harness"] = json!("pi");
                 if str_field(&v, "status").is_empty() {
@@ -585,6 +589,7 @@ mod tests {
         let origin = PortOrigin::Manager {
             session_id: session.into(),
             pi_pid: std::process::id(),
+            protocol: None,
             tx,
         };
         (Port::new(rt.clone(), origin), pushed)

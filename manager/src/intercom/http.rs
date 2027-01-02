@@ -841,7 +841,15 @@ async fn session_status(rt: &Shared, session: &str) -> Result<Value, String> {
     if let Some(index) = find_created(rt, &rows, session)? {
         return Ok(created_status(rt, &rows, index).await);
     }
-    let row = find_row(&rows, session)?;
+    // Rows carry machine labels: a fingerprint resolves as for `send`.
+    let resolved;
+    let row = match super::split_id_label(session) {
+        Some((_, device)) if crate::relay::manifest::fingerprint(device) => {
+            resolved = rt.resolve(session).await?;
+            &resolved
+        }
+        _ => find_row(&rows, session)?,
+    };
     let id = str_field(row, "id");
     let (state, process) = row_liveness(rt, row).await;
     let mut result = json!({"id":id,"name":str_field(row,"name"),"harness":str_field(row,"harness"),
@@ -1948,5 +1956,30 @@ mod tests {
             send["description"],
             "Send a message to another agent session over intercom"
         );
+    }
+}
+
+#[cfg(test)]
+mod qualified_id_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_status_takes_a_device_qualified_id() {
+        let dir = crate::relay::tests::TempDir::new();
+        let rt = crate::intercom::engine::transport_runtime_on(
+            crate::intercom::config::Config { state_dir: dir.0.clone(), ..Default::default() },
+            crate::clock::Clock::manual_for_test(),
+        );
+        let device = "ab".repeat(32);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let link = state.links.insert(crate::intercom::link::LinkId::Mesh([1; 32]));
+            link.mesh_label = "peer".into();
+            link.mesh_fingerprint = device.clone();
+            link.connection.directory = vec![json!({"id":"pi/far","machine_id":"peer","harness":"pi"})];
+        }
+        let args = json!({"session":format!("pi/far@{device}")});
+        let status = call_tool(&rt, "session_status", &args).await;
+        assert_eq!(status.unwrap()["id"], "pi/far");
     }
 }

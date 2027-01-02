@@ -1,4 +1,5 @@
 use super::{
+    ingress::PathTaken,
     link::LinkId,
     str_field, Runtime, Shared,
 };
@@ -109,6 +110,23 @@ impl<T: Send + 'static> Lanes<T> {
             // exceeds its own timeout; detachment bounds reconnect teardown.
             workers.detach_all();
         }
+    }
+
+    /// Hands every item that no worker has taken to `abandon` and refuses
+    /// new ones. Returns how many there were.
+    pub(super) fn abandon_queued(&self) -> usize {
+        let stranded: Vec<T> = {
+            let mut queues = self.inner.queues.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.closing.store(true, std::sync::atomic::Ordering::Release);
+            queues.bytes = 0;
+            queues.items = 0;
+            queues.lanes.values_mut().flat_map(std::mem::take).collect()
+        };
+        let count = stranded.len();
+        if count > 0 {
+            (self.inner.abandon)(stranded);
+        }
+        count
     }
 
     #[cfg(test)]
@@ -260,7 +278,15 @@ fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
     let rt = rt.clone();
     handle.spawn(async move {
         for MeshDelivery { from_link, frame, replay, webhook_ack, .. } in frames {
-            if replay.is_some() {
+            if let Some(verified) = replay {
+                // No worker took this item. The relay keeps its own and
+                // delivers them again; a Direct one is gone unless an earlier
+                // copy already started an injection.
+                if matches!(verified.path, PathTaken::Direct { .. })
+                    && matches!(rt.with_ingress(|db| db.holds(&verified.key)), Ok(Ok(false)))
+                {
+                    rt.settle_replay_rejection(&verified, deliver_target(&frame), "dropped").await;
+                }
                 continue;
             }
             if let Some(ack) = webhook_ack {
@@ -331,8 +357,16 @@ async fn deliver(rt: Shared, delivery: MeshDelivery) {
     } else {
         match rt.resolve_with_link(target).await {
             Ok((row, None)) if rt.local_agent(&row) => {
-                let mut from = str_field(&v, "from").to_string();
-                let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
+                // As in `inject_replay`: name the sender's device.
+                let device = rt.state.lock().unwrap().links.try_get(link_id)
+                    .map(|link| link.mesh_fingerprint.clone())
+                    .filter(|device| !device.is_empty() && super::replay::takes_qualified_ids(&row));
+                let qualify = |id: &str| match &device {
+                    Some(device) => super::replay::qualify(id, device),
+                    None => id.to_string(),
+                };
+                let mut from = qualify(str_field(&v, "from"));
+                let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":qualify(origin),"message_id":mid});
                 if from.is_empty() {
                     from = label.clone();
                     frame["from"] = json!(from);
@@ -372,16 +406,302 @@ async fn deliver(rt: Shared, delivery: MeshDelivery) {
                 .unwrap_or_else(|| "delivered".into())
         }
         Err(_) if refused => "refused".into(),
-        Err(error) => {
-            // Go parity: a pi injection failure nacks `dropped`; only codex
-            // reports an uncertain write as `unknown`.
-            if target.starts_with("codex/") && error.contains("outcome unknown") {
-                rt.record_status(mid, "unknown", false);
-                "unknown".into()
-            } else {
-                "dropped".into()
-            }
+        // Unlike the Go bridge, no harness reports a write that may have
+        // happened as `dropped`: the session may still read the message.
+        Err(error) if super::deliveries::outcome_unknown(&error) => {
+            rt.record_status(mid, "unknown", false);
+            "unknown".into()
         }
+        Err(_) => "dropped".into(),
     };
     send_receipt(&rt, link_id, mid, target, &status).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        clock::Clock,
+        intercom::{config::Config, engine, Push, Session},
+        relay::tests::TempDir,
+    };
+    use tokio::sync::mpsc;
+
+    const TARGET: &str = "pi/target";
+    const LINK: LinkId = LinkId::Mesh([1; 32]);
+
+    fn runtime(dir: &TempDir) -> (Shared, mpsc::Receiver<Push>, mpsc::Receiver<Push>) {
+        let clock = Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        let rt = engine::transport_runtime_on(
+            Config {
+                state_dir: dir.0.clone(),
+                ..Config::default()
+            },
+            clock,
+        );
+        let (tx, plugin) = mpsc::channel(8);
+        let (writer, sent) = mpsc::channel(8);
+        let mut state = rt.state.lock().unwrap();
+        for (id, tx) in [(TARGET, tx), ("pi/sender", mpsc::channel(8).0)] {
+            state.sessions.insert(
+                id.into(),
+                Session {
+                    value: json!({"id":id,"harness":"pi"}),
+                    owner: 1,
+                    epoch: 1,
+                    tx,
+                    disconnect: None,
+                    caps: Default::default(),
+                    idle_since: None,
+                },
+            );
+        }
+        state.links.insert(LINK).connection.writer = Some(writer);
+        drop(state);
+        (rt, plugin, sent)
+    }
+
+    /// A write that may have reached the session is `unknown`, whatever the
+    /// writer said about it, and the session`s later read settles it.
+    #[tokio::test]
+    async fn a_pi_write_that_may_have_happened_is_unknown_until_read() {
+        for error in ["plugin write outcome unknown", "connection closed before write"] {
+            let dir = TempDir::new();
+            let (rt, mut plugin, mut sent) = runtime(&dir);
+            let fail = async {
+                let push = plugin.recv().await.unwrap();
+                push.written.unwrap().send(Err(error.into())).unwrap();
+            };
+
+            let (local, ()) = tokio::join!(rt.send("pi/sender", TARGET, "body", "", ""), fail);
+            let local = local.unwrap();
+            assert_eq!(local["status"], "unknown", "{error}: {local}");
+            let mid = str_field(&local, "message_id").to_string();
+            rt.local_receipt(&mid, TARGET, "read").await;
+            assert_eq!(rt.state.lock().unwrap().messages[&mid].status, "read");
+
+            let delivery = MeshDelivery {
+                from_link: LINK,
+                peer_label: "peer".into(),
+                replay: None,
+                frame: json!({"session_id":TARGET,"from":"pi/far","reply_to":"pi/far","body":"body","message_id":"mesh-mid"}),
+                webhook_ack: None,
+            };
+            let fail = async {
+                let push = plugin.recv().await.unwrap();
+                push.written.unwrap().send(Err(error.into())).unwrap();
+            };
+            tokio::join!(deliver(rt.clone(), delivery), fail);
+            assert_eq!(sent.recv().await.unwrap().value["status"], "unknown", "{error}");
+            rt.local_receipt("mesh-mid", TARGET, "read").await;
+            assert_eq!(sent.recv().await.unwrap().value["status"], "read", "{error}");
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_write_errors_are_uncertain_and_quoted_ids_are_not() {
+        use super::super::deliveries::outcome_unknown;
+        assert!(outcome_unknown("native send outcome unknown: write timeout"));
+        assert!(outcome_unknown("Desktop write outcome unknown: timeout"));
+        assert!(!outcome_unknown("native connect timed out"));
+        assert!(!outcome_unknown("unknown session \"pi/x outcome unknown\""));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_started_is_dropped() {
+        let dir = TempDir::new();
+        let (rt, plugin, _sent) = runtime(&dir);
+        drop(plugin);
+        let result = rt.send("pi/sender", TARGET, "body", "", "").await.unwrap();
+        assert_eq!(result["status"], "dropped", "{result}");
+    }
+
+    /// A peer with this fingerprint on `LINK`, listing `pi/far`.
+    fn link_peer(rt: &Shared) -> String {
+        let device = "ab".repeat(32);
+        assert!(crate::relay::manifest::fingerprint(&device));
+        let mut state = rt.state.lock().unwrap();
+        let link = state.links.insert(LINK);
+        link.mesh_label = "peer".into();
+        link.mesh_fingerprint = device.clone();
+        link.connection.mesh_root = "cd".repeat(32);
+        link.connection.generation = 1;
+        link.connection.directory = vec![json!({"id":"pi/far","machine_id":"peer","name":"far one","harness":"pi","notify_idle":true})];
+        device
+    }
+
+    /// The level the session of `TARGET` announced in its hello.
+    fn speak(rt: &Shared, protocol: Option<u32>) {
+        let mut state = rt.state.lock().unwrap();
+        state.sessions.get_mut(TARGET).unwrap().value["_protocol"] = json!(protocol);
+    }
+
+    /// An extension older than protocol 8 refuses `id@fingerprint` as an
+    /// address, so its session keeps the bare id it can answer.
+    #[tokio::test]
+    async fn an_older_pi_session_gets_the_bare_reply_address_over_direct() {
+        for protocol in [None, Some(7)] {
+            let dir = TempDir::new();
+            std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+            let (rt, mut plugin, _sent) = runtime(&dir);
+            speak(&rt, protocol);
+            link_peer(&rt);
+            let lanes = engine::delivery_lanes(&rt);
+            let response = super::super::replay::direct(&rt, LINK, 1, &json!({"id":"rpc","message_id":"durable","to":TARGET,
+                "body":"body","reply_to":"pi/far","created_at_ms":1_000_000,"expires_at_ms":1_060_000}), &lanes).await;
+            assert_eq!(response["status"], "accepted", "{response}");
+            let plain = MeshDelivery {
+                from_link: LINK,
+                peer_label: "peer".into(),
+                replay: None,
+                frame: json!({"session_id":TARGET,"from":"pi/far","reply_to":"pi/far","body":"body","message_id":"plain"}),
+                webhook_ack: None,
+            };
+            let check = async {
+                for _ in 0..2 {
+                    let push = plugin.recv().await.unwrap();
+                    assert_eq!(push.value["reply_to"], "pi/far", "{protocol:?}: {}", push.value);
+                    assert_eq!(push.value["from"], "pi/far", "{protocol:?}: {}", push.value);
+                    push.written.unwrap().send(Ok(())).unwrap();
+                }
+            };
+            tokio::join!(deliver(rt.clone(), plain), check);
+        }
+    }
+
+    /// A webhook POST whose effect cannot be ruled out is `unknown`; one the
+    /// endpoint refused, or that never left, is `dropped`.
+    #[tokio::test]
+    async fn a_webhook_post_that_left_is_unknown_and_one_that_did_not_is_dropped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // One answer (`""` closes without one), then nothing listens: the
+        // retries are refused.
+        for (answer, want) in [(Some("500 Internal Server Error"), "unknown"), (Some(""), "unknown"), (Some("400 Bad Request"), "dropped"), (None, "dropped")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/hook", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let Some(answer) = answer else { return };
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                let reply = format!("HTTP/1.1 {answer}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                if !answer.is_empty() {
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let dir = TempDir::new();
+            let cfg = Config {
+                state_dir: dir.0.clone(),
+                endpoints: vec![super::super::config::Endpoint {
+                    name: "hook".into(), url, secret: "secret".into(), auth: "hmac".into(), relay_plaintext: false,
+                }],
+                ..Config::default()
+            };
+            let rt = engine::transport_runtime_on(cfg, Clock::manual_for_test());
+            rt.state.lock().unwrap().sessions.insert("pi/sender".into(), Session {
+                value: json!({"id":"pi/sender","harness":"pi"}),
+                owner: 1, epoch: 1, tx: mpsc::channel(1).0, disconnect: None,
+                caps: Default::default(), idle_since: None,
+            });
+            let result = rt.send("pi/sender", "webhook/hook", "body", "", "").await.unwrap();
+            assert_eq!(result["status"], want, "{answer:?}: {result}");
+            server.await.unwrap();
+        }
+    }
+
+    /// A local session with the same id as the sender must not get the reply.
+    #[tokio::test]
+    async fn direct_deliveries_name_the_device_of_their_reply_route() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+        let (rt, mut plugin, _sent) = runtime(&dir);
+        speak(&rt, Some(8));
+        let device = link_peer(&rt);
+        let lanes = engine::delivery_lanes(&rt);
+        for (mid, origin) in [("bare", "pi/far".to_string()), ("qualified", format!("pi/far@{device}"))] {
+            let response = super::super::replay::direct(&rt, LINK, 1, &json!({"id":"rpc","message_id":mid,"to":TARGET,
+                "body":"body","reply_to":origin,"created_at_ms":1_000_000,"expires_at_ms":1_060_000}), &lanes).await;
+            assert_eq!(response["status"], "accepted", "{response}");
+            let push = plugin.recv().await.unwrap();
+            // The durable ledger path names its injections itself.
+            assert!(str_field(&push.value, "message_id").starts_with("remote-"), "{}", push.value);
+            assert_eq!(push.value["reply_to"], format!("pi/far@{device}"), "{}", push.value);
+            assert_eq!(push.value["from"], format!("pi/far@{device}"), "{}", push.value);
+            push.written.unwrap().send(Ok(())).unwrap();
+        }
+        // The path without the durable ledger.
+        let delivery = MeshDelivery {
+            from_link: LINK,
+            peer_label: "peer".into(),
+            replay: None,
+            frame: json!({"session_id":TARGET,"from":"pi/far","reply_to":"pi/far","body":"body","message_id":"plain"}),
+            webhook_ack: None,
+        };
+        let check = async {
+            let push = plugin.recv().await.unwrap();
+            assert_eq!(push.value["reply_to"], format!("pi/far@{device}"), "{}", push.value);
+            assert_eq!(push.value["from"], format!("pi/far@{device}"), "{}", push.value);
+            push.written.unwrap().send(Ok(())).unwrap();
+        };
+        tokio::join!(deliver(rt.clone(), delivery), check);
+    }
+
+    /// The id a session was given to answer is also one it can watch.
+    #[tokio::test]
+    async fn an_idle_subscription_takes_a_device_qualified_id() {
+        let dir = TempDir::new();
+        let (rt, _plugin, _sent) = runtime(&dir);
+        let device = link_peer(&rt);
+        let (writer, mut requests) = mpsc::channel(8);
+        rt.state.lock().unwrap().links.get_mut(LINK).connection.writer = Some(writer);
+        let target = format!("pi/far@{device}");
+        tokio::select! {
+            result = rt.subscribe("pi/sender", &target) => panic!("no request to the peer: {result:?}"),
+            () = async {
+                while requests.recv().await.unwrap().value["type"] != "idle_subscribe" {}
+            } => {}
+        }
+    }
+
+    /// Only a Direct message that no worker took is proven unwritten: the
+    /// relay redelivers its own, and a started injection may have written.
+    #[tokio::test]
+    async fn abandoned_replay_items_are_dropped_only_when_nothing_was_written() {
+        use super::super::ingress::{Key, Lifetime, PathTaken, Semantics};
+        use super::super::replay::Verified;
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+        let (rt, _plugin, mut sent) = runtime(&dir);
+        let origin = "ab".repeat(32);
+        let link = super::super::mesh::transport::device_link(&origin).unwrap();
+        let (writer, mut receipts) = mpsc::channel(8);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let connection = &mut state.links.insert(link).connection;
+            connection.mesh_root = "cd".repeat(32);
+            connection.writer = Some(writer);
+        }
+        let lifetime: Lifetime = serde_json::from_value(json!({"created_at_ms":1_000_000,"expires_at_ms":1_060_000})).unwrap();
+        let direct = PathTaken::Direct { generation: 1, epoch: rt.persistence.epoch.to_string() };
+        let key = |id: &str| Key { root: "cd".repeat(32), origin: origin.clone(), id: id.into() };
+        let item = |id: &str, path: PathTaken| MeshDelivery {
+            from_link: link,
+            peer_label: "peer".into(),
+            replay: Some(Verified { key: key(id), path, lifetime }),
+            frame: json!({"session_id":TARGET,"message_id":id}),
+            webhook_ack: None,
+        };
+        let semantics = Semantics { target: TARGET, from: "", reply_to: "", mode: "", body: "body", lifetime };
+        rt.with_ingress(|db| db.reserve(key("started"), &semantics, direct.clone(), 1_000_000).map(drop))
+            .unwrap()
+            .unwrap();
+        let relay = PathTaken::Relay { scope: "scope".into(), generation: 1, recipient: "ef".repeat(32), commitment: [0; 32] };
+        abandon_deliveries(&rt, vec![item("started", direct.clone()), item("relayed", relay), item("queued", direct)]);
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(1), receipts.recv()).await.unwrap().unwrap().value;
+        assert_eq!((str_field(&receipt, "message_id"), str_field(&receipt, "status")), ("queued", "dropped"), "{receipt}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(receipts.try_recv().is_err());
+        assert!(sent.try_recv().is_err());
+    }
 }

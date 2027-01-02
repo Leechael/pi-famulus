@@ -554,6 +554,25 @@ describe("intercom behaviour", () => {
     await h.emit("session_shutdown", {});
   });
 
+  it("SendMessage passes a device-qualified reply address to the manager", async () => {
+    const sessions = [{ id: "pi/target-session", name: "self" }, { id: "pi/far", name: "far", machine_name: "laptop" }];
+    const h = harness({ reply: (req) => req.op === "list" ? { sessions } : undefined });
+    await h.emit("session_start", {});
+    const send = h.pi.tools.get("SendMessage");
+    const ids = ["pi", "claude", "codex"].map((harness) => `${harness}/far@${"ab".repeat(32)}`);
+    for (const [index, to] of ids.entries()) {
+      const sent = await send.execute(`qualified-${index}`, { to, message: "reply", notify_when_idle: true });
+      expect(sent.isError, sent.content[0].text).toBeUndefined();
+    }
+    for (const op of ["send", "subscribe_idle"]) {
+      expect(h.fake.requests.filter((req) => req.op === op).map((req) => req.to ?? req.target)).toEqual(ids);
+    }
+    // Anything but a whole fingerprint is still a name that must be listed.
+    const refused = await send.execute("short", { to: "pi/far@abab", message: "reply" });
+    expect(refused.content[0].text).toContain("unknown machine-qualified session");
+    await h.emit("session_shutdown", {});
+  });
+
   it("SendMessage describes exact reply addressing without trusting display names", () => {
     const h = harness();
     const { description } = h.pi.tools.get("SendMessage");

@@ -301,6 +301,19 @@ impl Native {
         let name = owner
             .and_then(|runtime| {
                 let state = runtime.state.lock().unwrap();
+                // A qualified origin is named by its own device's row only.
+                if let Some((id, device)) = super::split_id_label(origin) {
+                    return state
+                        .links
+                        .routed_directory_rows()
+                        .into_iter()
+                        .find(|(link, row)| {
+                            str_field(row, "id") == id
+                                && state.links.try_get(*link)
+                                    .is_some_and(|peer| peer.mesh_fingerprint == device)
+                        })
+                        .map(|(_, row)| str_field(&row, "name").to_string());
+                }
                 state
                     .aliases
                     .get(origin)
@@ -365,6 +378,21 @@ impl Native {
     #[cfg(unix)]
     pub fn reply_endpoint(&self, origin: &str) -> Result<Value, String> {
         alias::alias_endpoint(self, origin)
+    }
+    /// Reply aliases are published under bare ids. A device-qualified origin
+    /// may use one only while its bare id still leads to that device.
+    async fn alias_origin<'a>(&self, origin: &'a str) -> &'a str {
+        let runtime = self.owner.lock().unwrap().upgrade();
+        let (Some(runtime), Some((id, _))) = (runtime, super::split_id_label(origin)) else {
+            return origin;
+        };
+        let Ok((_, Some(device))) = runtime.resolve_with_link(origin).await else {
+            return origin;
+        };
+        match runtime.resolve_with_link(id).await {
+            Ok((_, Some(route))) if route == device => id,
+            _ => origin,
+        }
     }
     /// Directory rows and alias registries can publish before their reply
     /// endpoints are admitted; wait for startup instead of using the wrong socket.
@@ -455,7 +483,9 @@ impl Native {
                 // Refuse a bad mode before touching any socket.
                 super::check_from_mode(mode)?;
                 let sock = str_field(row, "_socket");
-                let reply = self.ready_reply_endpoint(origin).await?;
+                let reply = self
+                    .ready_reply_endpoint(self.alias_origin(origin).await)
+                    .await?;
                 let _guard = alias::alias_guard(self, &reply).await?;
                 validate_endpoint(row, None)?;
                 let mut stream = tokio::time::timeout(
@@ -1159,6 +1189,54 @@ mod tests {
         let text = native.peer_message("codex/target", "pi/named", "body");
         one_envelope(&text);
         assert!(text.contains("to=pi/named"), "{text}");
+    }
+
+    /// A reply alias is published under the bare id. A qualified origin may
+    /// use it only while that id still leads to the same device.
+    #[tokio::test]
+    async fn a_qualified_origin_keeps_its_alias_and_name_while_the_bare_id_is_that_device() {
+        let dir = crate::relay::tests::TempDir::new();
+        let runtime = crate::intercom::engine::transport_runtime_on(
+            crate::intercom::config::Config {
+                state_dir: dir.0.clone(),
+                ..Default::default()
+            },
+            crate::clock::Clock::manual_for_test(),
+        );
+        let device = "ab".repeat(32);
+        let link = crate::intercom::link::LinkId::Mesh([1; 32]);
+        {
+            let mut state = runtime.state.lock().unwrap();
+            let entry = state.links.insert(link);
+            entry.mesh_label = "peer".into();
+            entry.mesh_fingerprint = device.clone();
+            entry.connection.directory =
+                vec![json!({"id":"pi/far","machine_id":"peer","name":"far one","harness":"pi"})];
+        }
+        let native = &runtime.native;
+        *native.owner.lock().unwrap() = std::sync::Arc::downgrade(&runtime);
+        let origin = format!("pi/far@{device}");
+        assert_eq!(native.alias_origin(&origin).await, "pi/far");
+        let text = native.peer_message("codex/target", &origin, "body");
+        assert!(text.contains("from=\"far one\""), "{text}");
+        assert!(text.contains(&format!("to={origin}")), "{text}");
+
+        // A local session takes the bare id: the alias is now its alias.
+        runtime.state.lock().unwrap().sessions.insert(
+            "pi/far".into(),
+            crate::intercom::Session {
+                value: json!({"id":"pi/far","name":"local one","harness":"pi"}),
+                owner: 1,
+                epoch: 1,
+                tx: tokio::sync::mpsc::channel(1).0,
+                disconnect: None,
+                caps: Default::default(),
+                idle_since: None,
+            },
+        );
+        assert_eq!(native.alias_origin(&origin).await, origin);
+        let text = native.peer_message("codex/target", &origin, "body");
+        assert!(text.contains("from=\"far one\""), "{text}");
     }
 
     /// A session without the MCP tool has only this hint to answer with, so

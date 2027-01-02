@@ -4955,11 +4955,13 @@ async fn intercom_worker(
             port_rt = None;
             (unpublished_tx, unpublished) = idle_watch();
             if let Some(rt) = current {
+                let protocol = state.lock().unwrap().sessions.get(&session_id).and_then(|entry| entry.protocol);
                 let created = crate::intercom::port::Port::new(
                     rt.clone(),
                     crate::intercom::port::PortOrigin::Manager {
                         session_id: session_id.clone(),
                         pi_pid,
+                        protocol,
                         tx: push_tx.clone(),
                     },
                 );

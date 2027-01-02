@@ -288,13 +288,13 @@ fn p3_hello_protocol_and_status() {
     let mut a = home.connect();
     let hello = hello_v2(&mut a, "sess-p3", "/tmp/p3");
     assert_eq!(
-        hello["protocol"], 7,
+        hello["protocol"], 8,
         "hello reports maximum supported protocol"
     );
     let mut cli = home.connect();
     cli.hello_cli();
     let st = cli.request_ok(json!({"type":"status"}));
-    assert_eq!(st["protocol"], 7, "{st}");
+    assert_eq!(st["protocol"], 8, "{st}");
     let s = &st["sessions"][0];
     assert_eq!(
         (s["protocol"].as_u64(), s["extension_version"].as_str()),
@@ -479,7 +479,7 @@ fn e1_manager_writes_session_and_task_events() {
         .collect();
     let dt: Vec<&str> = daemon.iter().map(|e| e["type"].as_str().unwrap()).collect();
     assert_eq!(dt, ["daemon.start", "daemon.shutdown"]);
-    assert_eq!(daemon[0]["protocol"], 7);
+    assert_eq!(daemon[0]["protocol"], 8);
 }
 
 /// A gone parent is a crash when its pid is already dead, a shutdown
@@ -1981,7 +1981,7 @@ fn c6_status_counts_uptime_and_not_running() {
     // whose HEAD moved since the daemon binary was built.
     let version = concat!(env!("CARGO_PKG_VERSION"), "+", env!("PI_FAMULUS_GIT_SHA"));
     assert!(
-        s.contains(&format!("version:  {version} (protocol 7)")),
+        s.contains(&format!("version:  {version} (protocol 8)")),
         "{s}"
     );
     let bin = std::fs::canonicalize(BIN).unwrap();
@@ -2003,7 +2003,7 @@ fn c6_status_counts_uptime_and_not_running() {
     assert!(s.contains("agent tokens: 47 input / 9 output (cache read 24 / write 6) (1.5 output tok/s over 6000 ms of LLM time)"), "{s}");
     let out = cli_ok(&home, &["status", "--json"]);
     let v: Value = serde_json::from_str(&out.stdout).unwrap();
-    assert_eq!(v["protocol"], 7);
+    assert_eq!(v["protocol"], 8);
     assert_eq!(v["agent_counts"], json!({"running":0,"terminal":2}));
     assert_eq!(
         v["agent_tokens"],
@@ -2040,7 +2040,7 @@ fn c6_cli_hello_identifies_the_new_product() {
         session["extension_version"],
         format!("pi-famulus-cli/{version}")
     );
-    assert_eq!(session["protocol"], 7);
+    assert_eq!(session["protocol"], 8);
 }
 
 // ===========================================================================

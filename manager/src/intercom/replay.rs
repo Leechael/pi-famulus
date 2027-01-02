@@ -21,6 +21,8 @@ const COLLECT_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 6
 
 #[derive(Default)]
 pub(super) struct Ingress {
+    /// The mesh delivery queues, for `Runtime::drain`.
+    pub(super) lanes: std::sync::Weak<Lanes<MeshDelivery>>,
     pub(super) unavailable: bool,
     pub(super) direct_only_fallback: bool,
     changed: std::sync::Arc<tokio::sync::Notify>,
@@ -33,7 +35,7 @@ pub(super) struct Ingress {
 
 pub(super) struct Persistence {
     pub(super) ledger: std::sync::Mutex<Option<Ledger>>,
-    epoch: uuid::Uuid,
+    pub(super) epoch: uuid::Uuid,
     pub(super) receipts: tokio::sync::Notify,
 }
 
@@ -307,14 +309,12 @@ impl Runtime {
                     attempt: Some(attempt),
                 };
                 let attempt = guard.attempt.as_ref().unwrap();
-                // Keep the signed bare ids in the dedup digest shared with
-                // direct mesh. Expose a device-bound route only at injection.
-                let qualify = |id: &str| {
-                    if !id.is_empty() && matches!(verified.path, PathTaken::Relay { .. }) {
-                        format!("{id}@{}", verified.key.origin)
-                    } else {
-                        id.to_owned()
-                    }
+                // Keep the signed bare ids in the dedup digest shared by both
+                // paths. Expose a device-bound route only at injection.
+                let bare = !matches!(verified.path, PathTaken::Relay { .. }) && !takes_qualified_ids(&row);
+                let qualify = |id: &str| match bare {
+                    true => id.to_owned(),
+                    false => qualify(id, &verified.key.origin),
                 };
                 let from = if semantics.from.is_empty() { label.to_owned() } else { qualify(semantics.from) };
                 let local_frame = json!({"type":"deliver","session_id":target,
@@ -361,6 +361,22 @@ impl Runtime {
                 .await;
         }
         outcome
+    }
+}
+
+/// A pi extension older than protocol 8 refuses `id@fingerprint` as an
+/// address. `_protocol` is the level the session's hello announced.
+pub(super) fn takes_qualified_ids(row: &Value) -> bool {
+    super::str_field(row, "harness") != "pi" || row["_protocol"].as_u64().is_some_and(|level| level >= 8)
+}
+
+/// `id` as the route back to the device it came from. A bare id could be
+/// taken by a session of this machine that has the same one.
+pub(super) fn qualify(id: &str, device: &str) -> String {
+    if id.is_empty() || id.contains('@') {
+        id.to_owned()
+    } else {
+        format!("{id}@{device}")
     }
 }
 

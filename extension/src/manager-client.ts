@@ -23,7 +23,7 @@ const EXTENSION_VERSION = "0.2.11";
 export { EXTENSION_VERSION };
 // 6: hosted subagents. 7: the extension's messaging bridge (`intercom`
 // request plus `intercom`/`intercom_reset` events).
-const PROTOCOL = 7;
+const PROTOCOL = 8;
 const HELLO_TIMEOUT_MS = 5000;
 const RECONNECT_HELLO_TIMEOUT_MS = 25_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;

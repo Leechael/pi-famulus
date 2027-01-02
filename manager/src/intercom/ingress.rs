@@ -302,6 +302,19 @@ impl Ledger {
         Ok(())
     }
 
+    /// Whether an injection of this message was ever reserved here.
+    pub(super) fn holds(&self, key: &Key) -> Result<bool, Unavailable> {
+        self.db
+            .query_row(
+                "SELECT 1 FROM ingress WHERE root=?1 AND origin=?2 AND id=?3",
+                params![key.root, key.origin, key.id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(|_| Unavailable)
+    }
+
     pub(super) fn reserve(
         &mut self,
         key: Key,
