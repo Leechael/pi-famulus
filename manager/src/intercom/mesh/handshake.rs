@@ -1443,10 +1443,10 @@ tokio::task_local! {
 /// Whether a relay client offers the v2 wire protocol.
 pub(crate) fn offers_wire2() -> bool {
     #[cfg(test)]
-    if JSON_ONLY.try_with(|_| ()).is_ok() {
-        return false;
-    }
-    true
+    let json_only = JSON_ONLY.try_with(|_| ()).is_ok();
+    #[cfg(not(test))]
+    let json_only = false;
+    !json_only
 }
 
 /// An upgraded connection to a relay, before admission.
