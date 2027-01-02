@@ -375,6 +375,8 @@ pub(super) struct LinkState {
 #[derive(Default)]
 pub(super) struct ConnectionState {
     pub(super) writer: Option<mpsc::Sender<Push>>,
+    /// Of the socket `writer` leads to.
+    pub(super) traffic: std::sync::Arc<super::mesh::transport::Traffic>,
     pub(super) generation: u64,
     pub(super) pending: HashMap<(u64, String), oneshot::Sender<Value>>,
     pub(super) written: HashSet<(u64, String)>,

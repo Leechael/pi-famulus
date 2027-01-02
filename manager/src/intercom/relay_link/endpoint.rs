@@ -114,25 +114,30 @@ pub(super) async fn send(
     }
     let mid = rpc_id();
     let (tx, rx) = oneshot::channel();
+    let turn = Turn::new();
     h.commands
         .try_send(Command::Endpoint {
             target: Box::new(target),
             origin: origin.into(),
             mid: mid.clone(),
             body: body.into(),
+            turn: turn.clone(),
             result: tx,
         })
         .map_err(|_| "relay queue unavailable")?;
-    tokio::time::timeout(BUDGET, rx)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_else(|| {
-            Ok(json!({"message_id":mid,"status":"unknown","authority":"relay","last_hop":LAST_HOP,"error":"relay send outcome unknown"}))
-        })
+    match queued(turn, rx).await {
+        Queued::Answered(response) => response,
+        Queued::NotStarted => Ok(
+            json!({"message_id":mid,"status":"unavailable","authority":"relay","last_hop":LAST_HOP,"error":"relay send not started"}),
+        ),
+        Queued::Unknown => Ok(
+            json!({"message_id":mid,"status":"unknown","authority":"relay","last_hop":LAST_HOP,"error":"relay send outcome unknown"}),
+        ),
+    }
         .map_err(str::to_owned)
 }
 
+#[allow(clippy::too_many_arguments)] // The link's own state, and the queued command.
 pub(super) async fn submit(
     rt: &Runtime,
     h: &Handle,
@@ -165,7 +170,7 @@ pub(super) async fn submit(
     rt.with_ingress(|db| db.track_endpoint(&h.scope, &binding, origin, expiry, now))
         .map_err(|_| Invalid)?
         .map_err(|_| Invalid)?;
-    let status = match call(
+    let status = match call_send(
         client,
         Request::PlaintextEndpointSubmit {
             v: VERSION,

@@ -10,7 +10,7 @@ use super::identity::{
 };
 use crate::intercom::config::MeshPeer;
 use crate::intercom::engine::{self, BACKOFF_MIN};
-use crate::intercom::frame::MAX_FRAME;
+use crate::intercom::frame::{Backlog, MAX_FRAME};
 use crate::intercom::link::LinkId;
 use crate::intercom::{str_field, Shared, State};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify, Semaphore};
+use std::sync::atomic::Ordering;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
@@ -34,9 +35,19 @@ pub const PRE_ADMISSION_LIMIT: usize = 8;
 pub const PRE_ADMISSION_PER_SOURCE: usize = 2;
 /// Wait for a TLS ClientHello before spending the 15s handshake budget.
 pub const FIRST_BYTE_MS: u64 = 3_000;
-pub const PING_INTERVAL_MS: u64 = 20_000;
+/// A dead idle link is found within `PING_INTERVAL_MS + PONG_WAIT_MS`.
+pub const PING_INTERVAL_MS: u64 = 10_000;
+/// The silence that ends a link once a ping is out. Any frame or byte from the
+/// peer starts it again, and it does not run while our own writes are on the
+/// way (`Traffic`).
 pub const PONG_WAIT_MS: u64 = 20_000;
+/// A deadline looked at this long after it was due says that we were away
+/// (asleep, or stalled), not that the peer was silent.
+const LATE_TICK_MS: u64 = 1_000;
+/// The wait for the one ping sent to check a link after this machine woke up.
+const WAKE_PONG_WAIT_MS: u64 = 5_000;
 const PING_INTERVAL: Duration = Duration::from_millis(PING_INTERVAL_MS);
+#[cfg(test)]
 const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
@@ -58,10 +69,12 @@ const HEALTHY_SESSION_MS: u64 = 30_000;
 const SNAPSHOT_DEBOUNCE_MS: u64 = 250;
 const SNAPSHOT_REFRESH_MS: u64 = 3_000;
 /// How long a connection is still read after a newer one of the same device
-/// replaced it. It matches WRITE_TIMEOUT: a frame the peer queued before it
-/// learned of the replacement reaches the wire within that time, or its
-/// writer gives the socket up.
+/// replaced it. While bytes still arrive on it, a frame the peer queued before
+/// it learned of the replacement is on the way, and the wait starts again.
 pub const DRAIN_GRACE_MS: u64 = 5_000;
+/// The most a replaced connection is read: WRITE_TIMEOUT and MAX_FRAME at
+/// MIN_LINK_BYTES_PER_SEC, after which the peer's writer has given it up.
+const DRAIN_MOST_MS: u64 = 37_000;
 
 #[derive(Clone, Debug)]
 struct Arbitration {
@@ -103,6 +116,8 @@ pub(in crate::intercom) struct MeshLive {
     /// was last started for, while the root does not run under it yet.
     renewed_as: Option<String>,
     pub(in crate::intercom) reconnect_epoch: u64,
+    /// Counts the times this machine woke up (`Runtime::woke`).
+    pub(in crate::intercom) wake_epoch: u64,
     /// The addresses in the peer book or the configuration that are paused,
     /// and the fingerprints of the devices they belong to.
     pub(in crate::intercom) paused: HashSet<String>,
@@ -244,6 +259,7 @@ impl Default for MeshLive {
             renewed_as: None,
             root_device: None,
             reconnect_epoch: 0,
+            wake_epoch: 0,
             paused: HashSet::new(),
             redial: HashSet::new(),
             bound: None,
@@ -3412,6 +3428,46 @@ fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
     rt.state.lock().unwrap().links.try_send_all_mesh(frame);
 }
 
+/// What is known of the traffic of one connection.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    outflow: std::sync::Mutex<Backlog>,
+    /// Bytes read from the socket so far: a frame still arriving moves it.
+    pub(crate) inbound: Arc<std::sync::atomic::AtomicU64>,
+    /// The writer is in the middle of a frame.
+    writing: std::sync::atomic::AtomicBool,
+    /// Bytes written after the last ping.
+    since_ping: std::sync::atomic::AtomicU64,
+}
+
+impl Traffic {
+    /// Whether bytes are still on their way: ours out, or enough of the peer's
+    /// in since `heard`, which is moved up. A ping or a pong is not enough.
+    pub(crate) fn moving(&self, heard: &mut u64) -> bool {
+        let read = self.inbound.load(Ordering::Relaxed);
+        let arrived = read.saturating_sub(std::mem::replace(heard, read)) >= 4 * 1024;
+        arrived
+            || self.writing.load(Ordering::Relaxed)
+            || !self.outflow.lock().unwrap().remaining().is_zero()
+    }
+}
+
+#[cfg(test)]
+impl Traffic {
+    /// As if `bytes` had just been handed to the socket.
+    pub(crate) fn queued(&self, bytes: usize) {
+        self.outflow.lock().unwrap().add(bytes);
+    }
+}
+
+/// Counters say nothing of who was admitted: two admissions compare alike.
+impl PartialEq for Traffic {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Traffic {}
+
 /// The channel a link is written through. What is pushed to the writer of
 /// the link waits in it until the session of the link writes it.
 type Pushes = (
@@ -3421,6 +3477,31 @@ type Pushes = (
 
 fn pushes() -> Pushes {
     mpsc::channel(128)
+}
+
+/// The only writer of a connection. A write that fails or takes too long ends
+/// it, and the session with it.
+async fn write_frames(
+    mut sink: impl Sink<Message> + Unpin,
+    out: &mut mpsc::Receiver<Message>,
+    traffic: &Traffic,
+) {
+    while let Some(message) = out.recv().await {
+        let close = message.is_close();
+        let budget = WRITE_TIMEOUT + traffic.outflow.lock().unwrap().add(message.len());
+        if message.is_ping() {
+            traffic.since_ping.store(0, Ordering::Relaxed);
+        } else {
+            traffic.since_ping.fetch_add(message.len() as u64, Ordering::Relaxed);
+        }
+        traffic.writing.store(true, Ordering::Relaxed);
+        let written = tokio::time::timeout(budget, sink.send(message)).await;
+        traffic.writing.store(false, Ordering::Relaxed);
+        if !matches!(written, Ok(Ok(()))) || close
+        {
+            break;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // Keep authenticated peer/session provenance explicit at this transport seam.
@@ -3453,19 +3534,8 @@ async fn session(
     let (sink, incoming) = stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
     let mut writer = JoinSet::new();
-    writer.spawn(async move {
-        let mut sink = sink;
-        while let Some(message) = out_rx.recv().await {
-            let close = message.is_close();
-            if !matches!(
-                tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await,
-                Ok(Ok(()))
-            ) || close
-            {
-                break;
-            }
-        }
-    });
+    let traffic = admitted.traffic.clone();
+    writer.spawn(async move { write_frames(sink, &mut out_rx, &traffic).await });
     drive_session(
         rt,
         id,
@@ -3510,6 +3580,9 @@ async fn drive_session(
         + Unpin,
 ) {
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
+    let mut wake_epoch = rt.state.lock().unwrap().mesh.wake_epoch;
+    // The next ping is the check after a wake.
+    let mut waking = false;
     let mut stop = rt.stop.subscribe();
     let writer = SocketWriter {
         rt: &rt,
@@ -3517,6 +3590,7 @@ async fn drive_session(
         generation,
         out: out_tx,
         wake: &wake,
+        traffic: &admitted.traffic,
     };
     let superseded = || drains(&rt, id, generation);
     loop {
@@ -3537,6 +3611,7 @@ async fn drive_session(
             }
             if link.control_outbox.is_empty() {
                 link.connection.writer = Some(tx.clone());
+                link.connection.traffic = admitted.traffic.clone();
                 state.mesh.mesh_links = state.links.mesh_count();
                 break;
             }
@@ -3737,6 +3812,9 @@ async fn drive_session(
         .now_ms()
         .saturating_add(PING_INTERVAL.as_millis() as u64);
     let mut pong_deadline: Option<u64> = None;
+    let traffic = admitted.traffic.clone();
+    // `Traffic::inbound` when the pong deadline was last set.
+    let mut heard = 0;
     let mut ping_seq: u64 = 0;
     let mut inflight_ping: Option<(u64, std::time::Instant, u64)> = None;
     let mut rtt_probe_deadline: Option<u64> =
@@ -3745,6 +3823,8 @@ async fn drive_session(
     // Set once a newer connection of this device has the link. This one is
     // then only read, until its peer closes it or the grace period ends.
     let mut drain_until: Option<u64> = None;
+    // `Traffic::inbound` when that was last set, and the latest it may be.
+    let mut drain_heard = (0, 0);
     loop {
         // Made before the state is looked at: it also completes for a wake
         // that comes between that look and the wait below.
@@ -3761,6 +3841,14 @@ async fn drive_session(
             }
         }
         let now = rt.clock.now_ms();
+        let woke = rt.state.lock().unwrap().mesh.wake_epoch;
+        if woke != wake_epoch && drain_until.is_none() {
+            // Ask now whether the link still is; do not assume either way.
+            wake_epoch = woke;
+            waking = true;
+            pong_deadline = None;
+            ping_deadline = now;
+        }
         if drain_until.is_none() && stale_generation(&rt, peer_id, generation) {
             if !superseded() {
                 let _ = out_tx.try_send(Message::Close(None));
@@ -3770,6 +3858,16 @@ async fn drive_session(
             // What this connection has not written goes to the one in use.
             release_inbox(&rt, id, generation, &mut rx, None);
             drain_until = Some(now.saturating_add(DRAIN_GRACE_MS));
+            let read = admitted.traffic.inbound.load(std::sync::atomic::Ordering::Relaxed);
+            drain_heard = (read, now.saturating_add(DRAIN_MOST_MS));
+        }
+        if drain_until.is_some_and(|until| now >= until) {
+            let read = admitted.traffic.inbound.load(std::sync::atomic::Ordering::Relaxed);
+            let (heard, most) = drain_heard;
+            if read != heard && now < most {
+                drain_until = Some(now.saturating_add(DRAIN_GRACE_MS).min(most));
+                drain_heard = (read, most);
+            }
         }
         if drain_until.is_some_and(|until| now >= until || !superseded()) {
             let _ = out_tx.try_send(Message::Close(None));
@@ -3866,6 +3964,19 @@ async fn drive_session(
             // 1 ms would then start again and, on a clock that moves in
             // steps, end a whole step late each time that happens.
             _ = rt.clock.sleep_until("intercom-mesh-pong", pong_deadline.unwrap_or(u64::MAX)), if pong_deadline.is_some() => {
+                let now = rt.clock.now_ms();
+                let read = traffic.inbound.load(Ordering::Relaxed);
+                // The ping or its answer may still be on the way: behind a
+                // frame of ours, or behind one of the peer's that is arriving.
+                let waiting = read != heard
+                    || traffic.writing.load(Ordering::Relaxed)
+                    || !traffic.outflow.lock().unwrap().remaining().is_zero();
+                let late = pong_deadline.is_some_and(|due| now > due.saturating_add(LATE_TICK_MS));
+                if waiting || late {
+                    heard = read;
+                    pong_deadline = Some(now.saturating_add(PONG_WAIT_MS));
+                    continue;
+                }
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
@@ -3881,7 +3992,9 @@ async fn drive_session(
                 }
                 let sent_ms = rt.clock.now_ms();
                 inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
-                pong_deadline = Some(sent_ms.saturating_add(PONG_WAIT.as_millis() as u64));
+                heard = traffic.inbound.load(Ordering::Relaxed);
+                let wait = if std::mem::take(&mut waking) { WAKE_PONG_WAIT_MS } else { PONG_WAIT_MS };
+                pong_deadline = Some(sent_ms.saturating_add(wait));
             }
             _ = rt.clock.sleep("intercom-mesh-rtt-probe", until_rtt_probe.unwrap_or(Duration::from_secs(365 * 86400))), if rtt_probe_deadline.is_some() && pong_deadline.is_none() && drain_until.is_none() => {
                 ping_seq = ping_seq.wrapping_add(1);
@@ -3942,6 +4055,10 @@ async fn drive_session(
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
+                // Whatever the peer sends proves it is there.
+                if matches!(incoming, Some(Ok(_))) && pong_deadline.is_some() {
+                    pong_deadline = Some(rt.clock.now_ms().saturating_add(PONG_WAIT_MS));
+                }
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
                         // A replaced connection is not written; the socket
@@ -3963,6 +4080,8 @@ async fn drive_session(
                                         sent_at.elapsed().as_millis() as u64
                                     };
                                     inflight_ping = None;
+                                    let since = traffic.since_ping.load(Ordering::Relaxed);
+                                    traffic.outflow.lock().unwrap().confirm(since);
                                     if pong_deadline.is_some() {
                                         pong_deadline = None;
                                         ping_deadline = rt
@@ -4166,6 +4285,7 @@ struct SocketWriter<'a> {
     generation: u64,
     out: &'a mpsc::Sender<Message>,
     wake: &'a Notify,
+    traffic: &'a Traffic,
 }
 
 impl SocketWriter<'_> {
@@ -4173,7 +4293,9 @@ impl SocketWriter<'_> {
         let mut stop = self.rt.stop.subscribe();
         let reserve = self.out.reserve();
         tokio::pin!(reserve);
-        tokio::time::timeout(WRITE_TIMEOUT, async {
+        // Room comes when the frame being written is done.
+        let budget = WRITE_TIMEOUT + self.traffic.outflow.lock().unwrap().remaining();
+        tokio::time::timeout(budget, async {
             loop {
                 let changed = self.wake.notified();
                 tokio::pin!(changed);
@@ -6247,6 +6369,7 @@ mod tests {
             )
             .unwrap();
         let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
             peer_spki: spki.to_vec(),
             peer_name: "peer".into(),
             kind: super::CredentialKind::Member,
@@ -7394,6 +7517,7 @@ mod tests {
         let (out, _rx) = tokio::sync::mpsc::channel(2);
         let wake = tokio::sync::Notify::new();
         let writer = super::SocketWriter {
+            traffic: &Default::default(),
             rt: &rt,
             peer_id: TEST_PEER,
             generation: 1,
@@ -7431,6 +7555,7 @@ mod tests {
             connection.peer_not_after = u64::MAX;
         }
         let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
             peer_spki: vec![],
             peer_name: "peer".into(),
             kind: CredentialKind::First,
@@ -7604,10 +7729,33 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<super::Message>,
     ) {
+        drive_test_traffic(rt, local, work, peer, generation, room, pushes, Default::default(), incoming)
+    }
+
+    #[allow(clippy::too_many_arguments)] // What `drive_session` is given, as a test sets it.
+    fn drive_test_traffic(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        peer: [u8; 32],
+        generation: u64,
+        room: usize,
+        pushes: super::Pushes,
+        traffic: Arc<super::Traffic>,
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
         let (out, outgoing) = tokio::sync::mpsc::channel(room);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
             let admitted = super::super::handshake::Admitted {
+                traffic,
                 peer_spki: vec![],
                 peer_name: "trusted".into(),
                 kind: super::CredentialKind::First,
@@ -9158,6 +9306,7 @@ mod tests {
             ..Default::default()
         };
         let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
             peer_spki: vec![],
             peer_name: "trusted".into(),
             kind: super::CredentialKind::First,
@@ -9227,6 +9376,7 @@ mod tests {
             )
             .unwrap();
         let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
             peer_spki: spki.to_vec(),
             peer_name: "peer".into(),
             kind: super::CredentialKind::Member,
@@ -9314,6 +9464,7 @@ mod tests {
         let spki = peer.device.spki();
         let fp = super::fingerprint(spki);
         let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
             peer_spki: spki.to_vec(),
             peer_name: "peer".into(),
             kind: super::CredentialKind::First,
@@ -10394,6 +10545,7 @@ mod tests {
         let packet = |id: &str| super::json!({"type":"send","id":id}).into();
         let wake = rt.state.lock().unwrap().mesh.wake.clone();
         let writer = super::SocketWriter {
+            traffic: &Default::default(),
             rt: &rt,
             peer_id,
             generation: 1,
@@ -10436,6 +10588,7 @@ mod tests {
         let frame = super::json!({"type":"idle_cancel","subscription_id":"first"});
         let wake = rt.state.lock().unwrap().mesh.wake.clone();
         let writer = super::SocketWriter {
+            traffic: &Default::default(),
             rt: &rt,
             peer_id,
             generation: 1,
@@ -10504,6 +10657,7 @@ mod tests {
         let (out, mut out_rx) = tokio::sync::mpsc::channel(1);
         out.try_send(super::Message::Ping(vec![].into())).unwrap();
         let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
             peer_spki: vec![],
             peer_name: "trusted".into(),
             kind: super::CredentialKind::First,
@@ -12264,5 +12418,266 @@ mod tests {
             "nothing is dialled while the mesh is inactive"
         );
         stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// A socket that takes a frame at `rate` bytes a second.
+    fn slow_sink(
+        rate: u64,
+        taken: tokio::sync::mpsc::UnboundedSender<usize>,
+    ) -> std::pin::Pin<Box<dyn futures_util::Sink<super::Message, Error = std::convert::Infallible> + Send>> {
+        Box::pin(futures_util::sink::unfold(taken, move |taken, message: super::Message| async move {
+            let len = message.len();
+            tokio::time::sleep(Duration::from_millis(len as u64 * 1000 / rate)).await;
+            let _ = taken.send(len);
+            Ok(taken)
+        }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_one_mebibyte_frame_survives_a_slow_link() {
+        let (out, mut frames) = tokio::sync::mpsc::channel(4);
+        let (taken, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let writer = tokio::spawn(async move {
+            super::write_frames(slow_sink(40 * 1024, taken), &mut frames, &Default::default()).await
+        });
+        out.send(super::Message::Text("x".repeat(1 << 20).into())).await.unwrap();
+        out.send(super::Message::Ping(vec![0; 8].into())).await.unwrap();
+        assert_eq!(sent.recv().await, Some(1 << 20));
+        assert_eq!(sent.recv().await, Some(8));
+        drop(out);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_socket_still_ends_a_large_write() {
+        let (out, mut frames) = tokio::sync::mpsc::channel(4);
+        let (taken, _sent) = tokio::sync::mpsc::unbounded_channel();
+        out.send(super::Message::Text("x".repeat(1 << 20).into())).await.unwrap();
+        let started = tokio::time::Instant::now();
+        super::write_frames(slow_sink(1, taken), &mut frames, &Default::default()).await;
+        assert!(started.elapsed() <= super::WRITE_TIMEOUT + Duration::from_secs(32));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_body_over_a_slow_link_is_delivered_once_and_the_link_stays() {
+        let (root_rt, peer_rt, _, temp, tasks) = supervised_pair(&[]).await;
+        let port = bound_address(&root_rt).await.parse::<std::net::SocketAddr>().unwrap().port();
+        let slow = crate::intercom::weak_link::start(
+            ([127, 0, 0, 1], port).into(),
+            Duration::from_millis(50),
+            48 * 1024,
+        )
+        .await;
+        let mut plugin = add_session(&root_rt, "pi/target");
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = delivered.clone();
+        tokio::spawn(async move {
+            while let Some(push) = plugin.recv().await {
+                if push.value.to_string().len() > 900 * 1024 {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+        });
+        super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", &slow.addr.to_string(), "lan", 1)
+            .unwrap();
+        peer_rt.state.lock().unwrap().mesh.peers_wake.notify_one();
+        for rt in [&root_rt, &peer_rt] {
+            wait_for(|| (rt.state.lock().unwrap().mesh.mesh_links == 1).then_some(())).await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while peer_rt.resolve_with_link("pi/target").await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let generation = |rt: &Shared| {
+            rt.state.lock().unwrap().mesh.arbitration.values().map(|row| row.generation).collect::<Vec<_>>()
+        };
+        let before = generation(&peer_rt);
+        let result = peer_rt
+            .send("", "pi/target", &"x".repeat(900 * 1024), "", "")
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "accepted", "{result}");
+        // The answer says queued; the plugin is written to after it.
+        wait_for(|| (delivered.load(std::sync::atomic::Ordering::SeqCst) != 0).then_some(())).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(generation(&peer_rt), before, "the link was replaced");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// A session whose peer is the test: its ping is sent and unanswered.
+    struct Pinged {
+        clock: crate::clock::Clock,
+        peer: tokio::sync::mpsc::Sender<Result<super::Message, tokio_tungstenite::tungstenite::Error>>,
+        traffic: Arc<super::Traffic>,
+        driver: tokio::task::JoinHandle<()>,
+        temp: std::path::PathBuf,
+    }
+
+    async fn unanswered_ping() -> Pinged {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+        up(&rt);
+        let work = new_work(&rt);
+        let (peer, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let traffic = Arc::<super::Traffic>::default();
+        let (driver, mut outgoing) =
+            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), incoming);
+        let ping = super::PING_INTERVAL.as_millis() as u64;
+        armed(&clock, &[("intercom-mesh-ping", ping)]).await;
+        clock.manual().unwrap().advance(ping);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(outgoing.recv().await, Some(super::Message::Ping(_))) {}
+        })
+        .await
+        .expect("no ping");
+        tokio::spawn(async move { while outgoing.recv().await.is_some() {} });
+        let pinged = Pinged { clock, peer, traffic, driver, temp };
+        pinged.waiting(super::PONG_WAIT_MS).await;
+        pinged
+    }
+
+    impl Pinged {
+        async fn waiting(&self, left: u64) {
+            armed(&self.clock, &[("intercom-mesh-pong", left)]).await;
+        }
+        async fn closed(self) {
+            tokio::time::timeout(Duration::from_secs(2), self.driver)
+                .await
+                .expect("the link stayed")
+                .unwrap();
+            std::fs::remove_dir_all(self.temp).unwrap();
+        }
+        async fn stays(self) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!self.driver.is_finished(), "the link was closed");
+            self.driver.abort();
+            std::fs::remove_dir_all(self.temp).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dead_idle_link_is_found_in_thirty_seconds() {
+        const { assert!(super::PING_INTERVAL_MS + super::PONG_WAIT_MS <= 30_000) };
+    }
+
+    #[tokio::test]
+    async fn a_pong_slowed_by_a_weak_network_does_not_cost_the_link() {
+        let link = unanswered_ping().await;
+        // Retransmissions alone can take this long: nothing at all arrives.
+        // In steps, so that no tick of our own comes late.
+        for _ in 0..3 {
+            link.clock.manual().unwrap().advance(5_000);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_peer_is_dropped_when_the_pong_is_overdue() {
+        let link = unanswered_ping().await;
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.closed().await;
+    }
+
+    #[tokio::test]
+    async fn any_frame_from_the_peer_proves_it_alive() {
+        let link = unanswered_ping().await;
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS - 1000);
+        link.peer.send(Ok(super::Message::Pong(vec![0; 8].into()))).await.unwrap();
+        link.waiting(super::PONG_WAIT_MS).await;
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS - 1000);
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn a_frame_still_arriving_proves_the_peer_alive() {
+        let link = unanswered_ping().await;
+        link.traffic.inbound.fetch_add(16 * 1024, std::sync::atomic::Ordering::Relaxed);
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.waiting(super::PONG_WAIT_MS).await;
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn a_ping_behind_our_own_large_frame_is_not_overdue() {
+        let link = unanswered_ping().await;
+        link.traffic.outflow.lock().unwrap().add(1 << 20);
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.waiting(super::PONG_WAIT_MS).await;
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_tick_of_our_own_is_not_silence_of_the_peer() {
+        let link = unanswered_ping().await;
+        // Asleep for a minute: the deadline is long past when we look.
+        link.clock.manual().unwrap().advance(60_000);
+        link.waiting(super::PONG_WAIT_MS).await;
+        // Still silent afterwards: now it counts.
+        link.clock.manual().unwrap().advance(super::PONG_WAIT_MS);
+        link.closed().await;
+    }
+
+    /// The session of `unanswered_ping`, before its first ping is due.
+    async fn idle_link() -> (Shared, Pinged, tokio::sync::mpsc::Receiver<super::Message>) {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+        up(&rt);
+        let work = new_work(&rt);
+        let (peer, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let traffic = Arc::<super::Traffic>::default();
+        let (driver, outgoing) =
+            drive_test_traffic(&rt, local, work, TEST_PEER, 1, 64, super::pushes(), traffic.clone(), incoming);
+        armed(&clock, &[("intercom-mesh-ping", super::PING_INTERVAL_MS)]).await;
+        (rt, Pinged { clock, peer, traffic, driver, temp }, outgoing)
+    }
+
+    async fn pinged_at_once(outgoing: &mut tokio::sync::mpsc::Receiver<super::Message>) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(super::Message::Ping(payload)) = outgoing.recv().await {
+                    return payload.to_vec();
+                }
+            }
+        })
+        .await
+        .expect("no ping on wake")
+    }
+
+    #[tokio::test]
+    async fn waking_asks_a_healthy_link_and_keeps_it() {
+        let (rt, link, mut outgoing) = idle_link().await;
+        rt.woke();
+        let ping = pinged_at_once(&mut outgoing).await;
+        link.peer.send(Ok(super::Message::Pong(ping.into()))).await.unwrap();
+        armed(&link.clock, &[("intercom-mesh-ping", super::PING_INTERVAL_MS)]).await;
+        link.stays().await;
+    }
+
+    #[tokio::test]
+    async fn waking_finds_a_dead_link_within_the_pong_wait() {
+        let (rt, link, mut outgoing) = idle_link().await;
+        rt.woke();
+        pinged_at_once(&mut outgoing).await;
+        link.waiting(super::WAKE_PONG_WAIT_MS).await;
+        link.clock.manual().unwrap().advance(super::WAKE_PONG_WAIT_MS);
+        link.closed().await;
     }
 }

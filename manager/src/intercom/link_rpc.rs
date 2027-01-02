@@ -1,6 +1,8 @@
+use std::sync::{atomic::Ordering, Arc};
 use super::{
-    frame::MAX_FRAME,
+    frame::{transfer_time, MAX_FRAME},
     link::{log_lost_receipt, LinkId, LinkState, RECEIPTS_HELD},
+    mesh::transport::Traffic,
     str_field, Runtime, State,
 };
 use serde_json::{json, Value};
@@ -206,6 +208,27 @@ pub(super) fn status_from_call_error(error: &str) -> &'static str {
     }
 }
 
+const ACK_WAIT: Duration = Duration::from_secs(15);
+
+/// Ends when the answer to a request is overdue. It has `ACK_WAIT` and the
+/// transfer time of the request, and longer while the link is still moving
+/// bytes: the request may wait behind a large frame of ours, and the answer
+/// behind one of the peer's. No longer than a transfer may add.
+async fn ack_overdue(rt: &Runtime, traffic: Arc<Traffic>, request_len: usize) {
+    let now = rt.clock.now_ms();
+    let most = now.saturating_add((ACK_WAIT + transfer_time(2 * MAX_FRAME)).as_millis() as u64);
+    let mut heard = traffic.inbound.load(Ordering::Relaxed);
+    let mut wait = ACK_WAIT + transfer_time(request_len);
+    loop {
+        rt.clock.sleep("intercom-send-ack", wait).await;
+        let left = most.saturating_sub(rt.clock.now_ms());
+        if left == 0 || !traffic.moving(&mut heard) {
+            return;
+        }
+        wait = Duration::from_millis(left.min(5_000));
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Keep link selection explicit at the transport boundary.
 pub(super) async fn send_on(
     rt: &Runtime,
@@ -343,6 +366,8 @@ pub(super) async fn call_on(
 ) -> Result<Value, String> {
     let id = uuid::Uuid::new_v4().to_string();
     req["id"] = json!(id);
+    let request_len = req.to_string().len();
+    let traffic;
     let (tx, rx) = oneshot::channel();
     let writer = {
         let mut state = rt.state.lock().unwrap();
@@ -355,6 +380,7 @@ pub(super) async fn call_on(
             return Err("link connection changed before send".into());
         }
         let writer = connection.writer.clone().ok_or("not connected to peer")?;
+        traffic = connection.traffic.clone();
         connection.pending.insert((generation, id.clone()), tx);
         writer
     };
@@ -384,7 +410,7 @@ pub(super) async fn call_on(
                 Ok(v) => Ok(v),
                 Err(_) => Err("peer send outcome unknown".into()),
             },
-            _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => {
+            _ = ack_overdue(rt, traffic, request_len) => {
                 Err("peer send outcome unknown".into())
             }
         }
@@ -419,7 +445,8 @@ pub(super) async fn device_attempt(
     };
     let id = uuid::Uuid::new_v4().to_string();
     request["id"] = json!(id);
-    if request.to_string().len() > MAX_FRAME {
+    let request_len = request.to_string().len();
+    if request_len > MAX_FRAME {
         return unavailable("encoded send frame exceeds limit");
     }
     #[cfg(not(test))]
@@ -431,6 +458,7 @@ pub(super) async fn device_attempt(
     };
     let (tx, rx) = oneshot::channel();
     let (loss, mut certificate) = oneshot::channel();
+    let traffic;
     let generation = {
         let mut state = rt.state.lock().unwrap();
         if *rt.stop.borrow() || *rt.closing.borrow() {
@@ -451,6 +479,7 @@ pub(super) async fn device_attempt(
             return unavailable("direct route root mismatch");
         }
         let generation = connection.generation;
+        traffic = connection.traffic.clone();
         match selected {
             None => return unavailable("direct route changed before admission"),
             Some(expected) if expected != generation => return NoWrite,
@@ -494,7 +523,7 @@ pub(super) async fn device_attempt(
             Ok(reply) => Reply(reply),
             Err(_) => unknown(),
         },
-        _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => unknown(),
+        _ = ack_overdue(rt, traffic, request_len) => unknown(),
     }
 }
 

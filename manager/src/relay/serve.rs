@@ -22,6 +22,7 @@ use super::store::{
 };
 use super::wire::{self, Hello, Outcome, Ready, Reply, Request};
 use crate::clock::Clock;
+use crate::intercom::frame::{transfer_time, Backlog, MAX_FRAME};
 use crate::intercom::mesh::handshake::{
     base64_encode, rpk_server_config, valid_websocket_request, MeshStream, PreWebSocket, RelayTls,
 };
@@ -222,6 +223,7 @@ impl ReceiptPolicyScan {
 }
 
 struct ConnectionPushState {
+    backlog: Backlog,
     retired: watch::Receiver<bool>,
     delivery: DeliveryPolicyScan,
     receipt: ReceiptPolicyScan,
@@ -2262,7 +2264,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
         let relay = self.clone();
         let req_nonce = auth.nonce;
-        let write_time = self.http_write_time;
+        // Room in the queue comes when a whole frame ahead has left.
+        let write_time = self.http_write_time + transfer_time(MAX_FRAME);
         tokio::spawn(async move {
             // A peer that stops reading loses the response, not the items: the
             // next receive releases whatever it did not acknowledge.
@@ -3016,6 +3019,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     ) {
         let mut poll_at = Instant::now() + POLL_TIME;
         let mut push_state = ConnectionPushState {
+            backlog: Backlog::default(),
             retired,
             delivery: DeliveryPolicyScan::new(),
             receipt: ReceiptPolicyScan::new(),
@@ -3031,7 +3035,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 _ = tokio::time::sleep_until(ping_at) => {
                     ping_seq += 1;
                     ping_at = Instant::now() + PING_TIME;
-                    if !write(&mut socket, Message::Ping(ping_seq.to_be_bytes().to_vec().into())).await {
+                    if !write(&mut socket, &mut push_state.backlog, Message::Ping(ping_seq.to_be_bytes().to_vec().into())).await {
                         return;
                     }
                     continue;
@@ -3062,7 +3066,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     if !self.generation_current(slot, generation).await
                         || self.now() >= expires
                         || !self.policy.active(principal)
-                        || !self.established_write(&mut socket, frame, &mut push_state.retired).await
+                        || !self.established_write(&mut socket, frame, &mut push_state).await
                     {
                         return;
                     }
@@ -3094,7 +3098,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 }
                 Some(Ok(text @ Message::Text(_))) => {
                     let Some(request) = Request::decode(text) else {
-                        let _ = write(&mut socket, wire::protocol_close()).await;
+                        let _ = write(&mut socket, &mut push_state.backlog, wire::protocol_close()).await;
                         return;
                     };
                     let id = request.id().to_owned();
@@ -3131,7 +3135,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         || self.now() >= expires
                         || !self.policy.active(principal)
                         || !self
-                            .established_write(&mut socket, reply, &mut push_state.retired)
+                            .established_write(&mut socket, reply, &mut push_state)
                             .await
                     {
                         return;
@@ -3145,7 +3149,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     }
                 }
                 Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
-                    let _ = write(&mut socket, wire::protocol_close()).await;
+                    let _ = write(&mut socket, &mut push_state.backlog, wire::protocol_close()).await;
                     return;
                 }
                 _ => return,
@@ -3278,7 +3282,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     .min(lease.credential().not_after_ms)
             || !self.policy.active(principal)
             || !self
-                .established_write(socket, frame, &mut state.retired)
+                .established_write(socket, frame, state)
                 .await
         {
             // Fenced disconnect clears any still-owned claim; a replacement
@@ -3385,7 +3389,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             || self.now() >= lease.credential().not_after_ms
             || !self.policy.active(principal)
             || !self
-                .established_write(socket, frame, &mut state.retired)
+                .established_write(socket, frame, state)
                 .await
         {
             return false;
@@ -3404,17 +3408,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         &self,
         socket: &mut MeshStream,
         frame: Message,
-        retired: &mut watch::Receiver<bool>,
+        push: &mut ConnectionPushState,
     ) -> bool {
         tokio::select! {
             biased;
-            _ = retired.changed() => false,
+            _ = push.retired.changed() => false,
             result = async {
                 #[cfg(test)]
                 if !self.observer.write_gate.pass().await {
                     return false;
                 }
-                write(socket, frame).await
+                write(socket, &mut push.backlog, frame).await
             } => result,
         }
     }
@@ -3750,9 +3754,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     }
 }
 
-async fn write(socket: &mut MeshStream, frame: Message) -> bool {
+async fn write(socket: &mut MeshStream, backlog: &mut Backlog, frame: Message) -> bool {
+    let budget = WRITE_TIME + backlog.add(frame.len());
     matches!(
-        timeout_at(Instant::now() + WRITE_TIME, socket.send(frame)).await,
+        timeout_at(Instant::now() + budget, socket.send(frame)).await,
         Ok(Ok(()))
     )
 }
@@ -3815,7 +3820,9 @@ async fn collect_limited(
     let mut body = Limited::new(body, limit);
     let mut collected = Vec::new();
     loop {
-        let frame = match timeout_at(deadline, body.frame()).await {
+        // A body that keeps coming at the minimum rate is given its time.
+        let until = deadline + transfer_time(collected.len());
+        let frame = match timeout_at(until, body.frame()).await {
             Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
             Ok(None) => return Ok(collected),
             Ok(Some(Err(_))) => return Err(StatusCode::PAYLOAD_TOO_LARGE),

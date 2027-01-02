@@ -26,12 +26,15 @@ pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 pub(crate) fn next_backoff(cur: Duration) -> (Duration, Duration) {
     let cur = cur.clamp(BACKOFF_MIN, BACKOFF_MAX);
+    (jitter(cur), (cur * 2).min(BACKOFF_MAX))
+}
+
+/// A quarter either way, so that peers that lost a link together do not all
+/// come back together.
+pub(crate) fn jitter(delay: Duration) -> Duration {
     let bytes = *uuid::Uuid::new_v4().as_bytes();
     let random = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as f64 / u64::MAX as f64;
-    (
-        Duration::from_secs_f64(cur.as_secs_f64() * (0.75 + random * 0.5)),
-        (cur * 2).min(BACKOFF_MAX),
-    )
+    Duration::from_secs_f64(delay.as_secs_f64() * (0.75 + random * 0.5))
 }
 
 #[cfg(test)]

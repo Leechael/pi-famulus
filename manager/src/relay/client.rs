@@ -24,6 +24,8 @@ use crate::intercom::mesh::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use crate::intercom::frame::transfer_time;
+use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::{
@@ -44,6 +46,9 @@ const OHTTP_MAX_PENDING_ACKS: usize = 512;
 const UNSUPPORTED_LIMIT: u32 = 2;
 /// How long errors that may pass have to last before `auto` mode polls. Longer
 /// once streaming has worked. Well below `SESSION_SILENCE` in any case.
+/// TCP, TLS, upgrade and hello together (docs: relay client budgets).
+const DIAL_TIME: Duration = Duration::from_secs(15);
+const OHTTP_REQUEST_TIME: Duration = Duration::from_secs(35);
 const NEW_STREAM_PATIENCE: Duration = Duration::from_secs(5);
 const PROVEN_STREAM_PATIENCE: Duration = Duration::from_secs(15);
 /// When `auto` mode tries streaming again. Doubles with each failure.
@@ -165,6 +170,8 @@ pub(crate) struct Client {
     in_flight: bool,
     inflight_ping: Option<(u64, Instant)>,
     last_rtt_ms: Option<u64>,
+    /// Bytes read from the socket so far; stays 0 over OHTTP.
+    inbound: Arc<AtomicU64>,
 }
 
 #[cfg(test)]
@@ -263,6 +270,10 @@ impl Client {
         Self::dial_with_authority(url, pin, root, device, credential, false).await
     }
 
+    pub(crate) fn inbound(&self) -> Arc<AtomicU64> {
+        self.inbound.clone()
+    }
+
     pub(crate) fn tls_kx(&self) -> &str {
         &self.tls_kx
     }
@@ -283,7 +294,7 @@ impl Client {
         credential: &[u8],
         authority: bool,
     ) -> Result<Self, DialError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let authority_host = url
             .as_str()
             .strip_prefix("wss://")
@@ -298,7 +309,7 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx) =
+            let (mut ws, tls_kx, inbound) =
                 dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
                     .await
                     .map_err(|err| {
@@ -351,6 +362,7 @@ impl Client {
                 in_flight: false,
                 inflight_ping: None,
                 last_rtt_ms: None,
+                inbound,
             })
         })
         .await
@@ -365,7 +377,7 @@ impl Client {
         credential: &[u8],
         authority: bool,
     ) -> Result<Self, DialError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let authority_host = url
             .host_str()
             .ok_or(DialError::Transport)?
@@ -385,7 +397,7 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx) =
+            let (mut ws, tls_kx, inbound) =
                 dial_https_relay_with_kx(tcp, authority_host, host_header, deadline)
                     .await
                     .map_err(|_| DialError::Transport)?;
@@ -408,6 +420,7 @@ impl Client {
                 in_flight: false,
                 inflight_ping: None,
                 last_rtt_ms: None,
+                inbound,
             })
         })
         .await
@@ -423,7 +436,7 @@ impl Client {
         credential: &[u8],
         authority_host: &str,
     ) -> Result<Self, DialError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|_| DialError::Transport)?;
@@ -449,6 +462,7 @@ impl Client {
             in_flight: false,
             inflight_ping: None,
             last_rtt_ms: None,
+            inbound: Arc::default(),
         })
     }
 
@@ -462,7 +476,7 @@ impl Client {
         presentation_kind: &str,
         authority_host: &str,
     ) -> Result<Vec<u8>, OnboardingError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DIAL_TIME;
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|_| OnboardingError::Transport)?;
@@ -523,7 +537,7 @@ impl Client {
         presentation_kind: &str,
         https: bool,
     ) -> Result<Vec<u8>, OnboardingError> {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + DIAL_TIME;
         let authority_host = url
             .as_str()
             .strip_prefix("wss://")
@@ -542,7 +556,7 @@ impl Client {
                 .await
                 .map_err(|_| OnboardingError::Transport)?;
             let mut ws = if https {
-                let (mut ws, _) = dial_https_relay_with_kx(tcp, host, authority_host, deadline)
+                let (mut ws, ..) = dial_https_relay_with_kx(tcp, host, authority_host, deadline)
                     .await
                     .map_err(|_| OnboardingError::Transport)?;
                 app_auth_hello(
@@ -562,7 +576,7 @@ impl Client {
                 })?;
                 ws
             } else {
-                let (ws, _) = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
+                let (ws, ..) = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
                     .await
                     .map_err(|err| {
                         if matches!(err, HandshakeError::UnexpectedPeer) {
@@ -756,6 +770,7 @@ impl Client {
             in_flight: false,
             inflight_ping: None,
             last_rtt_ms: Some(rtt_ms),
+            inbound: Arc::default(),
         })
     }
 
@@ -1284,7 +1299,7 @@ fn now_ms() -> u64 {
 fn build_ohttp_http_client(https_only: bool) -> Result<reqwest::Client, DialError> {
     crate::intercom::config::http_client()
         .https_only(https_only)
-        .timeout(Duration::from_secs(35))
+        .timeout(OHTTP_REQUEST_TIME)
         .build()
         .map_err(|_| DialError::Transport)
 }
@@ -1469,6 +1484,7 @@ async fn ohttp_signed_post_raw(
         let resp = http
             .post(ohttp_relay)
             .header(reqwest::header::CONTENT_TYPE, http_api::CT_OHTTP_REQ)
+            .timeout(OHTTP_REQUEST_TIME + transfer_time(enc_req.len()))
             .body(enc_req)
             .send()
             .await

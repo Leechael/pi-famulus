@@ -1052,3 +1052,288 @@ async fn a_device_the_relay_does_not_list_is_reached_over_its_direct_link() {
     relay.stop().await;
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn an_rpc_outlasts_a_relay_that_answers_after_six_seconds() {
+    let fixture = Fixture::start().await;
+    let mut client = crate::relay::client::Client::connect(
+        fixture.addr,
+        fixture.pin,
+        fixture.mesh.authority.root_spki(),
+        &fixture.mesh.device,
+        fixture.mesh.credential.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (arrived, release) = fixture.request_gate.arm();
+    let held = async {
+        arrived.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        release.send(true).unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        call(
+            &mut client,
+            Request::List {
+                v: VERSION,
+                id: rpc_id(),
+            },
+        ),
+        held
+    );
+    assert!(matches!(outcome, Ok(Outcome::List { .. })));
+}
+
+/// A listing is answered behind the delivery the relay is writing.
+#[tokio::test]
+async fn an_rpc_waits_while_a_large_delivery_is_still_arriving() {
+    use crate::relay::{client::Client, submission::Submission, tests::delivery_wire::add_member};
+    let mut fixture = Fixture::start().await;
+    let (sender, member) = add_member(&mut fixture, "sender");
+    let root = fixture.mesh.authority.root_spki().to_vec();
+    let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, 40 * 1024).await;
+    let mut rx = Client::connect(
+        slow.addr,
+        fixture.pin,
+        &root,
+        &fixture.mesh.device,
+        fixture.mesh.credential.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut tx = Client::connect(fixture.addr, fixture.pin, &root, &sender.device, member.as_bytes())
+        .await
+        .unwrap();
+    crate::relay::tests::delivery_wire::publish_pair(&fixture, &mut tx, &mut rx, &sender.device, member.as_bytes()).await;
+    let routing = Routing {
+        message_id: rpc_id(),
+        expected_recipient_device_id: identity::fingerprint(fixture.mesh.device.spki()),
+        to_session: TARGET.into(),
+        from_session: None,
+        reply_to: None,
+        from_mode: "prompting".into(),
+        created_at_ms: NOW,
+        expires_at_ms: NOW + 10_000,
+    };
+    let submission =
+        Submission::sign(&root, &sender.device, member.as_bytes(), routing, &vec![7; 600 * 1024]).unwrap();
+    let sent = call(
+        &mut tx,
+        Request::Send {
+            v: VERSION,
+            id: rpc_id(),
+            submission,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(sent, Outcome::Accepted { .. }));
+    // The relay pushes on its next poll; ask once it is on its way.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let listed = call(
+        &mut rx,
+        Request::List {
+            v: VERSION,
+            id: rpc_id(),
+        },
+    )
+    .await;
+    assert!(matches!(listed, Ok(Outcome::List { .. })));
+}
+
+/// A relay link of a manager, through a proxy that can go dark.
+async fn linked_through_a_proxy() -> (Fixture, Shared, Running, crate::intercom::weak_link::WeakLink, crate::relay::tests::TempDir) {
+    let mut fixture = Fixture::start().await;
+    let (joined, member) = crate::relay::tests::delivery_wire::add_member(&mut fixture, "woken");
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, _plugin) = manager(&dir.0, TARGET);
+    let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, 0).await;
+    let running = attach(
+        &rt,
+        Arc::new(Peer {
+            addr: slow.addr,
+            pin: fixture.pin,
+            root: fixture.mesh.authority.root_spki().to_vec(),
+            device: Arc::new(joined.device),
+            credential: member.as_bytes().to_vec(),
+            fixture_key: FIXTURE_KEY,
+            ohttp: None,
+        }),
+    )
+    .await
+    .unwrap();
+    // Let the link's task start: it notes the wake count it starts with.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (fixture, rt, running, slow, dir)
+}
+
+fn relay_up(rt: &Shared) -> bool {
+    rt.state.lock().unwrap().incoming.replay.relay.is_some()
+}
+
+#[tokio::test]
+async fn waking_keeps_a_healthy_relay_link() {
+    let (_fixture, rt, running, _slow, _dir) = linked_through_a_proxy().await;
+    rt.woke();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(relay_up(&rt));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn waking_drops_a_dead_relay_link_promptly() {
+    let (_fixture, rt, running, slow, _dir) = linked_through_a_proxy().await;
+    slow.dark.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.woke();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while relay_up(&rt) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the dead link stayed");
+    running.stop().await;
+}
+
+/// Two managers on one relay, and the address the first sends to.
+async fn a_relay_pair() -> (Fixture, [Shared; 2], [Running; 2], String, mpsc::Receiver<LocalPush>) {
+    let mut fixture = Fixture::start().await;
+    let (a, am) = crate::relay::tests::delivery_wire::add_member(&mut fixture, "queue-sender");
+    let (b, bm) = crate::relay::tests::delivery_wire::add_member(&mut fixture, "queue-recipient");
+    let to = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
+    let (tx_mgr, _) = manager(&fixture.temp.0.join("tx"), SOURCE);
+    let (rx_mgr, plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+    let peer = |device, credential| {
+        Arc::new(Peer {
+            addr: fixture.addr,
+            pin: fixture.pin,
+            root: fixture.mesh.authority.root_spki().to_vec(),
+            device: Arc::new(device),
+            credential,
+            fixture_key: FIXTURE_KEY,
+            ohttp: None,
+        })
+    };
+    let receiver = attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec())).await.unwrap();
+    let sender = attach(&tx_mgr, peer(a.device, am.as_bytes().to_vec())).await.unwrap();
+    receiver.refresh().await.unwrap();
+    sender.refresh().await.unwrap();
+    (fixture, [tx_mgr, rx_mgr], [sender, receiver], to, plugin)
+}
+
+#[tokio::test]
+async fn a_send_taken_near_the_end_of_its_wait_has_the_whole_budget_of_an_rpc() {
+    let (fixture, [tx, _rx], [sender, _receiver], to, _plugin) = a_relay_pair().await;
+    let stalled = sender.stall();
+    let sent = tokio::spawn(async move { tx.send(SOURCE, &to, "body", "", "bypass").await });
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let (arrived, release) = fixture.request_gate.arm();
+    stalled.send(()).unwrap();
+    arrived.await.unwrap();
+    // More than was left of the wait in the queue.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    release.send(true).unwrap();
+    let sent = sent.await.unwrap().unwrap();
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    assert!(relay_up(&_rx), "the link was dropped");
+    sender.refresh().await.expect("the link was dropped");
+}
+
+#[tokio::test]
+async fn a_send_that_never_left_the_queue_is_reported_as_not_sent() {
+    let (fixture, [tx, _rx], [sender, _receiver], to, _plugin) = a_relay_pair().await;
+    let stalled = sender.stall();
+    // An extension of the previous version gives up on a request after 30s.
+    let sent = tokio::time::timeout(
+        Duration::from_secs(16),
+        tx.send(SOURCE, &to, "body", "", "bypass"),
+    )
+    .await
+    .expect("no answer while the link was busy")
+    .unwrap();
+    assert_eq!(sent["status"], "unavailable", "{sent}");
+    let (mut arrived, _release) = fixture.request_gate.arm();
+    stalled.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(arrived.try_recv().is_err(), "a send given up on was made");
+}
+
+/// A send over a Direct link that has not been answered: the link, and the
+/// request it was given.
+async fn an_unanswered_direct_send(
+    dir: &Path,
+) -> (Shared, LinkId, tokio::task::JoinHandle<Value>, Value, [mpsc::Receiver<LocalPush>; 2]) {
+    let (rt, plugin) = manager(dir, SOURCE);
+    let (link, mut writer) = install_mesh(&rt, &[21; 32], &[9; 32], "direct", "pi/direct");
+    let sending = rt.clone();
+    let sent = tokio::spawn(async move {
+        sending.send(SOURCE, "pi/direct", "body", "", "bypass").await.unwrap()
+    });
+    let request = next(&mut writer).await.value;
+    (rt, link, sent, request, [plugin, writer])
+}
+
+/// Move the clock by `ms`, once the wait for the answer is armed.
+async fn pass_ack_wait(rt: &Shared, ms: u64) {
+    let manual = rt.clock.manual().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !manual.status().pending.iter().any(|timer| timer.label == "intercom-send-ack") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("not waiting for the answer");
+    manual.advance(ms);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+fn traffic(rt: &Shared, link: LinkId) -> Arc<crate::intercom::mesh::transport::Traffic> {
+    rt.state.lock().unwrap().links.try_get(link).unwrap().connection.traffic.clone()
+}
+
+fn accept(rt: &Shared, link: LinkId, request: &Value) {
+    ack(
+        rt,
+        link,
+        json!({"type":"send","id":request["id"],"rpc_reply":true,"message_id":request["message_id"],"status":"accepted"}),
+    );
+}
+
+#[tokio::test]
+async fn a_small_send_behind_a_large_one_waits_for_it() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, link, sent, request, _held) = an_unanswered_direct_send(&dir.0).await;
+    traffic(&rt, link).queued(1 << 20);
+    pass_ack_wait(&rt, 17_000).await;
+    assert!(!sent.is_finished(), "gave up with a large frame still going out");
+    accept(&rt, link, &request);
+    assert_eq!(sent.await.unwrap()["status"], "accepted");
+}
+
+#[tokio::test]
+async fn a_send_waits_while_a_large_frame_is_arriving() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, link, sent, request, _held) = an_unanswered_direct_send(&dir.0).await;
+    traffic(&rt, link).inbound.fetch_add(64 * 1024, std::sync::atomic::Ordering::Relaxed);
+    pass_ack_wait(&rt, 17_000).await;
+    assert!(!sent.is_finished(), "gave up with the reply still coming");
+    accept(&rt, link, &request);
+    assert_eq!(sent.await.unwrap()["status"], "accepted");
+}
+
+#[tokio::test]
+async fn traffic_does_not_keep_an_unanswered_send_waiting_for_ever() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, link, sent, _request, _held) = an_unanswered_direct_send(&dir.0).await;
+    let traffic = traffic(&rt, link);
+    // 15s and the 64s a transfer may add, with bytes arriving throughout.
+    for _ in 0..16 {
+        traffic.inbound.fetch_add(64 * 1024, std::sync::atomic::Ordering::Relaxed);
+        if sent.is_finished() {
+            break;
+        }
+        pass_ack_wait(&rt, 5_500).await;
+    }
+    assert!(sent.is_finished(), "still waiting");
+    assert_eq!(sent.await.unwrap()["status"], "unknown");
+}

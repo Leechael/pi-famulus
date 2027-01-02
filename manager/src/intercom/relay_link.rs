@@ -29,17 +29,87 @@ use ring::{
 };
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 pub(super) use supervisor::{start, LinkStatus};
-use tokio::sync::{mpsc, oneshot, watch};
+use super::frame::transfer_time;
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
 
 #[cfg(test)]
 mod tests;
 
-const BUDGET: Duration = Duration::from_secs(5);
+/// One relay RPC.
+const BUDGET: Duration = Duration::from_secs(15);
+/// The longest a queued command waits to be started. With `BUDGET` after it, a
+/// small send is answered within the 30s an older extension waits.
+const QUEUE_WAIT: Duration = Duration::from_secs(13);
+/// A command with less than this left of its wait is not started.
+const START_MARGIN: Duration = Duration::from_secs(1);
+/// How long a caller waits past what its started command may take, so that it
+/// never gives up on an answer the link is about to report.
+const ANSWER_SLACK: Duration = Duration::from_secs(1);
+/// The most a queued command is given beyond its `BUDGET` while bytes move: a
+/// largest frame out, and one ahead of its reply, at the minimum rate.
+const TRANSFER_MOST: Duration = Duration::from_secs(64);
+/// How long the relay has to answer after this machine woke up.
+const WAKE_ANSWER: Duration = Duration::from_secs(5);
 type Response = Result<Value, &'static str>;
+
+/// A queued command's turn. Whoever takes it first decides whether it was sent:
+/// the link, by starting it, or its caller, by giving it up.
+#[derive(Clone)]
+pub(super) struct Turn {
+    by: Instant,
+    taken: Arc<AtomicBool>,
+}
+
+impl Turn {
+    fn new() -> Self {
+        Self {
+            by: Instant::now() + QUEUE_WAIT,
+            taken: Arc::default(),
+        }
+    }
+
+    fn take(&self) -> bool {
+        !self.taken.swap(true, Ordering::SeqCst)
+    }
+
+    fn start(&self) -> bool {
+        Instant::now() + START_MARGIN < self.by && self.take()
+    }
+}
+
+/// What became of a queued command.
+enum Queued {
+    Answered(Response),
+    NotStarted,
+    Unknown,
+}
+
+async fn queued(turn: Turn, mut result: oneshot::Receiver<Response>) -> Queued {
+    let early = tokio::time::timeout_at(turn.by, &mut result).await;
+    if let Ok(Ok(response)) = early {
+        return Queued::Answered(response);
+    }
+    if turn.take() {
+        return Queued::NotStarted;
+    }
+    if early.is_err() {
+        let most = turn.by + BUDGET + TRANSFER_MOST + ANSWER_SLACK;
+        if let Ok(Ok(response)) = tokio::time::timeout_at(most, result).await {
+            return Queued::Answered(response);
+        }
+    }
+    Queued::Unknown
+}
 
 #[cfg(test)]
 pub(crate) struct Peer {
@@ -90,14 +160,19 @@ enum Command {
         origin: String,
         mid: String,
         body: String,
+        turn: Turn,
         result: oneshot::Sender<Response>,
     },
+    /// Keep the link busy until told, as a large send would.
+    #[cfg(test)]
+    Stall(oneshot::Receiver<()>),
     #[cfg(test)]
     Refresh(oneshot::Sender<Result<(), Invalid>>),
     Send {
         target: Box<Target>,
         routing: Box<Routing>,
         body: String,
+        turn: Turn,
         result: oneshot::Sender<Response>,
     },
 }
@@ -111,6 +186,13 @@ pub(crate) struct Running {
 
 #[cfg(test)]
 impl Running {
+    /// Hold up the commands queued after this one until the sender is used.
+    pub(crate) fn stall(&self) -> oneshot::Sender<()> {
+        let (done, until) = oneshot::channel();
+        assert!(self.handle.commands.try_send(Command::Stall(until)).is_ok());
+        done
+    }
+
     pub(crate) async fn refresh(&self) -> Result<(), Invalid> {
         let (tx, rx) = oneshot::channel();
         self.handle
@@ -262,21 +344,70 @@ fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Resu
 }
 
 async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid> {
-    tokio::time::timeout(BUDGET, client.call(request))
-        .await
-        .map_err(|_| Invalid)?
+    timed(client, request, Instant::now() + BUDGET, None).await
+}
+
+/// `call` for a send, whose frame may take longer than a reply's wait.
+async fn call_send(client: &mut Client, request: Request) -> Result<Outcome, Invalid> {
+    let deadline = Instant::now() + BUDGET;
+    timed(client, request, deadline, Some(deadline + TRANSFER_MOST)).await
+}
+
+/// An RPC has until `deadline`, and the transfer time of what it sends and of
+/// what arrives meanwhile: its reply waits behind any frame the relay is
+/// writing. With nothing arriving, the deadline stands.
+async fn timed(
+    client: &mut Client,
+    request: Request,
+    deadline: Instant,
+    most: Option<Instant>,
+) -> Result<Outcome, Invalid> {
+    let sent = serde_json::to_vec(&request).map_err(|_| Invalid)?.len();
+    let inbound = client.inbound();
+    let before = inbound.load(Ordering::Relaxed);
+    let until = |moved: usize| {
+        let until = deadline + transfer_time(moved);
+        most.map_or(until, |most| until.min(most))
+    };
+    let mut expires = until(sent);
+    let reply = client.call(request);
+    tokio::pin!(reply);
+    loop {
+        tokio::select! {
+            biased;
+            reply = &mut reply => return reply,
+            _ = tokio::time::sleep_until(expires) => {
+                let later = until(sent + (inbound.load(Ordering::Relaxed) - before) as usize);
+                if later <= expires {
+                    return Err(Invalid);
+                }
+                expires = later;
+            }
+        }
+    }
 }
 
 async fn list(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    list_within(rt, handle, client, BUDGET).await
+}
+
+async fn list_within(
+    rt: &Shared,
+    handle: &Handle,
+    client: &mut Client,
+    within: Duration,
+) -> Result<(), Invalid> {
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
-    let Outcome::List { manifests } = call(
+    let Outcome::List { manifests } = timed(
         client,
         Request::List {
             v: VERSION,
             id: rpc_id(),
         },
+        Instant::now() + within,
+        None,
     )
     .await?
     else {
@@ -314,6 +445,7 @@ async fn drive(
     let mut stop = rt.stop.subscribe();
     let mut closing = rt.closing.subscribe();
     let mut changed = rt.state.lock().unwrap().mesh.wake.clone();
+    let mut wake_epoch = rt.state.lock().unwrap().mesh.wake_epoch;
     // Cancellation drops the single client/writer and all pending RPCs before
     // the registration is cleared. Another generation cannot attach earlier.
     let run = async {
@@ -321,8 +453,18 @@ async fn drive(
             if !handle.active_config(&rt) {
                 break;
             }
+            let woke = rt.state.lock().unwrap().mesh.wake_epoch;
+            if woke != wake_epoch {
+                wake_epoch = woke;
+                list_within(&rt, &handle, &mut client, WAKE_ANSWER).await?;
+            }
             tokio::select! {
                 item = inbox.recv() => match item {
+                    #[cfg(test)]
+                    Some(Command::Stall(done)) => {
+                        let _ = done.await;
+                        refresh.reset();
+                    }
                     #[cfg(test)]
                     Some(Command::Refresh(reply)) => {
                         let result = list(&rt, &handle, &mut client).await;
@@ -330,14 +472,15 @@ async fn drive(
                         let _ = reply.send(result);
                         if lost { return Err(Invalid); }
                     }
-                    Some(Command::Endpoint {target,origin,mid,body,result}) => {
-                        if !result.is_closed() {
+                    Some(Command::Endpoint {target,origin,mid,body,turn,result}) => {
+                        // Too old to start: the caller sees `result` go.
+                        if !result.is_closed() && turn.start() {
                             let ans = endpoint::submit(&rt,&handle,&mut client,*target,&origin,mid,body).await;
                             let _ = result.send(ans?);
                         }
                     }
-                    Some(Command::Send {target,routing,body,result}) => {
-                        if !result.is_closed() {
+                    Some(Command::Send {target,routing,body,turn,result}) => {
+                        if !result.is_closed() && turn.start() {
                             let ans = submit(&rt,&handle,&mut client,*target,*routing,&body).await;
                             let _ = result.send(ans?);
                         }
@@ -455,7 +598,10 @@ async fn drive(
                         .map_err(|_| Invalid)??;
                 }
                 _ = changed.notified() => {
-                    publish(&rt, &handle, &mut client).await?;
+                    // After a wake, ask first (above); the refresh publishes.
+                    if rt.state.lock().unwrap().mesh.wake_epoch == wake_epoch {
+                        publish(&rt, &handle, &mut client).await?;
+                    }
                     changed = rt.state.lock().unwrap().mesh.wake.clone();
                 }
             }
@@ -770,7 +916,7 @@ async fn submit(
     })
     .map_err(|_| Invalid)?
     .map_err(|_| Invalid)?;
-    let outcome = call(
+    let outcome = call_send(
         client,
         Request::Send {
             v: VERSION,
@@ -891,7 +1037,7 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
             if let Some((active, token)) = route {
                 if active {
                     let _ = tokio::time::timeout(
-                        BUDGET,
+                        Duration::from_secs(5),
                         rt.receipt(&r.message_id, &binding.to_session, &r.status),
                     )
                     .await;
@@ -1203,8 +1349,13 @@ async fn send_resolved(
             delivery.relay_authority = true;
         }
         let (tx,rx) = oneshot::channel();
-        h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),result:tx}).map_err(|_| "relay queue unavailable")?;
-        tokio::time::timeout(BUDGET,rx).await.ok().and_then(Result::ok).unwrap_or_else(|| Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})))
+        let turn = Turn::new();
+        h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),turn:turn.clone(),result:tx}).map_err(|_| "relay queue unavailable")?;
+        match queued(turn, rx).await {
+            Queued::Answered(response) => response,
+            Queued::NotStarted => Ok(json!({"message_id":mid,"status":"unavailable","error":"relay send not started"})),
+            Queued::Unknown => Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})),
+        }
     }.await;
     if let Ok(value) = &response {
         let mut state = rt.state.lock().unwrap();
