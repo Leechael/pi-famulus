@@ -75,6 +75,8 @@ impl Fixture {
             request_gate: Arc::default(),
             shutdown_gate: Arc::default(),
             write_gate: Arc::default(),
+            lists: Default::default(),
+            lose_pushes: Default::default(),
             db,
             clock,
             addr,

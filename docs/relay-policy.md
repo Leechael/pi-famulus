@@ -52,6 +52,16 @@ The relay scans a device's queued messages in the order it admitted them: a sequ
 
 A receive may set `max_deliveries` and list up to 64 `paused` sessions. Deliveries beyond that stay queued at the relay, while receipts and authority requests still arrive. The manager uses this so that sessions that stopped reading can neither overflow its queues and force a reconnect nor keep other sessions from receiving: one is paused at 128 unsettled deliveries or 4 MiB, and at 16 or 1 MiB once half of the manager's queue space is taken.
 
+### Extensions and older peers
+
+Neither side of the wire ignores what it does not know: the relay closes on a request it cannot decode, and the manager refuses unknown fields. A relay therefore names its extensions in the `x-relay-features` response header of the WebSocket upgrade and of the HTTP v2 `open`, which older managers ignore, and a manager uses an extension only on a connection that named it. Old and new managers and relays work together as before. A proxy or gateway that drops the header only turns the extensions off.
+
+With `directory-revision`, a `list` request names the revision the manager holds, and the relay answers `list_unchanged` while it would send the same reply. The revision is a digest of that reply and of a value new in each relay process, so anything that changes what this device may see changes it. The manager checks the expiry of the directory it holds as often as before.
+
+With `directory-push`, a `list` may also ask to `watch`. The relay then sends a `directory` frame with the current revision about a quarter to half a second after the directory changes, gathering a burst into one, and every 20 seconds regardless, which repairs a lost one. Connects, disconnects and published manifests are noticed as they happen; a policy change when the `Authorizer` moves its `generation`, and otherwise, like expiry, at the next 20 second frame. The manager lists after connecting, when a pushed revision differs from the one it holds, and when none has arrived for 60 seconds. Over WebSocket it pings the relay every 3 seconds, and after waking, and reconnects if not a byte comes back within 15 seconds, or 5 after waking; a frame that is still arriving counts. Over OHTTP the frame arrives in `poll` and `stream` responses, and the manager still lists every 3 seconds, answered unchanged while nothing is new, to notice a dead relay.
+
+Without `directory-push`, the manager lists the mesh directory every 3 seconds. A relay refuses to list one larger than its 1 MiB reply; the manager then keeps its link and the last verified directory, which expires as usual, and `pi-famulus` shows `relay directory too large` as the link reason.
+
 Limits of the HTTP listener:
 
 - At most `2 * (admitted + handshakes)` connections that are not doing authenticated work. A new one beyond that closes the oldest such connection instead of being refused. Upgraded WebSockets, running requests, waiting receives, and the protected answers described below do not count.

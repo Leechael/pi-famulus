@@ -311,10 +311,12 @@ impl Socket {
     }
 
     pub async fn list(&mut self, peer: &Peer, now: u64) -> Vec<String> {
-        let Outcome::List { manifests } = self
+        let Outcome::List { manifests, .. } = self
             .call(Request::List {
                 v: VERSION,
                 id: id(),
+                revision: None,
+                watch: false,
             })
             .await
             .unwrap()
@@ -435,7 +437,7 @@ impl Socket {
                 message_id: receipt.message_id,
                 status: receipt.status,
             }),
-            Push::AuthorityRequest(_) => None,
+            Push::AuthorityRequest(_) | Push::Directory(_) => None,
         }
     }
 }

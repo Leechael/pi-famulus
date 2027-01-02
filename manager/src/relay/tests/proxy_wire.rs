@@ -448,6 +448,8 @@ async fn dual_listeners_stop_drains_store() {
                     request_gate: Arc::new(Gate::default()),
                     shutdown_gate: Arc::new(Gate::default()),
                     write_gate: Arc::new(Gate::default()),
+                    lists: Default::default(),
+                    lose_pushes: Default::default(),
                     accept_faults: None,
                 },
                 Options {

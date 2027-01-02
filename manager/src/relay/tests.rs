@@ -1,6 +1,8 @@
 use super::serve::{self, Gate, Observer, Phase};
 
 pub(crate) mod delivery_wire;
+mod directory_push;
+mod directory_revision;
 mod directory_wire;
 mod endpoint_wire;
 #[cfg(unix)]
@@ -75,6 +77,12 @@ fn relay_key(pkcs8: Vec<u8>) -> Arc<CertifiedKey> {
     ))
 }
 
+fn store_policy(options: &serve::Options) -> Policy {
+    let mut policy = Policy::default();
+    policy.max_list_rows = options.list_rows.unwrap_or(policy.max_list_rows);
+    policy
+}
+
 pub(crate) struct Fixture {
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
@@ -85,6 +93,8 @@ pub(crate) struct Fixture {
     pub(crate) request_gate: Arc<Gate>,
     shutdown_gate: Arc<Gate>,
     pub(crate) write_gate: Arc<Gate>,
+    pub(crate) lists: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) lose_pushes: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) db: PathBuf,
     pub(crate) clock: Clock,
     pub(crate) addr: SocketAddr,
@@ -112,7 +122,7 @@ impl Fixture {
         .await
     }
 
-    fn mesh() -> (TempDir, InitializedMesh) {
+    pub(crate) fn mesh() -> (TempDir, InitializedMesh) {
         let temp = TempDir::new();
         let mesh = RootAuthority::init(&temp.0.join("mesh"), "machine", NOW, VALIDITY).unwrap();
         (temp, mesh)
@@ -142,7 +152,7 @@ impl Fixture {
         .await
     }
 
-    async fn start_with_options<A, Z, T>(
+    pub(crate) async fn start_with_options<A, Z, T>(
         temp: TempDir,
         mesh: InitializedMesh,
         roots: Vec<Vec<u8>>,
@@ -161,7 +171,7 @@ impl Fixture {
         let db = temp.0.join("relay.sqlite3");
         let clock = Clock::manual_for_test();
         clock.resume_at(NOW);
-        let store = SqliteStore::open(&db, clock.clone(), Policy::default())
+        let store = SqliteStore::open(&db, clock.clone(), store_policy(&options))
             .await
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -174,6 +184,8 @@ impl Fixture {
         let request_gate = Arc::new(Gate::default());
         let shutdown_gate = Arc::new(Gate::default());
         let write_gate = Arc::new(Gate::default());
+        let lists = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let lose_pushes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let task = tokio::spawn(serve::run(
             listener,
             relay,
@@ -188,6 +200,8 @@ impl Fixture {
                     request_gate: request_gate.clone(),
                     shutdown_gate: shutdown_gate.clone(),
                     write_gate: write_gate.clone(),
+                    lists: lists.clone(),
+                    lose_pushes: lose_pushes.clone(),
                     accept_faults: Some(tokio::sync::Mutex::new(injected)),
                 },
                 options,
@@ -204,6 +218,8 @@ impl Fixture {
             request_gate,
             shutdown_gate,
             write_gate,
+            lists,
+            lose_pushes,
             db,
             clock,
             addr,
@@ -211,6 +227,28 @@ impl Fixture {
             mesh,
             temp,
         }
+    }
+
+    pub(crate) async fn start_listing_at_most(rows: usize) -> Self {
+        let (temp, mesh) = Self::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = super::policy::EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        Self::start_with_options(
+            temp,
+            mesh,
+            vec![root],
+            super::policy::RelayPolicy::new(
+                super::policy::MemberAuthenticator,
+                super::policy::InNetwork,
+                tenants,
+            ),
+            serve::Options {
+                list_rows: Some(rows),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     pub(super) async fn start_proxy() -> Self {
@@ -254,7 +292,7 @@ impl Fixture {
         let db = temp.0.join("relay.sqlite3");
         let clock = Clock::manual_for_test();
         clock.resume_at(NOW);
-        let store = SqliteStore::open(&db, clock.clone(), Policy::default())
+        let store = SqliteStore::open(&db, clock.clone(), store_policy(&options))
             .await
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -267,6 +305,8 @@ impl Fixture {
         let request_gate = Arc::new(Gate::default());
         let shutdown_gate = Arc::new(Gate::default());
         let write_gate = Arc::new(Gate::default());
+        let lists = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let lose_pushes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let task = tokio::spawn(serve::run_proxy(
             listener,
             identity,
@@ -281,6 +321,8 @@ impl Fixture {
                     request_gate: request_gate.clone(),
                     shutdown_gate: shutdown_gate.clone(),
                     write_gate: write_gate.clone(),
+                    lists: lists.clone(),
+                    lose_pushes: lose_pushes.clone(),
                     accept_faults: Some(tokio::sync::Mutex::new(injected)),
                 },
                 options,
@@ -297,6 +339,8 @@ impl Fixture {
             request_gate,
             shutdown_gate,
             write_gate,
+            lists,
+            lose_pushes,
             db,
             clock,
             addr,

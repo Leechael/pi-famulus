@@ -14,7 +14,9 @@ use super::{
 };
 use crate::intercom::delivery;
 #[cfg(test)]
-use crate::intercom::mesh::handshake::client_plain_websocket_upgrade;
+use crate::intercom::mesh::handshake::{
+    client_plain_websocket_upgrade, client_plain_websocket_upgrade_featured,
+};
 use crate::intercom::mesh::{
     handshake::{
         base64_decode, base64_encode, dial_https_relay_with_kx, dial_pinned_relay_with_kx,
@@ -25,7 +27,7 @@ use crate::intercom::mesh::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use crate::intercom::frame::transfer_time;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::{
@@ -85,6 +87,9 @@ const TOTAL_WINDOW: Window = Window {
 /// last delivery for a moment.
 const TOTAL_SESSIONS: usize =
     delivery::DELIVERY_TARGETS - RECEIVE_WINDOW - delivery::DELIVERY_WORKERS;
+/// The end of a probe's wait, kept to read what arrived while the caller was
+/// busy elsewhere.
+const PROBE_GRACE: Duration = Duration::from_millis(500);
 /// How soon a receive that held something back asks again.
 const PAUSED_WAIT: Duration = Duration::from_secs(1);
 
@@ -160,8 +165,24 @@ impl Drop for OhttpClient {
     }
 }
 
+/// A ping whose answer, or anything else, has yet to arrive.
+struct Probe {
+    sent: Instant,
+    /// How long the relay may send nothing at all.
+    within: Duration,
+    deadline: Instant,
+    /// Bytes read from the socket when `deadline` was set.
+    read: u64,
+    /// The wait has run out, and only the grace is left.
+    late: bool,
+}
+
 pub(crate) struct Client {
     transport: Transport,
+    features: wire::Features,
+    /// When the last WebSocket frame was read.
+    heard: Instant,
+    probe: Option<Probe>,
     tls_kx: String,
     pushes: VecDeque<BufferedPush>,
     push_bytes: usize,
@@ -278,6 +299,11 @@ impl Client {
         &self.tls_kx
     }
 
+    /// What the relay of this connection advertised.
+    pub(crate) fn features(&self) -> wire::Features {
+        self.features
+    }
+
     pub(crate) fn transport_label(&self) -> &'static str {
         match &self.transport {
             Transport::DirectRpkWs { .. } => "rpk-ws",
@@ -309,7 +335,7 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx, inbound) =
+            let (mut ws, tls_kx, inbound, features) =
                 dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
                     .await
                     .map_err(|err| {
@@ -356,6 +382,9 @@ impl Client {
             }
             Ok(Self {
                 transport: Transport::DirectRpkWs { socket: ws },
+                features: wire::Features::parse(features.as_deref()),
+                heard: Instant::now(),
+                probe: None,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -397,7 +426,7 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| DialError::Transport)?;
-            let (mut ws, tls_kx, inbound) =
+            let (mut ws, tls_kx, inbound, features) =
                 dial_https_relay_with_kx(tcp, authority_host, host_header, deadline)
                     .await
                     .map_err(|_| DialError::Transport)?;
@@ -414,6 +443,9 @@ impl Client {
             .await?;
             Ok(Self {
                 transport: Transport::ProxyHttpsWs { socket: ws },
+                features: wire::Features::parse(features.as_deref()),
+                heard: Instant::now(),
+                probe: None,
                 tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
@@ -440,7 +472,7 @@ impl Client {
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|_| DialError::Transport)?;
-        let mut ws = client_plain_websocket_upgrade(tcp, authority_host, deadline)
+        let (mut ws, features) = client_plain_websocket_upgrade_featured(tcp, authority_host, deadline)
             .await
             .map_err(|_| DialError::Transport)?;
         app_authenticated(
@@ -456,6 +488,9 @@ impl Client {
         .await?;
         Ok(Self {
             transport: Transport::ProxyHttpsWs { socket: ws },
+            features: wire::Features::parse(features.as_deref()),
+            heard: Instant::now(),
+            probe: None,
             tls_kx: String::new(),
             pushes: VecDeque::new(),
             push_bytes: 0,
@@ -747,6 +782,8 @@ impl Client {
             425 => return Err(DialError::Clock),
             _ => return Err(DialError::Transport),
         }
+        let features =
+            wire::Features::parse(find_bhttp_header(&resp.headers, wire::FEATURES_HEADER));
         ctx.lease = serde_json::from_slice::<http_api::OpenResponse>(&resp.content)
             .map_err(|_| DialError::Transport)?
             .lease;
@@ -758,6 +795,9 @@ impl Client {
             ohttp_receive_loop(bg_ctx, bg_mode, events_tx, stop_rx).await;
         });
         Ok(Self {
+            features,
+            heard: Instant::now(),
+            probe: None,
             transport: Transport::Ohttp(Box::new(OhttpClient {
                 ctx,
                 events_rx,
@@ -917,6 +957,70 @@ impl Client {
             .map_err(|_| Invalid)
     }
 
+    pub(crate) fn is_ohttp(&self) -> bool {
+        matches!(self.transport, Transport::Ohttp(_))
+    }
+
+    /// Asks a WebSocket relay for a sign of life within `within`. A probe
+    /// already out is held to the shorter of the two waits. Nothing over HTTP,
+    /// whose requests have their own limits.
+    pub(crate) async fn probe(&mut self, within: Duration) -> Result<(), Invalid> {
+        let now = Instant::now();
+        let waiting = self.probe_deadline().is_some();
+        if let Some(probe) = self.probe.as_mut().filter(|_| waiting) {
+            probe.within = probe.within.min(within);
+            probe.deadline = probe.deadline.min(now + probe.within - PROBE_GRACE);
+            return Ok(());
+        }
+        if self.in_flight {
+            return Ok(());
+        }
+        let read = self.inbound.load(Ordering::Relaxed);
+        let Some(socket) = self.transport.socket_mut() else {
+            return Ok(());
+        };
+        self.probe = Some(Probe {
+            sent: now,
+            within,
+            deadline: now + within - PROBE_GRACE,
+            read,
+            late: false,
+        });
+        socket
+            .send(Message::Ping(Vec::new().into()))
+            .await
+            .map_err(|_| Invalid)
+    }
+
+    /// While a probe is unanswered.
+    pub(crate) fn probe_deadline(&self) -> Option<Instant> {
+        self.probe
+            .as_ref()
+            .filter(|probe| self.heard < probe.sent)
+            .map(|probe| probe.deadline)
+    }
+
+    /// To be called at the deadline: true once the relay counts as gone. A
+    /// frame that is still arriving is a sign of life, however large it is.
+    pub(crate) fn probe_expired(&mut self) -> bool {
+        let read = self.inbound.load(Ordering::Relaxed);
+        let Some(probe) = self.probe.as_mut() else {
+            return false;
+        };
+        let now = Instant::now();
+        if read != probe.read {
+            probe.read = read;
+            probe.late = false;
+            probe.deadline = now + probe.within - PROBE_GRACE;
+        } else if !probe.late {
+            probe.late = true;
+            probe.deadline = now + PROBE_GRACE;
+        } else {
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn take_rtt_ms(&mut self) -> Option<u64> {
         self.last_rtt_ms.take()
     }
@@ -945,6 +1049,9 @@ impl Client {
                 let socket = self.transport.socket_mut().ok_or(Invalid)?;
                 socket.next().await
             };
+            if matches!(next, Some(Ok(_))) {
+                self.heard = Instant::now();
+            }
             match next {
                 Some(Ok(Message::Text(text))) => return Ok(Some(text)),
                 Some(Ok(Message::Ping(_))) => {
@@ -1251,6 +1358,12 @@ async fn text(ws: &mut MeshStream) -> Result<tokio_tungstenite::tungstenite::Utf
 }
 
 fn validate_outcome(request: &Request, outcome: &Outcome) -> bool {
+    // Unchanged answers only a request that holds a revision.
+    let unchanged = matches!(
+        (request, outcome),
+        (Request::List { revision: Some(held), .. }, Outcome::ListUnchanged {})
+            if !held.is_empty()
+    );
     let expected = matches!(
         (request, outcome),
         (Request::List { .. }, Outcome::List { .. })
@@ -1274,7 +1387,7 @@ fn validate_outcome(request: &Request, outcome: &Outcome) -> bool {
     );
     let accepted_error =
         matches!(outcome, Outcome::Error { .. }) && !matches!(request, Request::EndpointFinish { .. });
-    if !(accepted_error || expected)
+    if !(accepted_error || expected || unchanged)
         || matches!(outcome, Outcome::Accepted { status, .. } if !matches!(status.as_str(), "queued" | "accepted"))
     {
         return false;

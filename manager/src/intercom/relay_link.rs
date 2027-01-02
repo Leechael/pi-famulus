@@ -20,7 +20,9 @@ use crate::relay::{
     manifest::{self, Invalid, Publisher},
     store::recipient_receipt::{Binding, Status},
     submission::{Routing, Submission},
-    wire::{Authority, Outcome, Push, Request, VERSION},
+    wire::{
+        Authority, Listed, Outcome, Push, Request, LIST_OVERFLOW, OVERFLOW_REVISION, VERSION,
+    },
 };
 #[cfg(test)]
 use ring::{
@@ -60,6 +62,8 @@ const ANSWER_SLACK: Duration = Duration::from_secs(1);
 const TRANSFER_MOST: Duration = Duration::from_secs(64);
 /// How long the relay has to answer after this machine woke up.
 const WAKE_ANSWER: Duration = Duration::from_secs(5);
+/// With a relay that pushes revisions, `list` anyway after this long without one.
+const SILENT_DIRECTORY: Duration = Duration::from_secs(60);
 type Response = Result<Value, &'static str>;
 
 /// A queued command's turn. Whoever takes it first decides whether it was sent:
@@ -143,11 +147,28 @@ pub(super) struct Handle {
     crypto: Crypto,
     directory: Arc<Mutex<Directory>>,
     published: Arc<Mutex<Option<Published>>>,
+    listing: Arc<Mutex<Listing>>,
     identity_stamp: identity::MeshStamp,
     scope: String,
     generation: u64,
     commands: mpsc::Sender<Command>,
 }
+
+/// What the relay last listed on this connection.
+#[derive(Default)]
+struct Listing {
+    rows: Vec<Listed>,
+    /// Names `rows` to a relay that keeps revisions; empty until it sent one.
+    revision: String,
+    /// The relay refused to list the directory: `rows` is what it last did.
+    overflow: bool,
+    /// A pushed revision not yet acted on.
+    pushed: Option<String>,
+    push_at: Option<tokio::time::Instant>,
+    listed_at: Option<tokio::time::Instant>,
+}
+
+const OVERFLOW_STATUS: &str = "relay directory too large; using the last verified one";
 
 struct Published {
     rows: Vec<manifest::Row>,
@@ -246,6 +267,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
             crypto,
             directory: Arc::new(Mutex::new(directory)),
             published: Default::default(),
+            listing: Default::default(),
             identity_stamp: stamp,
             commands,
         }
@@ -284,6 +306,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
         return Err(Invalid);
     }
     rt.state.lock().unwrap().incoming.replay.relay = Some(handle.clone());
+    report_overflow(rt, &handle);
     drop(admission);
     let (stop, stopped) = watch::channel(false);
     let task = tokio::spawn(drive(rt.clone(), handle.clone(), client, inbox, stopped));
@@ -400,23 +423,119 @@ async fn list_within(
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
-    let Outcome::List { manifests } = timed(
+    let features = client.features();
+    let revision = features
+        .directory_revision
+        .then(|| handle.listing.lock().unwrap().revision.clone());
+    let outcome = timed(
         client,
         Request::List {
             v: VERSION,
             id: rpc_id(),
+            revision,
+            watch: features.directory_push,
         },
         Instant::now() + within,
         None,
     )
-    .await?
-    else {
-        return Err(Invalid);
-    };
+    .await?;
+    {
+        let mut listing = handle.listing.lock().unwrap();
+        match outcome {
+            Outcome::List { manifests, revision } => {
+                listing.rows = manifests;
+                listing.revision = revision.unwrap_or_default();
+                listing.overflow = false;
+            }
+            Outcome::ListUnchanged {} => listing.overflow = false,
+            // Reconnecting would meet the same refusal, over and over.
+            Outcome::Error { code, message }
+                if code == "unavailable" && message == LIST_OVERFLOW =>
+            {
+                listing.overflow = true;
+            }
+            _ => return Err(Invalid),
+        }
+        listing.listed_at = Some(tokio::time::Instant::now());
+    }
+    report_overflow(rt, handle);
+    verify(rt, handle).await
+}
+
+/// Verifies the directory held, whether or not it was just listed, so that
+/// expiry applies to it as time passes.
+async fn verify(rt: &Shared, handle: &Handle) -> Result<(), Invalid> {
+    let manifests = handle.listing.lock().unwrap().rows.clone();
     let now = observed_now(rt).await?;
     let directory = handle.directory.clone();
     tokio::task::spawn_blocking(move || directory.lock().unwrap().refresh(manifests, now))
         .await.map_err(|_| Invalid)?
+}
+
+/// The refresh tick's part in the directory. A relay that pushes revisions is
+/// only listed when silent; any other is listed every time. So is every relay
+/// over OHTTP, where nothing else would show within `BUDGET` that it is gone.
+async fn tick_directory(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    if !client.features().directory_push || client.is_ohttp() {
+        return list(rt, handle, client).await;
+    }
+    let due = {
+        let listing = handle.listing.lock().unwrap();
+        listing
+            .push_at
+            .max(listing.listed_at)
+            .is_none_or(|at| at.elapsed() >= SILENT_DIRECTORY)
+    };
+    if due {
+        list(rt, handle, client).await?;
+    } else {
+        verify(rt, handle).await?;
+    }
+    probe(client, BUDGET).await
+}
+
+/// Asks for a sign of life; `drive` gives up on the link if none comes.
+async fn probe(client: &mut Client, within: Duration) -> Result<(), Invalid> {
+    tokio::time::timeout(within, client.probe(within))
+        .await
+        .map_err(|_| Invalid)?
+}
+
+/// Lists if the last push names something other than what is held.
+async fn follow_directory(
+    rt: &Shared,
+    handle: &Handle,
+    client: &mut Client,
+) -> Result<(), Invalid> {
+    let stale = {
+        let mut listing = handle.listing.lock().unwrap();
+        match listing.pushed.take() {
+            None => false,
+            // Any directory at all, also the one still held, ends an overflow.
+            Some(pushed) if listing.overflow => pushed != OVERFLOW_REVISION,
+            Some(pushed) => pushed != listing.revision,
+        }
+    };
+    if stale {
+        list(rt, handle, client).await?;
+    }
+    Ok(())
+}
+
+/// Shows an overflow in the link status of the registered connection. A new one
+/// reports it once it is registered.
+fn report_overflow(rt: &Runtime, handle: &Handle) {
+    let overflow = handle.listing.lock().unwrap().overflow;
+    let mut state = rt.state.lock().unwrap();
+    let replay = &mut state.incoming.replay;
+    if replay.relay.as_ref().is_none_or(|live| live.generation != handle.generation) {
+        return;
+    }
+    if overflow {
+        replay.relay_status.reason = OVERFLOW_STATUS;
+    } else if replay.relay_status.reason == OVERFLOW_STATUS {
+        replay.relay_status.reason = "";
+    }
 }
 
 async fn drive(
@@ -456,9 +575,23 @@ async fn drive(
             let woke = rt.state.lock().unwrap().mesh.wake_epoch;
             if woke != wake_epoch {
                 wake_epoch = woke;
-                list_within(&rt, &handle, &mut client, WAKE_ANSWER).await?;
+                // The same probe as at each refresh, with less patience. HTTP
+                // has none, so there a list asks.
+                if client.is_ohttp() {
+                    list_within(&rt, &handle, &mut client, WAKE_ANSWER).await?;
+                } else {
+                    probe(&mut client, WAKE_ANSWER).await?;
+                }
             }
+            let unheard = client.probe_deadline();
             tokio::select! {
+                _ = tokio::time::sleep_until(unheard.unwrap_or_else(tokio::time::Instant::now)),
+                    if unheard.is_some() =>
+                {
+                    if client.probe_expired() {
+                        return Err(Invalid);
+                    }
+                }
                 item = inbox.recv() => match item {
                     #[cfg(test)]
                     Some(Command::Stall(done)) => {
@@ -492,6 +625,11 @@ async fn drive(
                         enqueue_relay_delivery(&deliveries, deliver, slot)?
                     }
                     Some((Push::Receipt(receipt), _)) => project(&rt, &handle, receipt).await,
+                    Some((Push::Directory(push), _)) => {
+                        let mut listing = handle.listing.lock().unwrap();
+                        listing.pushed = Some(push.revision);
+                        listing.push_at = Some(tokio::time::Instant::now());
+                    }
                     Some((Push::AuthorityRequest(req), _)) => {
                         handle_authority_request(&rt, &mut client, req).await?;
                     }
@@ -527,7 +665,7 @@ async fn drive(
                     if matches!(&handle.crypto, Crypto::Hpke(_)) {
                         publish(&rt, &handle, &mut client).await?;
                     }
-                    list(&rt,&handle,&mut client).await?;
+                    tick_directory(&rt,&handle,&mut client).await?;
                     let mesh_dir = rt.cfg.state_dir.join("mesh");
                     if identity::renewal_due(&handle.config.credential, rt.clock.now_ms())
                         .unwrap_or(false)
@@ -605,6 +743,7 @@ async fn drive(
                     changed = rt.state.lock().unwrap().mesh.wake.clone();
                 }
             }
+            follow_directory(&rt, &handle, &mut client).await?;
             if let Some(rtt) = client.take_rtt_ms() {
                 rt.state.lock().unwrap().incoming.replay.relay_status.rtt_ms = Some(rtt);
             }
@@ -751,14 +890,22 @@ fn relay_lanes(
     let rt = rt.clone();
     let handle = handle.clone();
     let (failed, failures) = mpsc::channel(1);
+    // Set once a delivery of this connection is left to be retried: one written
+    // after it would arrive first.
+    let stopped = Arc::new(AtomicBool::new(false));
     let lanes = super::delivery::session_lanes(
         |(deliver, _)| serde_json::to_vec(deliver).map_or(usize::MAX, |bytes| bytes.len()),
         Arc::new(move |(deliver, slot)| {
             let rt = rt.clone();
             let handle = handle.clone();
             let failed = failed.clone();
+            let stopped = stopped.clone();
             Box::pin(async move {
                 let _slot = slot;
+                // The relay keeps it, and delivers it after the retried one.
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
                 // No reservation until a worker takes the item. Full or
                 // abandoned queues leave relay ciphertext eligible to retry.
                 if !handle.active_config(&rt) {
@@ -768,9 +915,11 @@ fn relay_lanes(
                 let validated = match &handle.crypto {
                     Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, &deliver).await,
                     #[cfg(test)]
-                    Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone()),
+                    Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone())
+                        .map_err(e2ee::Refusal::from),
                 };
-                match validated {
+                // Why the relay has to keep it and deliver it again, if it does.
+                let retry = match validated {
                     Ok((verified, label, frame, local_origin_collision)) => {
                         if local_origin_collision {
                             rt.settle_replay_rejection(
@@ -779,17 +928,26 @@ fn relay_lanes(
                                 "refused",
                             )
                             .await;
-                        } else if rt.inject_replay(verified, &label, &frame).await
-                            == replay::InjectionOutcome::RetryableNoWrite
-                        {
-                            log_relay_rejection(
-                                &deliver,
-                                "local injection did not write; reconnecting to release claim",
-                            );
-                            let _ = failed.try_send(());
+                            None
+                        } else {
+                            (rt.inject_replay(verified, &label, &frame).await
+                                == replay::InjectionOutcome::RetryableNoWrite)
+                                .then_some("local injection did not write")
                         }
                     }
-                    Err(_) => log_relay_rejection(&deliver, "validation or replay gate"),
+                    Err(e2ee::Refusal::Local) => Some("local storage failed while opening"),
+                    Err(e2ee::Refusal::Invalid) => {
+                        log_relay_rejection(&deliver, "validation or replay gate");
+                        None
+                    }
+                };
+                if let Some(reason) = retry {
+                    log_relay_rejection(
+                        &deliver,
+                        &format!("{reason}; reconnecting to release claim"),
+                    );
+                    stopped.store(true, Ordering::SeqCst);
+                    let _ = failed.try_send(());
                 }
             })
         }),

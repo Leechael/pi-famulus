@@ -153,6 +153,13 @@ pub trait Authorizer: Send + Sync + 'static {
     /// Invoked only in the principal's active tenant/root namespace.
     /// A target fingerprint in an inbound submission is not proof it exists.
     fn allows(&self, actor: &Principal, action: Action<'_>) -> Result<bool, PolicyError>;
+
+    /// A number that changes when a decision may have changed. The relay polls
+    /// it, so it must be cheap, and tells watching devices soon after. Without
+    /// it they learn of the change at the next directory heartbeat.
+    fn generation(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -257,6 +264,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayPolicy<A, Z, T> {
             .flatten()
             .as_ref()
             == Some(&actor.tenant)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.authorizer.generation()
     }
 
     pub(super) fn allows(&self, actor: &Principal, action: Action<'_>) -> bool {

@@ -710,6 +710,7 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     let keys = Arc::new(e2ee::Keys::load(&mesh_dir, &receiver).unwrap());
     let handle = Handle {
         published: Default::default(),
+        listing: Default::default(),
         config: receiver.clone(),
         crypto: Crypto::Hpke(keys.clone()),
         directory: Arc::new(Mutex::new(
@@ -1077,6 +1078,8 @@ async fn an_rpc_outlasts_a_relay_that_answers_after_six_seconds() {
             Request::List {
                 v: VERSION,
                 id: rpc_id(),
+                revision: None,
+                watch: false,
             },
         ),
         held
@@ -1135,6 +1138,8 @@ async fn an_rpc_waits_while_a_large_delivery_is_still_arriving() {
         Request::List {
             v: VERSION,
             id: rpc_id(),
+            revision: None,
+            watch: false,
         },
     )
     .await;
@@ -1336,4 +1341,599 @@ async fn traffic_does_not_keep_an_unanswered_send_waiting_for_ever() {
     }
     assert!(sent.is_finished(), "still waiting");
     assert_eq!(sent.await.unwrap()["status"], "unknown");
+}
+
+/// A reservation that fails has written nothing. Reported `unknown`, the
+/// message would be given up and later ones would pass it.
+#[tokio::test]
+async fn a_relay_delivery_whose_reservation_fails_is_left_to_be_retried() {
+    let tmp = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&tmp.0, TARGET);
+    rt.with_ingress(|ledger| ledger.fail_next_reserve()).unwrap();
+    let verified = Verified {
+        key: Key {
+            root: identity::fingerprint(&[3; 32]),
+            origin: identity::fingerprint(&[4; 32]),
+            id: "reserve-fails".into(),
+        },
+        path: PathTaken::Relay {
+            scope: "scope".into(),
+            generation: 1,
+            recipient: identity::fingerprint(&[5; 32]),
+            commitment: [0; 32],
+        },
+        lifetime: Lifetime {
+            created_at_ms: NOW,
+            expires_at_ms: NOW + 1_000,
+        },
+    };
+    let frame = json!({"session_id":TARGET,"from":SOURCE,"reply_to":SOURCE,
+        "from_mode":"prompting","body":"once"});
+    assert_eq!(
+        rt.inject_replay(verified.clone(), "machine", &frame).await,
+        replay::InjectionOutcome::RetryableNoWrite,
+    );
+    assert!(plugin.try_recv().is_err());
+    let receipts: i64 = rusqlite::Connection::open(tmp.0.join("mesh/device-ingress.sqlite3"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM receipt_outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(receipts, 0, "a receipt would end the message");
+}
+
+/// Direct has no redelivery: with nothing reserved the sender is told so.
+#[tokio::test]
+async fn a_direct_delivery_whose_reservation_fails_is_reported_dropped() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&dir.0, TARGET);
+    let (link, mut writer) = install_mesh(&rt, &[14; 32], &[13; 32], "peer", TARGET);
+    let lanes = engine::delivery_lanes(&rt);
+    rt.with_ingress(|ledger| ledger.fail_next_reserve()).unwrap();
+    let response = replay::direct(
+        &rt,
+        link,
+        1,
+        &json!({"type":"send","id":"rpc","message_id":"not-reserved","to":TARGET,
+            "body":"body","created_at_ms":NOW,"expires_at_ms":NOW+1000}),
+        &lanes,
+    )
+    .await;
+    assert_eq!(response["status"], "accepted", "{response}");
+    let receipt = next(&mut writer).await.value;
+    assert_eq!(receipt["status"], "dropped", "{receipt}");
+    assert!(plugin.try_recv().is_err());
+    lanes.shutdown().await;
+}
+
+/// After one delivery is left to be retried, nothing later of its session may
+/// be written on the same connection: it would arrive first.
+#[tokio::test]
+async fn nothing_overtakes_a_delivery_left_to_be_retried() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start().await;
+        let (a, am) = add_member(&mut fixture, "order-sender");
+        let (b, bm) = add_member(&mut fixture, "order-receiver");
+        let (tx_mgr, _tx_plugin) = manager(&fixture.temp.0.join("tx"), SOURCE);
+        let (rx_mgr, mut rx_plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+        let peer = |device, credential| {
+            Arc::new(Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: fixture.mesh.authority.root_spki().to_vec(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: FIXTURE_KEY,
+                ohttp: None,
+            })
+        };
+        let route = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
+        let receiver = attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let sender = attach(&tx_mgr, peer(a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        sender.refresh().await.unwrap();
+        for index in 0..4 {
+            tx_mgr
+                .send(SOURCE, &route, &format!("body {index}"), "", "bypass")
+                .await
+                .unwrap();
+        }
+        let first = next(&mut rx_plugin).await;
+        assert_eq!(first.value["body"], "body 0");
+        // The others queue up behind it; the next one cannot be reserved.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        rx_mgr
+            .with_ingress(|ledger| ledger.fail_next_reserve())
+            .unwrap();
+        first.written.unwrap().send(Ok(())).unwrap();
+        while !receiver.task.is_finished() {
+            if let Ok(push) = rx_plugin.try_recv() {
+                panic!("written after the retried one: {}", push.value["body"]);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rx_plugin.try_recv().is_err(), "written after the retried one");
+        receiver.stop().await;
+        sender.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A directory the relay cannot list must not cost the connection.
+#[tokio::test]
+async fn an_oversized_directory_keeps_the_link_and_the_last_directory() {
+    use crate::relay::tests::delivery_wire::add_member;
+    const OTHER: &str = "pi/other";
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start_listing_at_most(2).await;
+        let (a, am) = add_member(&mut fixture, "overflow-a");
+        let (b, bm) = add_member(&mut fixture, "overflow-b");
+        let (a_mgr, _a_plugin) = manager_at(&fixture.temp.0.join("a"), SOURCE, NOW);
+        let (b_mgr, _b_plugin) = manager_at(&fixture.temp.0.join("b"), TARGET, NOW);
+        let peer = |device, credential| {
+            Arc::new(Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: fixture.mesh.authority.root_spki().to_vec(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: FIXTURE_KEY,
+                ohttp: None,
+            })
+        };
+        let b_device = identity::fingerprint(b.device.spki());
+        let second = attach(&b_mgr, peer(b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let first = attach(&a_mgr, peer(a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        first.refresh().await.unwrap();
+        let route = format!("{TARGET}@{b_device}");
+        let resolves = || first.handle.directory.lock().unwrap().resolve(&route, NOW).is_ok();
+        assert!(resolves());
+        let reason = || a_mgr.state.lock().unwrap().incoming.replay.relay_status.reason;
+        // A third row takes the directory over what the relay lists.
+        let mut more = add_session(&b_mgr, OTHER);
+        b_mgr.state.lock().unwrap().mesh.wake.clone().notify_waiters();
+        tokio::time::timeout(BUDGET * 2, async {
+            loop {
+                assert!(first.refresh().await.is_ok(), "the relay link ended");
+                if !reason().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the overflow was never reported");
+        assert!(reason().contains("directory too large"), "{}", reason());
+        assert!(resolves(), "the last verified directory was dropped");
+        more.close();
+        second.stop().await;
+        first.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// An unchanged directory keeps routing, and still expires on this device.
+#[tokio::test]
+async fn an_unchanged_directory_is_kept_and_still_expires() {
+    use crate::relay::tests::delivery_wire::add_member;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start().await;
+        let (a, am) = add_member(&mut fixture, "revision-a");
+        let (b, bm) = add_member(&mut fixture, "revision-b");
+        let (a_mgr, _a_plugin) = manager_at(&fixture.temp.0.join("a"), SOURCE, NOW);
+        let (b_mgr, _b_plugin) = manager_at(&fixture.temp.0.join("b"), TARGET, NOW);
+        let peer = |device, credential| {
+            Arc::new(Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: fixture.mesh.authority.root_spki().to_vec(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: FIXTURE_KEY,
+                ohttp: None,
+            })
+        };
+        let b_device = identity::fingerprint(b.device.spki());
+        let second = attach(&b_mgr, peer(b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let first = attach(&a_mgr, peer(a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        first.refresh().await.unwrap();
+        let held = first.handle.listing.lock().unwrap().revision.clone();
+        assert!(!held.is_empty(), "no revision was asked for");
+        let route = format!("{TARGET}@{b_device}");
+        let resolves = |now| first.handle.directory.lock().unwrap().resolve(&route, now).is_ok();
+        first.refresh().await.unwrap();
+        assert_eq!(first.handle.listing.lock().unwrap().revision, held);
+        assert!(resolves(NOW));
+        // The relay's clock stands still: only this device's moves on.
+        let later = NOW + 365 * 24 * 60 * 60 * 1000;
+        a_mgr.clock.manual().unwrap().advance(later - NOW);
+        first.refresh().await.unwrap();
+        assert!(!resolves(later), "an expired entry survived an unchanged list");
+        second.stop().await;
+        first.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Directory traffic of an idle mesh: a `list` every 3 s as before revisions,
+/// the same answered unchanged, and the pushed revision every 20 s.
+#[tokio::test]
+async fn list_bytes_per_minute_of_an_idle_mesh() {
+    use crate::relay::{
+        tests::delivery_wire::add_member,
+        wire::{self, Reply},
+    };
+    const LISTS: usize = 24 * 60 * 60 / 3;
+    const PUSHES: usize = 24 * 60 * 60 / 20;
+    for devices in [5, 30] {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut fixture = Fixture::start().await;
+            let mut clients = Vec::new();
+            let mut manifest_bytes = 0;
+            for index in 0..devices {
+                let name = format!("bytes-{index}");
+                let (joined, member) = add_member(&mut fixture, &name);
+                let config = LinkConfig {
+                    root: fixture.mesh.authority.root_spki().to_vec(),
+                    device: Arc::new(joined.device),
+                    credential: member.as_bytes().to_vec(),
+                };
+                let mut client = Client::connect(
+                    fixture.addr,
+                    fixture.pin,
+                    &config.root,
+                    &config.device,
+                    &config.credential,
+                )
+                .await
+                .unwrap();
+                let dir = fixture.temp.0.join(&name);
+                let announcement = e2ee::Keys::load(&dir, &config)
+                    .unwrap()
+                    .publish(&config, NOW)
+                    .unwrap();
+                let rows = ["a", "b"]
+                    .map(|session| manifest::Row {
+                        id: format!("pi/{index:08}-0000-4000-8000-00000000000{session}"),
+                        harness: "pi".into(),
+                        name: Some(format!("session {session} of device {index}")),
+                        cwd: Some("/home/someone/workshop/some-project".into()),
+                        plaintext: None,
+                        endpoint: None,
+                    })
+                    .to_vec();
+                let signed = Publisher {
+                    state: &dir,
+                    root: &config.root,
+                    device: &config.device,
+                    credential: &config.credential,
+                }
+                .publish_e2ee(NOW, rows, &announcement)
+                .unwrap();
+                manifest_bytes = signed.len();
+                let request = Request::Snapshot {
+                    v: VERSION,
+                    id: rpc_id(),
+                    member: base64_encode(&config.credential),
+                    manifest: base64_encode(&signed),
+                };
+                assert!(matches!(
+                    client.call(request).await.unwrap(),
+                    Outcome::Snapshot { .. }
+                ));
+                clients.push(client);
+            }
+            // Request and reply as text frames, per device and minute.
+            let mut held = String::new();
+            let mut exchange = [0; 2];
+            for (round, bytes) in [None, Some(())].into_iter().zip(&mut exchange) {
+                let request = |revision: Option<String>| Request::List {
+                    v: VERSION,
+                    id: rpc_id(),
+                    revision,
+                    watch: false,
+                };
+                if round.is_some() {
+                    let Outcome::List {
+                        revision: Some(revision),
+                        ..
+                    } = clients[0].call(request(Some(String::new()))).await.unwrap()
+                    else {
+                        panic!("no revision")
+                    };
+                    held = revision;
+                }
+                let sent = request(round.map(|()| held.clone()));
+                let id = sent.id().to_owned();
+                let size = |message| match message {
+                    Some(tokio_tungstenite::tungstenite::Message::Text(text)) => text.len(),
+                    _ => panic!("not a frame"),
+                };
+                let sent_bytes = size(wire::frame(&sent));
+                let outcome = clients[0].call(sent).await.unwrap();
+                *bytes = sent_bytes
+                    + size(wire::frame(&Reply {
+                        id: &id,
+                        rpc_reply: true,
+                        outcome,
+                    }));
+            }
+            let push = match wire::frame(&wire::Push::Directory(wire::DirectoryPush {
+                revision: held.clone(),
+            })) {
+                Some(tokio_tungstenite::tungstenite::Message::Text(text)) => text.len(),
+                _ => panic!("not a frame"),
+            };
+            let [full, unchanged] = exchange.map(|bytes| bytes * LISTS);
+            let pushed = push * PUSHES;
+            println!(
+                "{devices} devices, manifest {manifest_bytes} B, list reply {} B, push {push} B; \
+                 per device and day: {full} B ({LISTS} requests) -> unchanged {unchanged} B \
+                 ({LISTS} requests) -> pushed {pushed} B (0 requests, {PUSHES} pushes)",
+                exchange[0]
+            );
+            assert!(unchanged * 10 < full && pushed * 10 < unchanged);
+            drop(clients);
+            fixture.stop().await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// Forwards to the relay until told to fall silent, leaving the connection up.
+async fn forwarder(to: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let silent = Arc::new(AtomicBool::new(false));
+    let cut = silent.clone();
+    tokio::spawn(async move {
+        while let Ok((down, _)) = listener.accept().await {
+            let up = tokio::net::TcpStream::connect(to).await.unwrap();
+            let (down_read, down_write) = down.into_split();
+            let (up_read, up_write) = up.into_split();
+            for (mut from, mut into) in [(down_read, up_write), (up_read, down_write)] {
+                let cut = cut.clone();
+                tokio::spawn(async move {
+                    let mut bytes = vec![0; 64 * 1024];
+                    while let Ok(read @ 1..) = from.read(&mut bytes).await {
+                        if !cut.load(Ordering::SeqCst) && into.write_all(&bytes[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (addr, silent)
+}
+
+fn watched_peer(fixture: &Fixture, addr: std::net::SocketAddr, name: &str, device: crate::intercom::mesh::identity::DeviceIdentity, credential: Vec<u8>) -> Arc<Peer> {
+    let _ = name;
+    Arc::new(Peer {
+        addr,
+        pin: fixture.pin,
+        root: fixture.mesh.authority.root_spki().to_vec(),
+        device: Arc::new(device),
+        credential,
+        fixture_key: FIXTURE_KEY,
+        ohttp: None,
+    })
+}
+
+/// The manager lists once, then only when told that something changed.
+#[tokio::test]
+async fn an_idle_link_does_not_list_and_a_change_reaches_it_promptly() {
+    use crate::relay::tests::delivery_wire::add_member;
+    use std::sync::atomic::Ordering;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start().await;
+        let (a, am) = add_member(&mut fixture, "push-a");
+        let (b, bm) = add_member(&mut fixture, "push-b");
+        let (a_mgr, _a_plugin) = manager_at(&fixture.temp.0.join("a"), SOURCE, NOW);
+        let (b_mgr, _b_plugin) = manager_at(&fixture.temp.0.join("b"), TARGET, NOW);
+        let b_device = identity::fingerprint(b.device.spki());
+        let first = attach(&a_mgr, watched_peer(&fixture, fixture.addr, "a", a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        // Past the first tick, which may publish.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let idle = fixture.lists.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(fixture.lists.load(Ordering::SeqCst), idle, "listed while idle");
+        let held = || first.handle.listing.lock().unwrap().revision.clone();
+        let before = held();
+        let started = std::time::Instant::now();
+        let second = attach(&b_mgr, watched_peer(&fixture, fixture.addr, "b", b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let route = format!("{TARGET}@{b_device}");
+        while first.handle.directory.lock().unwrap().resolve(&route, NOW).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_ne!(held(), before);
+        second.stop().await;
+        first.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_relay_that_falls_silent_is_still_noticed() {
+    use crate::relay::tests::delivery_wire::add_member;
+    use std::sync::atomic::Ordering;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start().await;
+        let (a, am) = add_member(&mut fixture, "silent-a");
+        let (a_mgr, _a_plugin) = manager_at(&fixture.temp.0.join("a"), SOURCE, NOW);
+        let (addr, silent) = forwarder(fixture.addr).await;
+        let link = attach(&a_mgr, watched_peer(&fixture, addr, "a", a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(link.refresh().await.is_ok());
+        silent.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !link.task.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(19), "not noticed");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("a silent relay was noticed after {:?}", started.elapsed());
+        link.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A relay from before revisions is listed at every refresh, as it always was.
+#[tokio::test]
+async fn an_older_relay_is_still_listed_every_refresh() {
+    use crate::relay::{policy, serve, tests::delivery_wire::add_member};
+    use std::sync::atomic::Ordering;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = policy::EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let mut fixture = Fixture::start_with_options(
+            temp,
+            mesh,
+            vec![root],
+            policy::RelayPolicy::new(policy::MemberAuthenticator, policy::InNetwork, tenants),
+            serve::Options {
+                legacy: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (a, am) = add_member(&mut fixture, "older-a");
+        let (a_mgr, _a_plugin) = manager_at(&fixture.temp.0.join("a"), SOURCE, NOW);
+        let link = attach(&a_mgr, watched_peer(&fixture, fixture.addr, "a", a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let connected = fixture.lists.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(fixture.lists.load(Ordering::SeqCst) >= connected + 2);
+        assert!(link.refresh().await.is_ok());
+        link.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// The status must not outlive the overflow, also when the directory that can
+/// be listed again is the very one still held.
+#[tokio::test]
+async fn an_overflow_status_clears_when_the_directory_returns_to_the_one_held() {
+    use crate::relay::tests::delivery_wire::add_member;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fixture = Fixture::start_listing_at_most(2).await;
+        let mut members = ["a", "b", "c"].map(|name| {
+            let (joined, member) = add_member(&mut fixture, &format!("returns-{name}"));
+            let (rt, plugin) = manager_at(&fixture.temp.0.join(name), &format!("pi/returns-{name}"), NOW);
+            (joined, member, rt, plugin)
+        })
+        .into_iter();
+        let mut next_link = || {
+            let (joined, member, rt, plugin) = members.next().unwrap();
+            let peer = watched_peer(&fixture, fixture.addr, "", joined.device, member.as_bytes().to_vec());
+            async move { (attach(&rt, peer).await.unwrap(), rt, plugin) }
+        };
+        let (first, a_mgr, _a) = next_link().await;
+        let (second, _b_mgr, _b) = next_link().await;
+        let reason = || a_mgr.state.lock().unwrap().incoming.replay.relay_status.reason;
+        let settle = |want_empty: bool| async move {
+            while reason().is_empty() != want_empty {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // `a` holds the directory of two devices.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (third, _c_mgr, _c) = next_link().await;
+        tokio::time::timeout(Duration::from_secs(5), settle(false))
+            .await
+            .expect("the overflow was never reported");
+        third.stop().await;
+        tokio::time::timeout(Duration::from_secs(5), settle(true))
+            .await
+            .expect("the overflow status stayed");
+        second.stop().await;
+        first.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A frame that is still arriving is a sign of life, however long it takes.
+#[tokio::test]
+async fn a_large_delivery_on_a_slow_link_arrives_once_without_a_reconnect() {
+    use crate::relay::tests::delivery_wire::add_member;
+    for rate in [64 * 1024, 32 * 1024] {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let mut fixture = Fixture::start().await;
+            let (a, am) = add_member(&mut fixture, "slow-sender");
+            let (b, bm) = add_member(&mut fixture, "slow-receiver");
+            let (tx_mgr, _tx_plugin) = manager(&fixture.temp.0.join("tx"), SOURCE);
+            let (rx_mgr, mut rx_plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+            let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, rate).await;
+            let route = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
+            let receiver = attach(&rx_mgr, watched_peer(&fixture, slow.addr, "", b.device, bm.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            let sender = attach(&tx_mgr, watched_peer(&fixture, fixture.addr, "", a.device, am.as_bytes().to_vec()))
+                .await
+                .unwrap();
+            sender.refresh().await.unwrap();
+            let body = "x".repeat(600 * 1024);
+            let started = std::time::Instant::now();
+            tx_mgr
+                .send(SOURCE, &route, &body, "", "bypass")
+                .await
+                .unwrap();
+            let push = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    tokio::select! {
+                        push = rx_plugin.recv() => break push.unwrap(),
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            assert!(!receiver.task.is_finished(), "dropped after {:?} at {rate} B/s", started.elapsed());
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            println!("{rate} B/s: arrived after {:?}", started.elapsed());
+            assert_eq!(push.value["body"].as_str().unwrap().len(), body.len());
+            push.written.unwrap().send(Ok(())).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(4), rx_plugin.recv()).await.is_err());
+            assert!(!receiver.task.is_finished(), "dropped after delivery");
+            receiver.stop().await;
+            sender.stop().await;
+            fixture.stop().await;
+        })
+        .await
+        .unwrap();
+    }
 }

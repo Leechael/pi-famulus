@@ -135,10 +135,12 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
     publish(&f, &mut pa, &a, ca.as_bytes(), &addr_a, "owner-a").await;
     publish(&f, &mut pb, &b, cb.as_bytes(), &addr_b, "owner-b").await;
     let root = f.mesh.authority.root_spki();
-    let Outcome::List { manifests } = origin
+    let Outcome::List { manifests, .. } = origin
         .call(Request::List {
             v: VERSION,
             id: id(),
+            revision: None,
+            watch: false,
         })
         .await
         .unwrap()
@@ -227,6 +229,8 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
         .call(Request::List {
             v: VERSION,
             id: id(),
+            revision: None,
+            watch: false,
         })
         .await
         .is_err(), "failed endpoint finish did not retire the client");
@@ -267,6 +271,8 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
         .call(Request::List {
             v: VERSION,
             id: id(),
+            revision: None,
+            watch: false,
         })
         .await
         .is_err(), "stale endpoint finish did not retire the client");

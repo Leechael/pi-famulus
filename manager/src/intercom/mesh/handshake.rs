@@ -1135,7 +1135,17 @@ async fn client_websocket_upgrade(
     tls: TlsStream<TcpStream>,
     tickets_received: Arc<AtomicU32>,
 ) -> Result<PreWebSocket, HandshakeError> {
-    client_websocket_upgrade_on(tls, tickets_received, "/", "mesh.invalid").await
+    client_websocket_upgrade_on(tls, tickets_received, "/", "mesh.invalid")
+        .await
+        .map(|(socket, _)| socket)
+}
+
+/// What a relay advertised on its upgrade response.
+fn relay_features(headers: &hyper::HeaderMap) -> Option<String> {
+    headers
+        .get(crate::relay::wire::FEATURES_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 async fn client_websocket_upgrade_on(
@@ -1143,7 +1153,7 @@ async fn client_websocket_upgrade_on(
     tickets_received: Arc<AtomicU32>,
     path: &'static str,
     host: &str,
-) -> Result<PreWebSocket, HandshakeError> {
+) -> Result<(PreWebSocket, Option<String>), HandshakeError> {
     let tls_failed = Arc::new(AtomicBool::new(false));
     let inbound = Arc::<AtomicU64>::default();
     let io = TokioIo::new(TrackedTls::new(
@@ -1191,25 +1201,30 @@ async fn client_websocket_upgrade_on(
     {
         return Err(HandshakeError::Protocol);
     }
+    let features = relay_features(response.headers());
     let upgraded = hyper::upgrade::on(response)
         .await
         .map_err(|_| HandshakeError::Protocol)?;
-    Ok(PreWebSocket {
-        io: TokioIo::new(upgraded),
-        inbound,
-        role: PreRole::Client,
-    })
+    Ok((
+        PreWebSocket {
+            io: TokioIo::new(upgraded),
+            inbound,
+            role: PreRole::Client,
+        },
+        features,
+    ))
 }
 
 async fn server_websocket_upgrade(
     tls: TlsStream<TcpStream>,
 ) -> Result<PreWebSocket, HandshakeError> {
-    server_websocket_upgrade_on(tls, "/").await
+    server_websocket_upgrade_on(tls, "/", None).await
 }
 
 async fn server_websocket_upgrade_on(
     tls: TlsStream<TcpStream>,
     path: &'static str,
+    features: Option<&'static str>,
 ) -> Result<PreWebSocket, HandshakeError> {
     let tickets_received = Arc::new(AtomicU32::new(0));
     let tls_failed = Arc::new(AtomicBool::new(false));
@@ -1247,6 +1262,12 @@ async fn server_websocket_upgrade_on(
                     hyper::header::HeaderValue::from_static("websocket"),
                 );
                 response.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, accept);
+                if let Some(features) = features {
+                    response.headers_mut().insert(
+                        crate::relay::wire::FEATURES_HEADER,
+                        hyper::header::HeaderValue::from_static(features),
+                    );
+                }
                 Ok(hyper::upgrade::on(request))
             } else {
                 *response.status_mut() = StatusCode::BAD_REQUEST;
@@ -1318,10 +1339,14 @@ impl RelayTls {
         &self.0.tls_kx
     }
 
-    pub(crate) async fn upgrade(self, deadline: Instant) -> Result<PreWebSocket, HandshakeError> {
+    pub(crate) async fn upgrade(
+        self,
+        deadline: Instant,
+        features: Option<&'static str>,
+    ) -> Result<PreWebSocket, HandshakeError> {
         timeout_at(
             deadline,
-            server_websocket_upgrade_on(self.0.stream, RELAY_PATH),
+            server_websocket_upgrade_on(self.0.stream, RELAY_PATH, features),
         )
         .await
         .map_err(|_| HandshakeError::Timeout)?
@@ -1357,7 +1382,7 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     pin: [u8; 32],
     authority: &str,
     deadline: Instant,
-) -> Result<(MeshStream, String, Arc<AtomicU64>), HandshakeError> {
+) -> Result<(MeshStream, String, Arc<AtomicU64>, Option<String>), HandshakeError> {
     let config = rpk_client_config(device_key(device)?, Some(pin))?;
     let tls = dial_tls_with_config(tcp, config, deadline).await?;
     if tls.handshake_kind != HandshakeKind::Full || tls.tickets_received != 0 {
@@ -1365,7 +1390,7 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     }
     let tls_kx = tls.tls_kx;
     let tickets = Arc::new(AtomicU32::new(0));
-    let socket = timeout_at(
+    let (socket, features) = timeout_at(
         deadline,
         client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, authority),
     )
@@ -1375,7 +1400,7 @@ pub(crate) async fn dial_pinned_relay_with_kx(
         return Err(HandshakeError::Tls);
     }
     let inbound = socket.inbound.clone();
-    Ok((socket.into_established().await, tls_kx, inbound))
+    Ok((socket.into_established().await, tls_kx, inbound, features))
 }
 
 fn native_root_store() -> Result<&'static RootCertStore, HandshakeError> {
@@ -1398,7 +1423,7 @@ pub(crate) async fn dial_https_relay_with_kx(
     server_name: &str,
     authority: &str,
     deadline: Instant,
-) -> Result<(MeshStream, String, Arc<AtomicU64>), HandshakeError> {
+) -> Result<(MeshStream, String, Arc<AtomicU64>, Option<String>), HandshakeError> {
     let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
     let roots = native_root_store()?.clone();
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -1418,14 +1443,14 @@ pub(crate) async fn dial_https_relay_with_kx(
         .map_err(|_| HandshakeError::Tls)?;
     let tls_kx = super::pqc_kx::format_kx_group(stream.get_ref().1);
     let tickets = Arc::new(AtomicU32::new(0));
-    let socket = timeout_at(
+    let (socket, features) = timeout_at(
         deadline,
         client_websocket_upgrade_on(TlsStream::Client(stream), tickets, RELAY_PATH, authority),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
     let inbound = socket.inbound.clone();
-    Ok((socket.into_established().await, tls_kx, inbound))
+    Ok((socket.into_established().await, tls_kx, inbound, features))
 }
 
 #[cfg(test)]
@@ -1434,13 +1459,24 @@ pub(crate) async fn client_plain_websocket_upgrade(
     authority: &str,
     deadline: Instant,
 ) -> Result<MeshStream, HandshakeError> {
-    let socket = timeout_at(
+    client_plain_websocket_upgrade_featured(tcp, authority, deadline)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+#[cfg(test)]
+pub(crate) async fn client_plain_websocket_upgrade_featured(
+    tcp: TcpStream,
+    authority: &str,
+    deadline: Instant,
+) -> Result<(MeshStream, Option<String>), HandshakeError> {
+    let (socket, features) = timeout_at(
         deadline,
         client_websocket_upgrade_plain(tcp, RELAY_PATH, authority),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
-    Ok(socket.into_established().await)
+    Ok((socket.into_established().await, features))
 }
 
 #[cfg(test)]
@@ -1448,7 +1484,7 @@ async fn client_websocket_upgrade_plain(
     tcp: TcpStream,
     path: &'static str,
     host: &str,
-) -> Result<PreWebSocket, HandshakeError> {
+) -> Result<(PreWebSocket, Option<String>), HandshakeError> {
     let io = TokioIo::new(tcp);
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(HELLO_MAX_BYTES)
@@ -1489,14 +1525,18 @@ async fn client_websocket_upgrade_plain(
     {
         return Err(HandshakeError::Protocol);
     }
+    let features = relay_features(response.headers());
     let upgraded = hyper::upgrade::on(response)
         .await
         .map_err(|_| HandshakeError::Protocol)?;
-    Ok(PreWebSocket {
-        io: TokioIo::new(upgraded),
-        inbound: Arc::default(),
-        role: PreRole::Client,
-    })
+    Ok((
+        PreWebSocket {
+            io: TokioIo::new(upgraded),
+            inbound: Arc::default(),
+            role: PreRole::Client,
+        },
+        features,
+    ))
 }
 
 fn application_websocket_config() -> WebSocketConfig {
@@ -4872,13 +4912,13 @@ mod tests {
             let tcp = timed_accept(&listener).await;
             let tls = RelayTls::accept(tcp, server_cfg, deadline).await.unwrap();
             let kx = tls.tls_kx().to_string();
-            let pre = tls.upgrade(deadline).await.unwrap();
+            let pre = tls.upgrade(deadline, None).await.unwrap();
             let _ws = pre.into_established().await;
             kx
         };
         let client_side = async {
             let tcp = timed_connect(address).await;
-            let (_ws, kx, _) = dial_pinned_relay_with_kx(
+            let (_ws, kx, ..) = dial_pinned_relay_with_kx(
                 tcp,
                 &pair.member.device,
                 relay_pin,

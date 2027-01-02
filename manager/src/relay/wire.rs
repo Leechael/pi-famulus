@@ -5,7 +5,7 @@ use super::{
     endpoint,
     submission::{Routing, Submission},
 };
-use crate::intercom::mesh::handshake::base64_encode;
+use crate::intercom::mesh::{handshake::base64_encode, identity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -13,6 +13,33 @@ use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFr
 use tokio_tungstenite::tungstenite::Message;
 
 pub(crate) const VERSION: u8 = 1;
+
+/// Response header on which a relay names what it accepts beyond version 1: on
+/// the WebSocket upgrade and on the HTTP v2 `open` response. Older relays send
+/// none, and older clients ignore it. Nothing else may carry an extension: the
+/// relay closes the connection on a request it cannot decode, and clients refuse
+/// unknown fields in what they parse.
+pub(crate) const FEATURES_HEADER: &str = "x-relay-features";
+pub(crate) const FEATURES: &str = "directory-revision,directory-push";
+/// The revision pushed while the directory is too large to list.
+pub(crate) const OVERFLOW_REVISION: &str = "overflow";
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Features {
+    pub directory_revision: bool,
+    /// The relay tells a connection that asks for it what the revision is.
+    pub directory_push: bool,
+}
+
+impl Features {
+    pub(crate) fn parse(header: Option<&str>) -> Self {
+        let has = |name| header.is_some_and(|value| value.split(',').any(|it| it.trim() == name));
+        Self {
+            directory_revision: has("directory-revision"),
+            directory_push: has("directory-push"),
+        }
+    }
+}
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_FRAME: usize = 1024 * 1024;
 
@@ -22,6 +49,14 @@ pub(crate) enum Request {
     List {
         v: u8,
         id: String,
+        /// The revision the client holds, empty for none. Only for relays that
+        /// advertise `directory-revision`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+        /// From now on, push the revision when it changes and now and then.
+        /// Only for relays that advertise `directory-push`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        watch: bool,
     },
     Snapshot {
         v: u8,
@@ -95,6 +130,12 @@ impl Request {
         }
     }
 
+    /// Uses something an older relay does not know.
+    #[cfg(test)]
+    pub(crate) fn is_extension(&self) -> bool {
+        matches!(self, Self::List { revision: Some(_), .. })
+    }
+
     pub(crate) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
             return None;
@@ -150,12 +191,27 @@ pub(crate) fn list(
         .collect()
 }
 
+/// A token for exactly what a `list` reply would carry. `epoch` is new in every
+/// relay process.
+pub(crate) fn revision(epoch: &str, manifests: &[Listed]) -> String {
+    let mut sent = epoch.as_bytes().to_vec();
+    sent.push(0);
+    // Strings and vectors of them always serialize.
+    serde_json::to_writer(&mut sent, manifests).expect("a directory serializes");
+    identity::fingerprint(&sent)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Outcome {
     List {
         manifests: Vec<Listed>,
+        /// Present when the request named a revision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
     },
+    /// What the client holds is still exactly what `list` would send.
+    ListUnchanged {},
     Snapshot {
         applied: Vec<String>,
         conflicts: Vec<String>,
@@ -193,6 +249,10 @@ pub(crate) enum Outcome {
     },
 }
 
+/// Names the refusal of a directory too large to list. A client keeps its link
+/// and its last directory on it, so the text is part of the protocol.
+pub(crate) const LIST_OVERFLOW: &str = "directory too large";
+
 pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
     use StoreError::*;
     let (code, message) = match error {
@@ -202,7 +262,7 @@ pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome>
             ("invalid_argument", invalid)
         }
         Capacity => ("unavailable", "session message capacity reached"),
-        ListOverflow => ("unavailable", "directory too large"),
+        ListOverflow => ("unavailable", LIST_OVERFLOW),
         Busy | Unavailable => ("unavailable", "operation unavailable"),
     };
     Some(Outcome::Error {
@@ -245,6 +305,14 @@ pub(crate) enum Push {
     Deliver(Deliver),
     Receipt(ReceiptPush),
     AuthorityRequest(AuthorityRequest),
+    /// The revision a `list` would carry now, for a connection that watches.
+    Directory(DirectoryPush),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectoryPush {
+    pub revision: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

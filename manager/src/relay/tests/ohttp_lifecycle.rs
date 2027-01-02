@@ -557,6 +557,8 @@ fn list() -> Request {
     Request::List {
         v: VERSION,
         id: uuid::Uuid::new_v4().to_string(),
+        revision: None,
+        watch: false,
     }
 }
 
@@ -748,7 +750,7 @@ async fn new_dial_receives_messages_claimed_by_the_previous_session() {
 
 async fn target_is_online(client: &mut Client) -> bool {
     match client.call(list()).await.unwrap() {
-        Outcome::List { manifests } => manifests
+        Outcome::List { manifests, .. } => manifests
             .iter()
             .any(|row| row.online.iter().any(|id| id == TARGET)),
         _ => panic!("expected a list"),
