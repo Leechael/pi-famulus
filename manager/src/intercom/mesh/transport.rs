@@ -1,4 +1,5 @@
 use super::commands::DEFAULT_MEMBER_VALIDITY_MS;
+use super::outbox::Outbox;
 use super::handshake::{
     accept_wire2, base64_decode, base64_encode, dial_wire2, keep, Direction, HandshakeError, Keep,
     LocalIdentity,
@@ -3513,7 +3514,15 @@ pub(crate) struct Traffic {
     writing: std::sync::atomic::AtomicBool,
     /// Bytes written after the last ping.
     since_ping: std::sync::atomic::AtomicU64,
+    /// When the last chunk of a transfer was handed to the socket.
+    transferred: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The size of the transfer in progress, or none.
+    transfer: std::sync::atomic::AtomicU64,
 }
+
+/// How long the end of a transfer may still be on its way once the socket has
+/// taken it, on a link slower than the backlog assumes.
+const TRANSFER_TAIL: Duration = Duration::from_secs(10);
 
 impl Traffic {
     /// Whether bytes are still on their way: ours out, or enough of the peer's
@@ -3524,6 +3533,23 @@ impl Traffic {
         arrived
             || self.writing.load(Ordering::Relaxed)
             || !self.outflow.lock().unwrap().remaining().is_zero()
+            || self.sending()
+    }
+
+    /// A transfer of ours is being written, or its end is still on the way.
+    fn sending(&self) -> bool {
+        self.transfer.load(Ordering::Relaxed) != 0
+            || self
+                .transferred
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() < TRANSFER_TAIL)
+    }
+
+    /// A stall within a transfer is given the time the whole frame would
+    /// have had if it were written in one piece.
+    fn stall_allowance(&self) -> Duration {
+        crate::intercom::frame::transfer_time(self.transfer.load(Ordering::Relaxed) as usize)
     }
 }
 
@@ -3554,8 +3580,7 @@ fn pushes() -> Pushes {
     mpsc::channel(128)
 }
 
-/// A queued frame as it goes on the wire. The daemon queues JSON text, which
-/// a v2 link sends as protobuf. None for a value that has no frame.
+/// A frame sent outside the writer, as it goes on the wire.
 fn on_wire(wire2: bool, message: Message) -> Option<Message> {
     let Message::Text(text) = &message else {
         return Some(message);
@@ -3586,14 +3611,29 @@ async fn write_frames(
     out: &mut mpsc::Receiver<Message>,
     traffic: &Traffic,
     wire2: bool,
+    claim: impl Fn(&str) -> bool,
 ) {
-    while let Some(message) = out.recv().await {
-        let close = message.is_close();
-        let Some(message) = on_wire(wire2, message) else {
-            mesh_log("dropped a frame that has no v2 form");
-            continue;
+    let mut outbox = Outbox::default();
+    loop {
+        if wire2 {
+            outbox.fill(out);
+        }
+        let message = match outbox.next(&claim) {
+            Some(message) => message,
+            None => match out.recv().await {
+                Some(message) if wire2 => {
+                    outbox.push(message);
+                    continue;
+                }
+                Some(message) => message,
+                None => break,
+            },
         };
-        let budget = WRITE_TIMEOUT + traffic.outflow.lock().unwrap().add(message.len());
+        let close = message.is_close();
+        traffic.transfer.store(outbox.whole() as u64, Ordering::Relaxed);
+        let budget = WRITE_TIMEOUT
+            + traffic.outflow.lock().unwrap().add(message.len())
+            + traffic.stall_allowance();
         if message.is_ping() {
             traffic.since_ping.store(0, Ordering::Relaxed);
         } else {
@@ -3601,12 +3641,36 @@ async fn write_frames(
         }
         traffic.writing.store(true, Ordering::Relaxed);
         let written = tokio::time::timeout(budget, sink.send(message)).await;
-        traffic.writing.store(false, Ordering::Relaxed);
+        // A transfer in progress is the link moving, between chunks too.
+        let mid_transfer = outbox.mid_transfer();
+        if outbox.ended_transfer() {
+            *traffic.transferred.lock().unwrap() = Some(tokio::time::Instant::now());
+        }
+        traffic.writing.store(mid_transfer, Ordering::Relaxed);
+        if !mid_transfer {
+            traffic.transfer.store(0, Ordering::Relaxed);
+        }
         if !matches!(written, Ok(Ok(()))) || close
         {
             break;
         }
     }
+}
+
+/// On a v2 link a request counts as written once its first message is handed
+/// to the socket. False for one that is settled already: a link that was cut
+/// or replaced before then has answered it as not written.
+fn claim_write(rt: &Shared, id: LinkId, generation: u64, request: &str) -> bool {
+    let mut state = rt.state.lock().unwrap();
+    let Some(link) = state.links.try_get_mut(id) else {
+        return false;
+    };
+    let key = (generation, request.to_owned());
+    if !link.connection.pending.contains_key(&key) {
+        return false;
+    }
+    link.connection.written.insert(key);
+    true
 }
 
 #[allow(clippy::too_many_arguments)] // Keep authenticated peer/session provenance explicit at this transport seam.
@@ -3641,7 +3705,13 @@ async fn session(
     let mut writer = JoinSet::new();
     let traffic = admitted.traffic.clone();
     let wire2 = admitted.wire2;
-    writer.spawn(async move { write_frames(sink, &mut out_rx, &traffic, wire2).await });
+    writer.spawn({
+        let rt = rt.clone();
+        async move {
+            let claim = |request: &str| claim_write(&rt, id, generation, request);
+            write_frames(sink, &mut out_rx, &traffic, wire2, claim).await
+        }
+    });
     drive_session(
         rt,
         id,
@@ -3697,6 +3767,7 @@ async fn drive_session(
         out: out_tx,
         wake: &wake,
         traffic: &admitted.traffic,
+        wire2: admitted.wire2,
     };
     let superseded = || drains(&rt, id, generation);
     loop {
@@ -3971,7 +4042,7 @@ async fn drive_session(
         if drain_until.is_some_and(|until| now >= until) {
             let read = admitted.traffic.inbound.load(std::sync::atomic::Ordering::Relaxed);
             let (heard, most) = drain_heard;
-            if read != heard && now < most {
+            if (read != heard || admitted.traffic.sending()) && now < most {
                 drain_until = Some(now.saturating_add(DRAIN_GRACE_MS).min(most));
                 drain_heard = (read, most);
             }
@@ -4143,7 +4214,9 @@ async fn drive_session(
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
-                let receipt = (str_field(&packet.value, "type") == "receipt").then(|| packet.value.clone());
+                let receipt = (str_field(&packet.value, "type") == "receipt"
+                    && on_wire(admitted.wire2, Message::Text(packet.value.to_string().into())).is_some())
+                .then(|| packet.value.clone());
                 if let Err(packet) = queue_packet(&writer, id, packet).await {
                     if !superseded() {
                         teardown_with_packet(&rt, id, peer_id, &fp, generation, &mut rx, Some(packet));
@@ -4406,6 +4479,8 @@ struct SocketWriter<'a> {
     out: &'a mpsc::Sender<Message>,
     wake: &'a Notify,
     traffic: &'a Traffic,
+    /// The writer marks requests as written, not the queue.
+    wire2: bool,
 }
 
 impl SocketWriter<'_> {
@@ -4414,7 +4489,9 @@ impl SocketWriter<'_> {
         let reserve = self.out.reserve();
         tokio::pin!(reserve);
         // Room comes when the frame being written is done.
-        let budget = WRITE_TIMEOUT + self.traffic.outflow.lock().unwrap().remaining();
+        let budget = WRITE_TIMEOUT
+            + self.traffic.outflow.lock().unwrap().remaining()
+            + self.traffic.stall_allowance();
         tokio::time::timeout(budget, async {
             loop {
                 let changed = self.wake.notified();
@@ -4486,7 +4563,9 @@ async fn queue_packet(
         if !connection.pending.contains_key(&key) {
             return Ok(());
         }
-        connection.written.insert(key);
+        if !writer.wire2 {
+            connection.written.insert(key);
+        }
     }
     // Sending through a reserved slot is synchronous. Keep it in the same
     // critical section as the written mark and generation check.
@@ -4515,10 +4594,18 @@ async fn write_receipts(
             crate::intercom::link_rpc::hand_over_receipts(&mut state, id);
             break;
         }
-        match state.take_receipt(id, writer.generation, Some(ping)) {
-            Some(receipt) => room.send(Message::Text(receipt.to_string().into())),
-            None => break,
+        let Some(receipt) = state.take_receipt(id, writer.generation, None) else {
+            break;
+        };
+        let message = Message::Text(receipt.to_string().into());
+        // One this link cannot carry stays unwritten.
+        if on_wire(writer.wire2, message.clone()).is_none() {
+            mesh_log("a receipt has no v2 form; it is not written");
+            continue;
         }
+        room.send(message);
+        let state = &mut state.mesh.receipts;
+        state.wrote(id, writer.generation, &receipt, ping);
     }
     Ok(())
 }
@@ -5960,14 +6047,14 @@ fn log_refusal(rt: &Shared, ip: &str, message: &str) {
     mesh_log(&format!("{ip}: {message}"));
 }
 
-fn mesh_log(message: &str) {
+pub(super) fn mesh_log(message: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "intercom mesh: {message}");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitise_label, sanitise_peer_name, teardown, Shared};
+use super::{sanitise_label, sanitise_peer_name, teardown, Shared};
     use crate::intercom::config::Config;
     use crate::intercom::link::LinkId;
     use crate::intercom::{Runtime, State};
@@ -7644,6 +7731,7 @@ mod tests {
             generation: 1,
             out: &out,
             wake: &wake,
+            wire2: false,
         };
         assert!(
             super::publish_snapshot(&rt, &writer, &mut String::new(), &mut 0, &mut false).await
@@ -10451,7 +10539,9 @@ mod tests {
     }
 
     async fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // Only a failure waits this long. Linking over a 600 ms round trip
+        // takes over 2 s, and longer on a busy host.
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if let Some(value) = check() {
                     return value;
@@ -10873,6 +10963,7 @@ mod tests {
             generation: 1,
             out: &out,
             wake: &wake,
+            wire2: false,
         };
         assert!(super::queue_packet(&writer, id, packet("sent"))
             .await
@@ -10916,6 +11007,7 @@ mod tests {
             generation: 1,
             out: &out,
             wake: &wake,
+            wire2: false,
         };
         assert!(super::queue_packet(&writer, id, frame.clone().into())
             .await
@@ -12761,7 +12853,7 @@ mod tests {
         let (out, mut frames) = tokio::sync::mpsc::channel(4);
         let (taken, mut sent) = tokio::sync::mpsc::unbounded_channel();
         let writer = tokio::spawn(async move {
-            super::write_frames(slow_sink(40 * 1024, taken), &mut frames, &Default::default(), false).await
+            super::write_frames(slow_sink(40 * 1024, taken), &mut frames, &Default::default(), false, |_| true).await
         });
         out.send(super::Message::Text("x".repeat(1 << 20).into())).await.unwrap();
         out.send(super::Message::Ping(vec![0; 8].into())).await.unwrap();
@@ -12777,8 +12869,412 @@ mod tests {
         let (taken, _sent) = tokio::sync::mpsc::unbounded_channel();
         out.send(super::Message::Text("x".repeat(1 << 20).into())).await.unwrap();
         let started = tokio::time::Instant::now();
-        super::write_frames(slow_sink(1, taken), &mut frames, &Default::default(), false).await;
+        super::write_frames(slow_sink(1, taken), &mut frames, &Default::default(), false, |_| true).await;
         assert!(started.elapsed() <= super::WRITE_TIMEOUT + Duration::from_secs(32));
+    }
+
+    /// A socket a test holds both ends of: what the session writes waits in a
+    /// channel of one until the test reads it.
+    struct Pipe {
+        incoming: tokio::sync::mpsc::Receiver<super::Message>,
+        outgoing: std::pin::Pin<Box<dyn futures_util::Sink<super::Message, Error = tokio_tungstenite::tungstenite::Error> + Send>>,
+    }
+
+    impl futures_util::Stream for Pipe {
+        type Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.incoming.poll_recv(cx).map(|frame| frame.map(Ok))
+        }
+    }
+
+    impl futures_util::Sink<super::Message> for Pipe {
+        type Error = tokio_tungstenite::tungstenite::Error;
+        fn poll_ready(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.outgoing.as_mut().poll_ready(cx)
+        }
+        fn start_send(mut self: std::pin::Pin<&mut Self>, item: super::Message) -> Result<(), Self::Error> {
+            self.outgoing.as_mut().start_send(item)
+        }
+        fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.outgoing.as_mut().poll_flush(cx)
+        }
+        fn poll_close(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.outgoing.as_mut().poll_close(cx)
+        }
+    }
+
+    /// A real session with its writer, on a v2 link: the ends a test holds.
+    struct V2Session {
+        rt: Shared,
+        inbound: tokio::sync::mpsc::Sender<super::Message>,
+        outbound: tokio::sync::mpsc::Receiver<super::Message>,
+        task: tokio::task::JoinHandle<()>,
+        temp: std::path::PathBuf,
+    }
+
+    async fn v2_session() -> V2Session {
+        let (rt, local, temp) = device_runtime();
+        let (inbound, incoming) = tokio::sync::mpsc::channel(64);
+        let (taken, outbound) = tokio::sync::mpsc::channel(1);
+        let pipe = Pipe {
+            incoming,
+            outgoing: Box::pin(futures_util::sink::unfold(
+                taken,
+                |taken: tokio::sync::mpsc::Sender<super::Message>, message| async move {
+                    taken.send(message).await.map_err(|_| tokio_tungstenite::tungstenite::Error::ConnectionClosed)?;
+                    Ok(taken)
+                },
+            )),
+        };
+        let admitted = super::super::handshake::Admitted {
+            traffic: Default::default(),
+            peer_spki: vec![],
+            peer_name: "trusted".into(),
+            kind: super::CredentialKind::First,
+            credential_not_after: u64::MAX,
+            direction: super::Direction::Inbound,
+            renewal_only: false,
+            presented: vec![],
+            tls_kx: String::new(),
+            wire2: true,
+        };
+        let task = tokio::spawn({
+            let rt = rt.clone();
+            let work = new_work(&rt);
+            async move {
+                super::session(rt, TEST_LINK, pipe, TEST_PEER, "fp".into(), 1, local, admitted,
+                    false, None, None, None, &work, super::pushes(), None).await;
+            }
+        });
+        wait_for(|| {
+            rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.is_some().then_some(())
+        })
+        .await;
+        V2Session { rt, inbound, outbound, task, temp }
+    }
+
+    impl V2Session {
+        fn attempt(&self, size: usize) -> tokio::task::JoinHandle<crate::intercom::engine::DirectAttempt> {
+            let rt = self.rt.clone();
+            let request = super::json!({"type":"send","to":"pi/target","from_mode":"bypass",
+                "message_id":"mid","body":"x".repeat(size)});
+            tokio::spawn(async move {
+                crate::intercom::engine::device_attempt(&rt, TEST_LINK, "authenticated-root", Some(1), request).await
+            })
+        }
+
+        /// The next chunk the socket takes; other messages are passed by.
+        async fn chunk(&mut self) -> usize {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(20), self.outbound.recv())
+                    .await
+                    .expect("nothing written")
+                    .expect("the socket closed");
+                if message.len() > 8 * 1024 {
+                    break message.len();
+                }
+            }
+        }
+
+        async fn cut(self) {
+            drop(self.inbound);
+            drop(self.outbound);
+            tokio::time::timeout(Duration::from_secs(20), self.task).await.unwrap().unwrap();
+            std::fs::remove_dir_all(self.temp).unwrap();
+        }
+    }
+
+    /// Whether the attempt ended as one that may have arrived.
+    fn outcome_unknown(attempt: crate::intercom::engine::DirectAttempt) -> bool {
+        use crate::intercom::engine::DirectAttempt::*;
+        match attempt {
+            Reply(reply) => reply["code"] == "unknown",
+            Failed { status, .. } => status == "unknown",
+            NoWrite => false,
+        }
+    }
+
+    /// A request queued behind another transfer has not been written: a cut
+    /// there proves it, and it may go by relay.
+    #[tokio::test]
+    async fn a_cut_before_the_first_chunk_is_a_proven_no_write() {
+        let mut v2 = v2_session().await;
+        let first = v2.attempt(900 * 1024);
+        v2.chunk().await;
+        let second = v2.attempt(100);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        v2.cut().await;
+        use crate::intercom::engine::DirectAttempt;
+        assert!(matches!(second.await.unwrap(), DirectAttempt::NoWrite));
+        assert!(outcome_unknown(first.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_cut_between_chunks_leaves_the_outcome_unknown() {
+        let mut v2 = v2_session().await;
+        let attempt = v2.attempt(900 * 1024);
+        v2.chunk().await;
+        v2.chunk().await;
+        v2.cut().await;
+        assert!(outcome_unknown(attempt.await.unwrap()));
+    }
+
+    /// The transfer a replaced connection had started goes on to its end, and
+    /// what it had not started is answered as not written.
+    #[tokio::test]
+    async fn a_replaced_connection_finishes_its_transfer_and_starts_no_other() {
+        let mut v2 = v2_session().await;
+        let first = v2.attempt(900 * 1024);
+        let mut taken = v2.chunk().await;
+        let second = v2.attempt(100);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let mut state = v2.rt.state.lock().unwrap();
+            super::supersede(&mut state, TEST_LINK);
+            state.mesh.arbitration.get_mut(&TEST_PEER).unwrap().generation = 2;
+            state.mesh.wake.notify_waiters();
+        }
+        use crate::intercom::engine::DirectAttempt;
+        assert!(matches!(second.await.unwrap(), DirectAttempt::NoWrite));
+        // Far longer than the grace period of a replaced connection. The
+        // last chunk is a small one, which `chunk` passes by.
+        while taken < 900 * 1024 - crate::wire::CHUNK {
+            v2.rt.clock.manual().unwrap().advance(300);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            taken += v2.chunk().await;
+        }
+        assert!(!first.is_finished(), "its answer is still awaited");
+        v2.cut().await;
+        assert!(outcome_unknown(first.await.unwrap()));
+    }
+
+    /// A stall at the start, amid or before the end of a transfer lasts as
+    /// long as a 900 KiB frame of version 1 was given, and cuts nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_chunk_may_stall_as_long_as_the_whole_frame_could() {
+        use futures_util::Sink;
+        let (out, mut queued) = tokio::sync::mpsc::channel(4);
+        let (taken, mut socket) = tokio::sync::mpsc::channel::<super::Message>(1);
+        let sink: std::pin::Pin<Box<dyn Sink<super::Message, Error = ()> + Send>> =
+            Box::pin(futures_util::sink::unfold(
+                taken,
+                |taken: tokio::sync::mpsc::Sender<super::Message>, message| async move {
+                    taken.send(message).await.map_err(drop)?;
+                    Ok(taken)
+                },
+            ));
+        let writer = tokio::spawn(async move {
+            super::write_frames(sink, &mut queued, &Default::default(), true, |_| true).await;
+        });
+        let body = "x".repeat(900 * 1024);
+        out.send(text(super::json!({"type":"send","id":"r","message_id":"m","to":"pi/a",
+            "from_mode":"bypass","body":body})))
+        .await
+        .unwrap();
+        let mut read = 0;
+        for chunk in 0.. {
+            if read >= body.len() {
+                break;
+            }
+            if [0, 20, 55].contains(&chunk) {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            read += socket.recv().await.expect("the transfer was cut").len();
+        }
+        drop(out);
+        writer.await.unwrap();
+    }
+
+    /// Marking it written would have the next pong count it as delivered.
+    #[tokio::test]
+    async fn a_receipt_with_no_v2_form_is_not_taken_for_delivered() {
+        use super::json;
+        let mut v2 = v2_session().await;
+        {
+            let mut state = v2.rt.state.lock().unwrap();
+            let now = v2.rt.clock.now_ms();
+            for (message, status) in [("odd", "no_such_status"), ("fine", "read")] {
+                let frame = json!({"type":"receipt","message_id":message,"from":"pi/target",
+                    "status":status});
+                let root = "authenticated-root".to_string();
+                state.mesh.receipts.hold(TEST_LINK, frame, root, now, Some(1));
+            }
+            state.mesh.wake.notify_waiters();
+        }
+        let payload = loop {
+            v2.rt.clock.manual().unwrap().advance(100);
+            let message = tokio::time::timeout(Duration::from_millis(100), v2.outbound.recv());
+            if let Ok(Some(super::Message::Ping(payload))) = message.await {
+                break payload;
+            }
+        };
+        v2.inbound.send(super::Message::Pong(payload)).await.unwrap();
+        wait_for(|| {
+            let held = format!("{:?}", v2.rt.state.lock().unwrap().mesh.receipts);
+            (!held.contains("fine")).then_some(())
+        })
+        .await;
+        {
+            let mut state = v2.rt.state.lock().unwrap();
+            let held: Vec<serde_json::Value> = std::iter::from_fn(|| {
+                let receipts = &mut state.mesh.receipts;
+                receipts.take(TEST_LINK, "authenticated-root", 2, None)
+            })
+            .collect();
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert_eq!(held[0]["message_id"], "odd");
+        }
+        v2.cut().await;
+    }
+
+    /// Half a transfer is not a message: it is not delivered, and the whole
+    /// one sent on the next link is delivered once.
+    #[tokio::test]
+    async fn a_transfer_cut_on_its_way_in_is_delivered_once_when_sent_again() {
+        use super::json;
+        let (rt, local, temp) = device_runtime();
+        let mut plugin = add_session(&rt, "pi/target");
+        let now = rt.clock.now_ms();
+        let send = json!({"type":"send","id":"one","message_id":"mid","to":"pi/target",
+            "from_mode":"prompting","body":"x".repeat(900 * 1024),
+            "created_at_ms":now,"expires_at_ms":now + 60_000});
+        let pieces = crate::wire::split(
+            crate::wire::encode(&crate::wire::direct::encode(&send).unwrap()).unwrap(),
+        );
+        let work = new_work(&rt);
+        let mut delivered = 0;
+        for (generation, count) in [(1, pieces.len() / 2), (2, pieces.len())] {
+            device_up_as(&rt, generation);
+            let (frames, incoming) = tokio::sync::mpsc::channel(128);
+            for piece in &pieces[..count] {
+                frames.try_send(super::Message::Binary(piece.clone().into())).unwrap();
+            }
+            let incoming = Box::pin(futures_util::stream::unfold(incoming, |mut rx| async move {
+                rx.recv().await.map(|frame| (Ok(frame), rx))
+            }));
+            let (session, mut outgoing) =
+                drive_test_wire2(&rt, local.clone(), work.clone(), generation, incoming);
+            if count == pieces.len() {
+                let ack = socket_text_until(&mut outgoing, |frame| frame["id"] == "one").await;
+                assert_eq!(ack["status"], "accepted", "{ack}");
+            }
+            while let Ok(Some(push)) =
+                tokio::time::timeout(Duration::from_millis(300), plugin.recv()).await
+            {
+                delivered += 1;
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+            drop(frames);
+            session.await.unwrap();
+        }
+        assert_eq!(delivered, 1);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Two supervised devices with the member dialled through a weak link to
+    /// the root; the session `pi/target` of the root counts what it is given.
+    async fn weak_pair(
+        delay: Duration,
+        rate: usize,
+    ) -> (Shared, Shared, Arc<std::sync::atomic::AtomicUsize>, std::path::PathBuf, [tokio::task::JoinHandle<()>; 2]) {
+        let (root_rt, peer_rt, _, temp, tasks) = supervised_pair(&[]).await;
+        let port = bound_address(&root_rt).await.parse::<std::net::SocketAddr>().unwrap().port();
+        let weak = crate::intercom::weak_link::start(([127, 0, 0, 1], port).into(), delay, rate).await;
+        let mut plugin = add_session(&root_rt, "pi/target");
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = delivered.clone();
+        tokio::spawn(async move {
+            while let Some(push) = plugin.recv().await {
+                if push.value.to_string().len() > 150 * 1024 {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+        });
+        super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", &weak.addr.to_string(), "lan", 1)
+            .unwrap();
+        peer_rt.state.lock().unwrap().mesh.peers_wake.notify_one();
+        for rt in [&root_rt, &peer_rt] {
+            wait_for(|| (rt.state.lock().unwrap().mesh.mesh_links == 1).then_some(())).await;
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while peer_rt.resolve_with_link("pi/target").await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        (root_rt, peer_rt, delivered, temp, tasks)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_body_arrives_over_a_600_ms_round_trip() {
+        let (root_rt, peer_rt, delivered, temp, tasks) =
+            weak_pair(Duration::from_millis(300), 0).await;
+        let result = peer_rt
+            .send("", "pi/target", &"x".repeat(200 * 1024), "", "")
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "accepted", "{result}");
+        wait_for(|| (delivered.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())).await;
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// The link stays up through a transfer of some seconds, and the member
+    /// still answers what the root asks meanwhile: its answer goes between
+    /// the chunks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_throttled_transfer_keeps_the_link_and_lets_answers_through() {
+        let (root_rt, peer_rt, delivered, temp, tasks) =
+            weak_pair(Duration::from_millis(50), 200 * 1024).await;
+        let mut back = add_session(&peer_rt, "pi/back");
+        tokio::spawn(async move {
+            while let Some(push) = back.recv().await {
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root_rt.resolve_with_link("pi/back").await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let generation = |rt: &Shared| {
+            rt.state.lock().unwrap().mesh.arbitration.values().map(|row| row.generation).collect::<Vec<_>>()
+        };
+        let before = generation(&peer_rt);
+        let started = std::time::Instant::now();
+        let large = tokio::spawn({
+            let peer_rt = peer_rt.clone();
+            async move { peer_rt.send("", "pi/target", &"x".repeat(500 * 1024), "", "").await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let asked = std::time::Instant::now();
+        let small = root_rt.send("", "pi/back", "hello", "", "").await.unwrap();
+        let answered = std::time::Instant::now();
+        eprintln!("answer behind the transfer: {:?}", answered - asked);
+        assert_eq!(small["status"], "accepted", "{small}");
+        let result = large.await.unwrap().unwrap();
+        // Most of the transfer was still to come. An answer queued behind it
+        // would have arrived about a round trip before its end. The throttle
+        // sets this gap, not how busy the host is.
+        let left = answered.elapsed();
+        assert!(left > Duration::from_millis(700), "{left:?}");
+        eprintln!("transfer: {:?}", started.elapsed());
+        assert_eq!(result["status"], "accepted", "{result}");
+        wait_for(|| (delivered.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())).await;
+        assert_eq!(generation(&peer_rt), before, "the link was replaced");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
