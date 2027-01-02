@@ -1031,6 +1031,9 @@ pub struct PeerDetailStatus {
     pub tls_kx: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u64>,
+    /// The wire protocol of the link the device had last: 1 JSON, 2 protobuf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<u8>,
     /// The IP address the device's live link comes from or goes to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub remote_ip: String,

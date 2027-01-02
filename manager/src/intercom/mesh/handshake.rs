@@ -265,15 +265,19 @@ pub struct Admitted {
     pub renewal_only: bool,
     pub presented: Vec<u8>,
     pub tls_kx: String,
+    /// The link speaks the v2 wire protocol once it is ready.
+    pub wire2: bool,
     pub(crate) traffic: Arc<super::transport::Traffic>,
 }
 
 impl Admitted {
-    /// Take the counter of the socket the peer was admitted on.
-    fn counting(mut self, inbound: Arc<AtomicU64>) -> Self {
+    /// Take the counter and the wire version of the socket the peer was
+    /// admitted on.
+    fn on(mut self, socket: &PreWebSocket) -> Self {
         let mut traffic = super::transport::Traffic::default();
-        traffic.inbound = inbound;
+        traffic.inbound = socket.inbound.clone();
         self.traffic = Arc::new(traffic);
+        self.wire2 = socket.wire2;
         self
     }
 }
@@ -889,6 +893,8 @@ pub(crate) struct PreWebSocket {
     /// See `TrackedTls::inbound`. Not counted on the relay server.
     inbound: Arc<AtomicU64>,
     role: PreRole,
+    /// Both ends asked for the v2 wire protocol on the upgrade.
+    pub(crate) wire2: bool,
 }
 
 impl PreWebSocket {
@@ -897,6 +903,7 @@ impl PreWebSocket {
             io: TokioIo::new(upgraded),
             inbound: Arc::default(),
             role: PreRole::Server,
+            wire2: false,
         }
     }
 
@@ -1134,10 +1141,17 @@ fn upgrade_transport_error(tls_failed: &AtomicBool) -> HandshakeError {
 async fn client_websocket_upgrade(
     tls: TlsStream<TcpStream>,
     tickets_received: Arc<AtomicU32>,
+    offer_wire2: bool,
 ) -> Result<PreWebSocket, HandshakeError> {
-    client_websocket_upgrade_on(tls, tickets_received, "/", "mesh.invalid")
+    client_websocket_upgrade_on(tls, tickets_received, "/", "mesh.invalid", offer_wire2)
         .await
         .map(|(socket, _)| socket)
+}
+
+fn speaks_wire2(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(crate::wire::HEADER)
+        .is_some_and(|value| value == crate::wire::VERSION)
 }
 
 /// What a relay advertised on its upgrade response.
@@ -1153,6 +1167,7 @@ async fn client_websocket_upgrade_on(
     tickets_received: Arc<AtomicU32>,
     path: &'static str,
     host: &str,
+    offer_wire2: bool,
 ) -> Result<(PreWebSocket, Option<String>), HandshakeError> {
     let tls_failed = Arc::new(AtomicBool::new(false));
     let inbound = Arc::<AtomicU64>::default();
@@ -1171,7 +1186,7 @@ async fn client_websocket_upgrade_on(
         let _ = connection.with_upgrades().await;
     }));
     let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method(Method::GET)
         .uri(path)
         .version(Version::HTTP_11)
@@ -1179,7 +1194,11 @@ async fn client_websocket_upgrade_on(
         .header(CONNECTION, "Upgrade")
         .header(UPGRADE, "websocket")
         .header(SEC_WEBSOCKET_VERSION, "13")
-        .header(SEC_WEBSOCKET_KEY, &key)
+        .header(SEC_WEBSOCKET_KEY, &key);
+    if offer_wire2 {
+        request = request.header(crate::wire::HEADER, crate::wire::VERSION);
+    }
+    let request = request
         .body(Empty::new())
         .map_err(|_| HandshakeError::Protocol)?;
     let response = sender
@@ -1202,6 +1221,7 @@ async fn client_websocket_upgrade_on(
         return Err(HandshakeError::Protocol);
     }
     let features = relay_features(response.headers());
+    let wire2 = offer_wire2 && speaks_wire2(response.headers());
     let upgraded = hyper::upgrade::on(response)
         .await
         .map_err(|_| HandshakeError::Protocol)?;
@@ -1210,6 +1230,7 @@ async fn client_websocket_upgrade_on(
             io: TokioIo::new(upgraded),
             inbound,
             role: PreRole::Client,
+            wire2,
         },
         features,
     ))
@@ -1217,14 +1238,16 @@ async fn client_websocket_upgrade_on(
 
 async fn server_websocket_upgrade(
     tls: TlsStream<TcpStream>,
+    accept_wire2: bool,
 ) -> Result<PreWebSocket, HandshakeError> {
-    server_websocket_upgrade_on(tls, "/", None).await
+    server_websocket_upgrade_on(tls, "/", None, accept_wire2).await
 }
 
 async fn server_websocket_upgrade_on(
     tls: TlsStream<TcpStream>,
     path: &'static str,
     features: Option<&'static str>,
+    accept_wire2: bool,
 ) -> Result<PreWebSocket, HandshakeError> {
     let tickets_received = Arc::new(AtomicU32::new(0));
     let tls_failed = Arc::new(AtomicBool::new(false));
@@ -1237,8 +1260,11 @@ async fn server_websocket_upgrade_on(
     ));
     let (upgrade_tx, upgrade_rx) = oneshot::channel();
     let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
+    let wire2 = Arc::new(AtomicBool::new(false));
+    let offered = wire2.clone();
     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
         let upgrade_tx = upgrade_tx.clone();
+        let offered = offered.clone();
         async move {
             let mut response = Response::new(Empty::<Bytes>::new());
             let websocket_accept = request
@@ -1267,6 +1293,13 @@ async fn server_websocket_upgrade_on(
                         crate::relay::wire::FEATURES_HEADER,
                         hyper::header::HeaderValue::from_static(features),
                     );
+                }
+                if accept_wire2 && speaks_wire2(request.headers()) {
+                    response.headers_mut().insert(
+                        crate::wire::HEADER,
+                        hyper::header::HeaderValue::from_static(crate::wire::VERSION),
+                    );
+                    offered.store(true, Ordering::Relaxed);
                 }
                 Ok(hyper::upgrade::on(request))
             } else {
@@ -1302,6 +1335,7 @@ async fn server_websocket_upgrade_on(
         io: TokioIo::new(upgraded),
         inbound,
         role: PreRole::Server,
+        wire2: wire2.load(Ordering::Relaxed),
     })
 }
 
@@ -1346,7 +1380,7 @@ impl RelayTls {
     ) -> Result<PreWebSocket, HandshakeError> {
         timeout_at(
             deadline,
-            server_websocket_upgrade_on(self.0.stream, RELAY_PATH, features),
+            server_websocket_upgrade_on(self.0.stream, RELAY_PATH, features, false),
         )
         .await
         .map_err(|_| HandshakeError::Timeout)?
@@ -1392,7 +1426,7 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     let tickets = Arc::new(AtomicU32::new(0));
     let (socket, features) = timeout_at(
         deadline,
-        client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, authority),
+        client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, authority, false),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
@@ -1445,7 +1479,7 @@ pub(crate) async fn dial_https_relay_with_kx(
     let tickets = Arc::new(AtomicU32::new(0));
     let (socket, features) = timeout_at(
         deadline,
-        client_websocket_upgrade_on(TlsStream::Client(stream), tickets, RELAY_PATH, authority),
+        client_websocket_upgrade_on(TlsStream::Client(stream), tickets, RELAY_PATH, authority, false),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
@@ -1486,6 +1520,7 @@ async fn client_websocket_upgrade_plain(
     host: &str,
 ) -> Result<(PreWebSocket, Option<String>), HandshakeError> {
     let io = TokioIo::new(tcp);
+    let offer_wire2 = false;
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(HELLO_MAX_BYTES)
         .handshake::<_, Empty<Bytes>>(io)
@@ -1526,6 +1561,7 @@ async fn client_websocket_upgrade_plain(
         return Err(HandshakeError::Protocol);
     }
     let features = relay_features(response.headers());
+    let wire2 = offer_wire2 && speaks_wire2(response.headers());
     let upgraded = hyper::upgrade::on(response)
         .await
         .map_err(|_| HandshakeError::Protocol)?;
@@ -1534,6 +1570,7 @@ async fn client_websocket_upgrade_plain(
             io: TokioIo::new(upgraded),
             inbound: Arc::default(),
             role: PreRole::Client,
+            wire2,
         },
         features,
     ))
@@ -1800,6 +1837,7 @@ async fn verify_peer(
         renewal_only,
         presented: presentation,
         tls_kx,
+        wire2: false,
     };
     Ok((admitted, verified))
 }
@@ -1875,11 +1913,32 @@ fn pinned_peer_matches(expected: &[u8], peer_spki: &[u8]) -> bool {
         || (expected.len() == 32 && identity::mesh_id(peer_spki).as_slice() == expected)
 }
 
+/// Dials a link that speaks JSON, as the caller of the returned stream does.
 pub async fn dial(
     tcp: TcpStream,
     local: Arc<LocalIdentity>,
     expected_peer_spki: Option<Vec<u8>>,
     now_ms: u64,
+) -> Result<Established, HandshakeError> {
+    dial_as(tcp, local, expected_peer_spki, now_ms, false).await
+}
+
+/// `dial`, offering the v2 wire protocol.
+pub(crate) async fn dial_wire2(
+    tcp: TcpStream,
+    local: Arc<LocalIdentity>,
+    expected_peer_spki: Option<Vec<u8>>,
+    now_ms: u64,
+) -> Result<Established, HandshakeError> {
+    dial_as(tcp, local, expected_peer_spki, now_ms, true).await
+}
+
+async fn dial_as(
+    tcp: TcpStream,
+    local: Arc<LocalIdentity>,
+    expected_peer_spki: Option<Vec<u8>>,
+    now_ms: u64,
+    wire2: bool,
 ) -> Result<Established, HandshakeError> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let tls = dial_tls(tcp, &local, deadline).await?;
@@ -1895,7 +1954,7 @@ pub async fn dial(
     let tickets_received = Arc::new(AtomicU32::new(tls.tickets_received));
     let mut stream = timeout_at(
         deadline,
-        client_websocket_upgrade(tls.stream, tickets_received.clone()),
+        client_websocket_upgrade(tls.stream, tickets_received.clone(), wire2),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;
@@ -1944,7 +2003,7 @@ pub async fn dial(
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
-    let admitted = admitted.counting(stream.inbound.clone());
+    let admitted = admitted.on(&stream);
     let stream = stream.into_established().await;
     Ok(Established { stream, admitted })
 }
@@ -1954,7 +2013,16 @@ pub async fn accept(
     local: Arc<LocalIdentity>,
     now_ms: u64,
 ) -> Result<Established, HandshakeError> {
-    accept_timed(tcp, local, now_ms, HANDSHAKE_TIMEOUT).await
+    accept_timed(tcp, local, now_ms, HANDSHAKE_TIMEOUT, false).await
+}
+
+/// `accept`, taking up the v2 wire protocol when the peer offers it.
+pub(crate) async fn accept_wire2(
+    tcp: TcpStream,
+    local: Arc<LocalIdentity>,
+    now_ms: u64,
+) -> Result<Established, HandshakeError> {
+    accept_timed(tcp, local, now_ms, HANDSHAKE_TIMEOUT, true).await
 }
 
 async fn accept_timed(
@@ -1962,13 +2030,14 @@ async fn accept_timed(
     local: Arc<LocalIdentity>,
     now_ms: u64,
     timeout: Duration,
+    wire2: bool,
 ) -> Result<Established, HandshakeError> {
     let deadline = Instant::now() + timeout;
     let tls = accept_tls(tcp, &local, deadline).await?;
     if tls.handshake_kind != HandshakeKind::Full {
         return Err(HandshakeError::Tls);
     }
-    let mut stream = timeout_at(deadline, server_websocket_upgrade(tls.stream))
+    let mut stream = timeout_at(deadline, server_websocket_upgrade(tls.stream, wire2))
         .await
         .map_err(|_| HandshakeError::Timeout)??;
     if tls.peer_spki == local.device.spki() {
@@ -2013,7 +2082,7 @@ async fn accept_timed(
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
-    let admitted = admitted.counting(stream.inbound.clone());
+    let admitted = admitted.on(&stream);
     let stream = stream.into_established().await;
     Ok(Established { stream, admitted })
 }
@@ -2328,7 +2397,7 @@ mod tests {
         let tls = dial_tls(tcp, identity, deadline).await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(5),
-            client_websocket_upgrade(tls.stream, Arc::new(AtomicU32::new(tls.tickets_received))),
+            client_websocket_upgrade(tls.stream, Arc::new(AtomicU32::new(tls.tickets_received)), false),
         )
         .await
         .unwrap()
@@ -2359,7 +2428,7 @@ mod tests {
             .unwrap();
         let tls = accept_tls(tcp, &identity, deadline).await.unwrap();
         let mut stream =
-            tokio::time::timeout(Duration::from_secs(5), server_websocket_upgrade(tls.stream))
+            tokio::time::timeout(Duration::from_secs(5), server_websocket_upgrade(tls.stream, false))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2683,7 +2752,7 @@ mod tests {
         let server_identity = pair.root.clone();
         let server = tokio::spawn(async move {
             let tcp = timed_accept(&listener).await;
-            accept_timed(tcp, server_identity, now_ms, timeout).await
+            accept_timed(tcp, server_identity, now_ms, timeout, false).await
         });
         let mut stream = raw_websocket(address, &pair.member).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2708,7 +2777,7 @@ mod tests {
         let server_identity = pair.root.clone();
         let server = tokio::spawn(async move {
             let tcp = timed_accept(&listener).await;
-            accept_timed(tcp, server_identity, now_ms, timeout).await
+            accept_timed(tcp, server_identity, now_ms, timeout, false).await
         });
         let mut stream = raw_websocket(address, &pair.member).await;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3985,6 +4054,7 @@ mod tests {
             renewal_only: false,
             presented: Vec::new(),
             tls_kx: "X25519MLKEM768".into(),
+            wire2: false,
         };
         let debug = format!("{admitted:?}");
         let display = format!("{admitted}");
@@ -4155,6 +4225,40 @@ mod tests {
         text
     }
 
+    /// v2 only when the client offers it and the server echoes it: an older
+    /// end, or a proxy that drops the header, leaves both on JSON.
+    #[tokio::test]
+    async fn the_wire_version_is_agreed_on_the_upgrade_or_stays_json() {
+        let pair = MemberPair::new(1_000_000);
+        for (offer, accept) in [(true, true), (true, false), (false, true), (false, false)] {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = async {
+                let tcp = timed_accept(&listener).await;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let tls = accept_tls(tcp, &pair.root, deadline).await.unwrap();
+                server_websocket_upgrade_on(tls.stream, "/", None, accept)
+                    .await
+                    .unwrap()
+            };
+            let client = async {
+                let tcp = timed_connect(address).await;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let tls = dial_tls(tcp, &pair.member, deadline).await.unwrap();
+                let tickets = Arc::new(AtomicU32::new(tls.tickets_received));
+                client_websocket_upgrade_on(tls.stream, tickets, "/", "mesh.invalid", offer)
+                    .await
+                    .unwrap()
+                    .0
+            };
+            let (server, client) = tokio::join!(server, client);
+            assert_eq!(client.wire2, offer && accept, "{offer} {accept}");
+            assert_eq!(server.wire2, offer && accept, "{offer} {accept}");
+        }
+    }
+
     async fn paired_pre_websockets(pair: &MemberPair) -> (PreWebSocket, PreWebSocket) {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -4171,7 +4275,7 @@ mod tests {
             )
             .await
             .unwrap();
-            server_websocket_upgrade(tls.stream).await.unwrap()
+            server_websocket_upgrade(tls.stream, false).await.unwrap()
         };
         let client = async move {
             let tcp = timed_connect(address).await;
@@ -4182,7 +4286,7 @@ mod tests {
             )
             .await
             .unwrap();
-            client_websocket_upgrade(tls.stream, Arc::new(AtomicU32::new(tls.tickets_received)))
+            client_websocket_upgrade(tls.stream, Arc::new(AtomicU32::new(tls.tickets_received)), false)
                 .await
                 .unwrap()
         };

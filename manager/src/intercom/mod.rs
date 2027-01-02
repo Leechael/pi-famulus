@@ -177,6 +177,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
                 remote_sessions: 0,
                 tls_kx: String::new(),
                 rtt_ms: None,
+                wire: None,
                 remote_ip: String::new(),
                 paused: t.paused,
             }
@@ -785,6 +786,7 @@ impl Runtime {
                 remote_sessions: remote_count,
                 tls_kx: p.tls_kx.clone(),
                 rtt_ms: p.rtt_ms,
+                wire: p.wire,
                 // Only the record of the linked device itself knows this.
                 remote_ip: recorded
                     .filter(|r| p.state.starts_with("connected") && r.fingerprint.eq_ignore_ascii_case(&p.fingerprint))

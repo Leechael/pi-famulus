@@ -2,12 +2,11 @@
 //! types the daemon and the relay already work with, and chunking. The schema
 //! is `proto/wire.proto`.
 
-#![allow(dead_code)] // The transports use it from the next change on.
-
 #[allow(clippy::all, dead_code)]
 #[rustfmt::skip]
 pub(crate) mod pb;
 pub(crate) mod direct;
+#[allow(dead_code)] // The relay uses it from a later change on.
 pub(crate) mod relay;
 
 #[cfg(test)]
@@ -45,6 +44,7 @@ pub(crate) fn encode(frame: &pb::Frame) -> Option<Vec<u8>> {
 }
 
 /// The messages an encoded frame is sent as.
+#[allow(dead_code)] // Nothing sends chunks yet.
 pub(crate) fn split(encoded: Vec<u8>) -> Vec<Vec<u8>> {
     if encoded.len() <= CHUNK {
         return vec![encoded];
