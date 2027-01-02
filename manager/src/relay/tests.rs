@@ -175,6 +175,7 @@ impl Fixture {
         let store = SqliteStore::open(&db, clock.clone(), store_policy(&options))
             .await
             .unwrap();
+        store.skip_fsync_for_test().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
@@ -296,6 +297,7 @@ impl Fixture {
         let store = SqliteStore::open(&db, clock.clone(), store_policy(&options))
             .await
             .unwrap();
+        store.skip_fsync_for_test().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();

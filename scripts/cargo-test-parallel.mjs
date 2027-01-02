@@ -14,7 +14,8 @@
 //
 // Coverage is identical to `cargo test`; only scheduling differs:
 // - ordinary binaries start longest-first, at most PI_FAMULUS_TEST_JOBS at a
-//   time, sharing the available CPUs unless RUST_TEST_THREADS is set;
+//   time, sharing the available CPUs unless RUST_TEST_THREADS is set (a
+//   binary in MIN_THREADS gets at least that many tests in flight);
 // - SOLO binaries then run one by one with the machine to themselves. They
 //   either load every CPU on purpose (lifecycle_stress) or assert wall-clock
 //   bounds that must not measure other suites' load (lifecycle_adversarial,
@@ -53,6 +54,12 @@ const WEIGHT = {
 // Never overlapped with anything; see the header.
 export const SOLO = ['lifecycle_stress', 'lifecycle_adversarial', 'backpressure', 'timing_canary'];
 
+// Binaries whose tests mostly wait (timers, loopback, disk flushes), so a CPU
+// share is the wrong thread budget: the library's unit tests need about three
+// CPU-minutes in all, but ~15 minutes of wall time on one test thread. One
+// process with more threads still runs each test exactly once.
+const MIN_THREADS = { pi_famulus: 4 };
+
 export function defaultJobs(platform = process.platform, cpus = availableParallelism()) {
   if (platform === 'win32') return 1;
   return Math.max(2, Math.min(3, cpus));
@@ -61,10 +68,10 @@ export function defaultJobs(platform = process.platform, cpus = availableParalle
 // Without a budget each overlapping harness starts a full machine's worth
 // of workers, before any daemons or shell tasks. Give the first (longest)
 // suites the remainder. Both libtest and the taskkit harness accept this.
-export function parallelArgs(slot, jobs, cpus = availableParallelism(), env = process.env) {
+export function parallelArgs(name, slot, jobs, cpus = availableParallelism(), env = process.env) {
   if (jobs === 1 || env.RUST_TEST_THREADS) return [];
   const threads = Math.floor(cpus / jobs) + (slot < cpus % jobs ? 1 : 0);
-  return [`--test-threads=${Math.max(1, threads)}`];
+  return [`--test-threads=${Math.max(1, threads, MIN_THREADS[name] ?? 0)}`];
 }
 
 /** Test executables from `cargo --message-format=json` stdout lines. */
@@ -249,7 +256,7 @@ async function main(args) {
     console.log(`[${Math.round((now - started) / 1000)}s] still running: ${busy}`);
   }, 120_000);
   const results = [
-    ...await pool(parallel, jobs, (b, slot) => runWithRetries(b, { args: parallelArgs(slot, jobs), retries })),
+    ...await pool(parallel, jobs, (b, slot) => runWithRetries(b, { args: parallelArgs(b.name, slot, jobs), retries })),
     ...await pool(solo, 1, b => runWithRetries(b, { retries })),
   ];
   clearInterval(heartbeat);

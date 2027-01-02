@@ -81,12 +81,20 @@ test('overlaps binaries on Unix but keeps Windows sequential', () => {
 });
 
 test('overlapping harnesses share CPUs, giving spare threads to the longest suites', () => {
-  const args = (cpus, jobs) => Array.from({ length: jobs }, (_, slot) => parallelArgs(slot, jobs, cpus, {}));
+  const args = (cpus, jobs) => Array.from({ length: jobs }, (_, slot) => parallelArgs('cli', slot, jobs, cpus, {}));
   assert.deepEqual(args(10, 3), [['--test-threads=4'], ['--test-threads=3'], ['--test-threads=3']]);
   assert.deepEqual(args(4, 2), [['--test-threads=2'], ['--test-threads=2']]);
   assert.deepEqual(args(1, 2), [['--test-threads=1'], ['--test-threads=1']]);
   assert.deepEqual(args(4, 1), [[]]);
-  assert.deepEqual(parallelArgs(0, 3, 10, { RUST_TEST_THREADS: '2' }), []);
+  assert.deepEqual(parallelArgs('cli', 0, 3, 10, { RUST_TEST_THREADS: '2' }), []);
+});
+
+test('the library tests, which mostly wait, get more tests in flight than their CPU share', () => {
+  assert.deepEqual(parallelArgs('pi_famulus', 1, 3, 4, {}), ['--test-threads=4']);
+  assert.deepEqual(parallelArgs('pi_famulus', 0, 3, 64, {}), ['--test-threads=22']);
+  assert.deepEqual(parallelArgs('pi-famulus', 1, 3, 4, {}), ['--test-threads=1']);
+  assert.deepEqual(parallelArgs('pi_famulus', 0, 3, 4, { RUST_TEST_THREADS: '1' }), []);
+  assert.deepEqual(parallelArgs('pi_famulus', 0, 1, 4, {}), []);
 });
 
 test('a process a test leaves behind holding stdout does not hang the run', { skip: process.platform === 'win32' }, async () => {

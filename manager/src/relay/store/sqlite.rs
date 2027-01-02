@@ -227,6 +227,19 @@ impl SqliteStore {
         *self.list_work.lock().unwrap()
     }
 
+    /// Keeps commits from waiting for the disk, so a test's time does not
+    /// depend on how fast the temporary directory can flush.
+    #[cfg(test)]
+    pub(crate) async fn skip_fsync_for_test(&self) {
+        self.run(|connection| {
+            connection
+                .execute_batch("PRAGMA synchronous = OFF;")
+                .map_err(map_sql_error)
+        })
+        .await
+        .unwrap();
+    }
+
     async fn run<T, F>(&self, operation: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
