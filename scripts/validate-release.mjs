@@ -63,7 +63,9 @@ export function validateMetadata(root, { tag, repository = REPOSITORY } = {}) {
       for (const key of ['dependencies', 'optionalDependencies', 'peerDependencies', 'devDependencies']) assert.equal(Object.keys(m[key] ?? {}).length, 0, `native dependencies forbidden: ${p.name}`);
     }
   }
-  assert.deepEqual(pkg.files, ['src', 'bin', 'README.md'], 'root files contract');
+  assert.deepEqual(pkg.files, ['src', 'roam', 'bin', 'README.md'], 'root files contract');
+  const roamManifest = JSON.parse(readFileSync(join(root, 'extension/roam/plugin.json'), 'utf8'));
+  assert.equal(roamManifest.version, version, 'roam plugin manifest version mismatch');
   assert.deepEqual(pkg.bin, { 'pi-famulus': './bin/pi-famulus.js' }, 'root CLI contract');
   assert.deepEqual(pkg.optionalDependencies, Object.fromEntries(PLATFORMS.map(p => [p.name, version])), 'root optional native dependencies must match version exactly');
   const cargo = readFileSync(join(root, 'manager/Cargo.toml'), 'utf8').match(/\[package\]([\s\S]*?)(?=\n\[|$)/)?.[1];

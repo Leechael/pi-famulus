@@ -33,6 +33,13 @@ export function bumpRelease(root, version) {
   pkg.optionalDependencies = Object.fromEntries(PLATFORMS.map(p => [p.name, version]));
   writeJson(extensionPkg, pkg);
 
+  const roamManifestPath = join(root, 'extension/roam/plugin.json');
+  if (existsSync(roamManifestPath)) {
+    const roamManifest = readJson(roamManifestPath);
+    roamManifest.version = version;
+    writeJson(roamManifestPath, roamManifest);
+  }
+
   for (const p of PLATFORMS) {
     const path = join(root, p.directory, 'package.json');
     const native = readJson(path);

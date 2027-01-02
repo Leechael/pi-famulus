@@ -21,7 +21,8 @@ function fixture(t, fixtureVersion = version) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const put = (path, value) => { mkdirSync(join(root, path, '..'), { recursive: true }); writeFileSync(join(root, path), typeof value === 'string' ? value : JSON.stringify(value)); };
   const repo = directory => ({ type: 'git', url: `https://github.com/${repository}`, directory });
-  put('extension/package.json', { name: 'pi-famulus', version: fixtureVersion, type: 'module', repository: repo('extension'), files: ['src', 'bin', 'README.md'], bin: { 'pi-famulus': './bin/pi-famulus.js' }, optionalDependencies: Object.fromEntries(PLATFORMS.map(p => [p.name, fixtureVersion])) });
+  put('extension/package.json', { name: 'pi-famulus', version: fixtureVersion, type: 'module', repository: repo('extension'), files: ['src', 'roam', 'bin', 'README.md'], bin: { 'pi-famulus': './bin/pi-famulus.js' }, optionalDependencies: Object.fromEntries(PLATFORMS.map(p => [p.name, fixtureVersion])) });
+  put('extension/roam/plugin.json', { name: 'famulus', version: fixtureVersion, title: 'Famulus', description: 'Test package', requires: ['pi.harness', 'pi.sessions'] });
   put('extension/src/config.ts', 'export const config = true;');
   put('extension/src/manager-client.ts', `const EXTENSION_VERSION = "${fixtureVersion}";\n`);
   put('extension/src/native-manager.js', 'export const native = true;');
@@ -85,6 +86,7 @@ test('bump-release writes every versioned manifest including prerelease', t => {
   });
   bumpRelease(root, '0.1.3-beta.0');
   assert.equal(JSON.parse(readFileSync(join(root, 'extension/package.json'))).version, '0.1.3-beta.0');
+  assert.equal(JSON.parse(readFileSync(join(root, 'extension/roam/plugin.json'))).version, '0.1.3-beta.0');
   assert.equal(JSON.parse(readFileSync(join(root, 'extension/package.json'))).optionalDependencies['pi-famulus-linux-x64'], '0.1.3-beta.0');
   assert.equal(JSON.parse(readFileSync(join(root, 'npm/linux-x64/package.json'))).version, '0.1.3-beta.0');
   assert.match(readFileSync(join(root, 'manager/Cargo.toml'), 'utf8'), /version = "0\.1\.3-beta\.0"/);
@@ -135,6 +137,7 @@ function versionCarriers(root) {
   const distinct = values => [...new Set(Object.values(values))].join();
   return {
     'extension/package.json': json('extension/package.json').version,
+    'extension/roam/plugin.json': json('extension/roam/plugin.json').version,
     'extension optionalDependencies': distinct(json('extension/package.json').optionalDependencies),
     ...Object.fromEntries(PLATFORMS.map(p => [`${p.directory}/package.json`, json(`${p.directory}/package.json`).version])),
     'manager/Cargo.toml': text('manager/Cargo.toml').match(/^version = "([^"]+)"/m)[1],
