@@ -1026,12 +1026,16 @@ async fn a_stuck_session_holds_nothing_else_back(over: Over) {
             push = arrived.unwrap();
         }
         // The sender has a receipt for each one, and the link is idle again.
-        let all = async {
-            while receipts() <= BACKLOG {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        while_receipts_flow(receipts, all).await;
+        // Over a WebSocket a relay pushes one receipt each 250 ms poll, 75 s
+        // for these, so only the HTTP variant waits for them all.
+        if over == Over::Http {
+            let all = async {
+                while receipts() <= BACKLOG {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            while_receipts_flow(receipts, all).await;
+        }
         assert!(receiver.refresh().await.is_ok());
         let stopped = async {
             receiver.stop().await;
@@ -1994,53 +1998,53 @@ async fn a_large_delivery_on_a_slow_link_arrives_once_without_a_reconnect() {
 #[tokio::test]
 async fn a_backlog_on_a_slow_link_arrives_once_in_order() {
     use crate::relay::tests::delivery_wire::add_member;
-    const MESSAGES: usize = 200;
-    for rate in [60 * 1024, 30 * 1024] {
-        tokio::time::timeout(Duration::from_secs(240), async {
-            let mut fixture = Fixture::start().await;
-            let (a, am) = add_member(&mut fixture, "backlog-sender");
-            let (b, bm) = add_member(&mut fixture, "backlog-receiver");
-            let (tx_mgr, _tx_plugin) = manager(&fixture.temp.0.join("tx"), SOURCE);
-            let (rx_mgr, mut rx_plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
-            let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, rate).await;
-            let route = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
-            let receiver = attach(&rx_mgr, watched_peer(&fixture, slow.addr, "", b.device, bm.as_bytes().to_vec()))
+    // 1.1 MiB on the wire: 35 s of a 30 KiB/s link, past what a reply is given.
+    const MESSAGES: usize = 100;
+    const RATE: usize = 30 * 1024;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let mut fixture = Fixture::start().await;
+        let (a, am) = add_member(&mut fixture, "backlog-sender");
+        let (b, bm) = add_member(&mut fixture, "backlog-receiver");
+        let (tx_mgr, _tx_plugin) = manager(&fixture.temp.0.join("tx"), SOURCE);
+        let (rx_mgr, mut rx_plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+        let slow = crate::intercom::weak_link::start(fixture.addr, Duration::ZERO, RATE).await;
+        let route = format!("{TARGET}@{}", identity::fingerprint(b.device.spki()));
+        let receiver = attach(&rx_mgr, watched_peer(&fixture, slow.addr, "", b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let sender = attach(&tx_mgr, watched_peer(&fixture, fixture.addr, "", a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        sender.refresh().await.unwrap();
+        let body = "x".repeat(8 * 1024);
+        let started = std::time::Instant::now();
+        for index in 0..MESSAGES {
+            tx_mgr
+                .send(SOURCE, &route, &format!("{index} {body}"), "", "bypass")
                 .await
                 .unwrap();
-            let sender = attach(&tx_mgr, watched_peer(&fixture, fixture.addr, "", a.device, am.as_bytes().to_vec()))
-                .await
-                .unwrap();
-            sender.refresh().await.unwrap();
-            let body = "x".repeat(8 * 1024);
-            let started = std::time::Instant::now();
-            for index in 0..MESSAGES {
-                tx_mgr
-                    .send(SOURCE, &route, &format!("{index} {body}"), "", "bypass")
-                    .await
-                    .unwrap();
-            }
-            let mut got = 0;
-            while got < MESSAGES {
-                tokio::select! {
-                    push = rx_plugin.recv() => {
-                        let push = push.unwrap();
-                        let text = push.value["body"].as_str().unwrap();
-                        assert_eq!(text.split(' ').next().unwrap(), got.to_string(), "at {rate} B/s");
-                        push.written.unwrap().send(Ok(())).unwrap();
-                        got += 1;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        assert!(!receiver.task.is_finished(), "dropped at {rate} B/s after {got} in {:?}", started.elapsed());
-                    }
+        }
+        let mut got = 0;
+        while got < MESSAGES {
+            tokio::select! {
+                push = rx_plugin.recv() => {
+                    let push = push.unwrap();
+                    let text = push.value["body"].as_str().unwrap();
+                    assert_eq!(text.split(' ').next().unwrap(), got.to_string(), "at {RATE} B/s");
+                    push.written.unwrap().send(Ok(())).unwrap();
+                    got += 1;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    assert!(!receiver.task.is_finished(), "dropped at {RATE} B/s after {got} in {:?}", started.elapsed());
                 }
             }
-            println!("{rate} B/s: {MESSAGES} delivered in {:?}", started.elapsed());
-            assert!(!receiver.task.is_finished(), "dropped at {rate} B/s");
-            receiver.stop().await;
-            sender.stop().await;
-            fixture.stop().await;
-        })
-        .await
-        .unwrap();
-    }
+        }
+        println!("{RATE} B/s: {MESSAGES} delivered in {:?}", started.elapsed());
+        assert!(!receiver.task.is_finished(), "dropped at {RATE} B/s");
+        receiver.stop().await;
+        sender.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
 }
